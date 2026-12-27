@@ -1,6 +1,6 @@
 package dev.relay.ssh;
 
-/** A libghostty-vt instance belongs to exactly one SSH channel. All native access is serialized. */
+/** A libghostty-vt instance belongs to exactly one terminal tab. All native access is serialized. */
 final class Vt implements AutoCloseable {
     static { System.loadLibrary("relay"); }
     private static native long create(int cols,int rows);

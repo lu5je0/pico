@@ -18,8 +18,8 @@ android {
         applicationId = "dev.relay.ssh"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "0.1.17"
+        versionCode = 19
+        versionName = "0.1.18"
         buildConfigField("String", "RELEASES", "\"$releases/\"")
     }
     androidResources.noCompress += "zip"
@@ -32,6 +32,8 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    // Termux needs an executable APK-owned path for the signed PTY bridge.
+    packaging.jniLibs.useLegacyPackaging = true
     packaging.resources.excludes += setOf(
         "META-INF/versions/*/OSGI-INF/MANIFEST.MF",
         "META-INF/versions/*/module-info.class"

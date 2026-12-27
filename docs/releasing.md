@@ -28,6 +28,12 @@ nix develop ./tools/android -c python3 -B tools/publish.py
 
 首次发布 Android 版本时增加 `--create`。后续发布会校验已有版本，拒绝降级和同一版本的不同安装包。自行签名构建的用户应在构建前修改仓库名并独立发布，Android 无法跨签名覆盖安装。
 
+### 可选的固定下载目录
+
+有现成 transfer 目录时，可以先发布到该目录再发布 GitHub。发布者在 `$XDG_STATE_HOME/pico/publish/`（默认 `~/.local/state/pico/publish/`）放置仅本人可读写的 `transfer-url.txt`，其中只写一行固定目录的 HTTPS 地址。在同级 `model/` 目录放已签名的 `model.json`、对应的模型和署名文件。地址、认证信息和模型均保留在仓库外。
+
+`tools/publish.py` 使用本机已配置的 `transfer` 命令。它只接受已包含 APK、模型、说明和两份清单的专用目录。先验证原有文件和证书，更新后逐一回读比对，再继续 GitHub 发布。失败时先检查目录现状，再用同一份构建重试。未配置时只发布到 GitHub。
+
 ## 单独发布万象模型
 
 用 JDK 和原项目签名生成模型清单。模型独立发布在 `wanxiang` 标签，首次使用 `--create`，后续省略该参数。发布时保留来源与署名说明，每次修改模型时递增 `--code`。不要把模型和签名文件放进 assets。

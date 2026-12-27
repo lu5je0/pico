@@ -1,0 +1,1 @@
+新增本机 Termux 标签，使用官方 RUN_COMMAND 后台接口。首次使用需在 Termux 打开 allow-external-apps 并允许 pico 运行命令。无需 Root、ADB 或 SSH 服务。支持本机多标签、终端缩放和输入，Shell 退出时自动关闭标签。

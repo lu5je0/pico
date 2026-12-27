@@ -22,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends Ui {
+    private static final int REQUEST_TERMUX = 19;
     private static final String FONT_PREF="terminalFontSp", HIDE_STATUS="hideStatus";
     private enum Gap {
         SIDE("sideDp","终端左右边距",TerminalView.DEFAULT_SIDE_DP,TerminalView.MAX_SIDE_DP),
@@ -164,8 +165,34 @@ public final class MainActivity extends Ui {
     }
     private void more(){
         sheet("更多",false);
+        choice("term",BLUE,"本机 · Termux","使用手机上的 Termux 环境",this::openTermux);
         choice("update",GREEN,"检查更新","当前版本 "+BuildConfig.VERSION_NAME,()->updates.open(foreground));
         choice("key",YELLOW,"键盘与手势",null,this::keyboardHelp);
+    }
+    private void openTermux(){
+        if(!TermuxLauncher.installed(this)){
+            new AlertDialog.Builder(this).setTitle("未找到 Termux")
+                    .setMessage("请先安装支持 RUN_COMMAND 的 Termux，打开一次完成初始化，再回到 pico。")
+                    .setPositiveButton("知道了",null).show();
+            return;
+        }
+        if(checkSelfPermission(TermuxLauncher.PERMISSION)!=PackageManager.PERMISSION_GRANTED){
+            confirm("使用本机 Termux？",
+                    "pico 会在 Termux 中运行交互式 Shell，可访问该环境的文件和命令。\n\n先在 Termux 的 ~/.termux/termux.properties 设置\n\nallow-external-apps = true\n\n再运行 termux-reload-settings。只给信任的应用授予命令权限。",
+                    "申请权限",()->requestPermissions(new String[]{TermuxLauncher.PERMISSION},REQUEST_TERMUX));
+            return;
+        }
+        picking=false;
+        Tab tab=new Tab();
+        openTabs.add(tab);currentTab=tab;terminal();tab.start();
+    }
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
+        super.onRequestPermissionsResult(request,permissions,results);
+        if(request!=REQUEST_TERMUX||destroyed)return;
+        if(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)openTermux();
+        else confirm("未获得命令权限","可在 pico 的「权限 → 其他权限」中允许在 Termux 环境中运行命令。",
+                "应用设置",()->startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:"+getPackageName()))));
     }
     private void querySessions(boolean force){
         // One request per first-hop account, even with many targets behind it.
@@ -313,6 +340,11 @@ public final class MainActivity extends Ui {
             add(summary,t!=null?code(t.label(),25,FG):heading(servers.isEmpty()?"连接第一台服务器":"新建连接",21),-1,38);
             add(summary,name(t!=null?t.pathLabel()+"  ·  "+openTabs.size()+" 个标签页":"直连或通过跳板机连接",13,FG),-1,23);
             card.addView(summary);action(card,()->{if(t!=null)terminal();else editor(null);});add(body,card,-1,148);
+        }
+        if(picking&&!search&&TermuxLauncher.installed(this)){
+            LinearLayout local=card();
+            add(local,option("term",BLUE,"本机 · Termux","新建本地终端",this::openTermux),-1,68);
+            add(body,local,-1,-2);
         }
         ArrayList<JSONObject> shown=new ArrayList<>();
         for(JSONObject h:servers)if((name(h)+" "+userHost(h)).toLowerCase(Locale.ROOT).contains(query))shown.add(h);
@@ -525,16 +557,24 @@ public final class MainActivity extends Ui {
         TextView title;
         final TerminalView display;
         final RimeEngine chinese=new RimeEngine(MainActivity.this,this);
+        final boolean local;
+        volatile TermuxSession task;
         volatile Ssh link;
         volatile TransferFiles.Port transfer;
         volatile int cols=80,rows=24,pixelWidth,pixelHeight;
         volatile boolean connected,ended,closed;
         boolean ime,hidden;
         String reason="";
+        Tab(){
+            local=true;
+            host=firstHop=new JSONObject();routeKey="";remoteJump=null;
+            sessionKey=java.util.UUID.randomUUID().toString();
+            display=new TerminalView(MainActivity.this,mono,this);
+        }
         Tab(JSONObject h){this(h,java.util.UUID.randomUUID().toString().replace("-",""));}
         Tab(JSONObject h,String key){this(h,key,null);}
         Tab(JSONObject h,String key,RelaySessions.RemoteJump jump){
-            host=h;firstHop=owner(h);routeKey=RelaySessions.route(h,firstHop);
+            local=false;host=h;firstHop=owner(h);routeKey=RelaySessions.route(h,firstHop);
             remoteJump=jump;
             sessionKey=key;display=new TerminalView(MainActivity.this,mono,this);
         }
@@ -542,8 +582,8 @@ public final class MainActivity extends Ui {
         boolean matches(RelaySessions.Entry entry){
             return sessionKey.equals(entry.id)&&(remoteJump==null?entry.matches(host,firstHop):remoteJump.matches(host,entry));
         }
-        String label(){return remoteJump==null?name(host):remoteJump.selected.host;}
-        String pathLabel(){return remoteJump==null?path(host):"经 "+name(firstHop);}
+        String label(){return local?"Termux":remoteJump==null?name(host):remoteJump.selected.host;}
+        String pathLabel(){return local?"本机":remoteJump==null?path(host):"经 "+name(firstHop);}
         boolean live(Ssh ssh){return link==ssh&&!closed&&!destroyed;}
         String state(){return suspended?"可恢复":connected?(persistent?"已持久化":"已连接"):ended?"已断开":"正在连接";}
         int color(){return suspended?BLUE:connected?GREEN:ended?RED:YELLOW;}
@@ -561,9 +601,39 @@ public final class MainActivity extends Ui {
             title.setText(marked);
             title.setContentDescription(label+(attached?"，持久化会话":"，持久化会话待恢复"));
         }
+        private void startTermux(){
+            if(task!=null)task.close();
+            connected=ended=false;reason="";display.reset();
+            final class Local implements TermuxSession.Events {
+                final TermuxSession session=new TermuxSession(this);
+                boolean active(){return !closed&&!destroyed&&session==task;}
+                public void launch(int port,String credentials) throws IOException{
+                    if(!active())throw new IOException();
+                    TermuxLauncher.start(MainActivity.this,port,credentials);
+                }
+                public void connected(){
+                    if(!active())return;
+                    connected=true;
+                    session.resize(cols,rows,pixelWidth,pixelHeight);
+                    runOnUiThread(()->{if(active()){status();askNotifications();}});
+                }
+                public void data(byte[] bytes){if(active())display.feed(bytes);}
+                public void ended(String error){
+                    runOnUiThread(()->{
+                        if(!active())return;
+                        if(error==null){removeTab(Tab.this,true);return;}
+                        connected=false;ended=true;reason=error;status();syncService();
+                    });
+                }
+            }
+            Local source=new Local();task=source.session;
+            status();syncService();
+            workers.execute(()->source.session.run(cols,rows,pixelWidth,pixelHeight));
+        }
         void start(){start(Start.OPEN);}
         void start(Start request){
             if(closed||ending)return;
+            if(local){startTermux();return;}
             if(remoteJump!=null&&(!resumable||request==Start.INSTALL)){showRecovery();return;}
             final boolean recovering=resumable;
             // A retry of a failed *creation* is a new session. Never recycle a
@@ -791,7 +861,11 @@ public final class MainActivity extends Ui {
                 return profiles.get(jump==0?id(host):jump).optBoolean("saved");
             }catch(Exception e){return false;}
         }
-        public void send(byte[] data){Ssh ssh=link;if(ssh!=null&&connected&&!closed&&(transfer==null||!transfer.busy()))ssh.send(data);}
+        public void send(byte[] data){
+            if(closed||!connected)return;
+            if(local){task.send(data);return;}
+            Ssh ssh=link;if(ssh!=null&&(transfer==null||!transfer.busy()))ssh.send(data);
+        }
         public void viewportChanged(){
             if(closed||destroyed||title==null)return;
             updateTitle();
@@ -799,7 +873,9 @@ public final class MainActivity extends Ui {
         }
         public void size(int c,int r,int w,int h){
             if(c==cols&&r==rows&&w==pixelWidth&&h==pixelHeight)return;
-            cols=c;rows=r;pixelWidth=w;pixelHeight=h;Ssh ssh=link;if(ssh!=null)ssh.resize(c,r,w,h);
+            cols=c;rows=r;pixelWidth=w;pixelHeight=h;
+            if(task!=null&&connected)task.resize(c,r,w,h);
+            Ssh ssh=link;if(ssh!=null)ssh.resize(c,r,w,h);
         }
         public void zoom(int sp){
             settings.edit().putInt(FONT_PREF,sp).apply();
@@ -837,7 +913,7 @@ public final class MainActivity extends Ui {
             }
         }
         void stopIme(){ime=false;chinese.stop();display.preedit("");}
-        void close(){closed=true;if(transfer!=null)transfer.close();chinese.stop();connected=false;if(link!=null)link.close();display.dispose();}
+        void close(){closed=true;if(task!=null)task.close();if(transfer!=null)transfer.close();chinese.stop();connected=false;if(link!=null)link.close();display.dispose();}
     }
 
     private void syncService(){
@@ -852,6 +928,7 @@ public final class MainActivity extends Ui {
     }
     private void newTabOnCurrentServer(Tab tab){
         if(tab!=currentTab||tab.closed)return;
+        if(tab.local){openTermux();return;}
         // For an unconfigured jump, tab.host is the gateway, not the target.
         JSONObject target=tab.remoteJump==null?tab.host:tab.remoteJump.savedTarget(tab.firstHop,servers);
         if(target==null){
@@ -1144,7 +1221,12 @@ public final class MainActivity extends Ui {
     private void menu(boolean fromOverflow){
         Tab t=currentTab;
         sheet("会话菜单",false);
-        choice("close",RED,"关闭当前标签页","断开连接  ·  "+t.label(),()->{
+        choice("close",RED,"关闭当前标签页",t.local?"结束本机 Shell":"断开连接  ·  "+t.label(),()->{
+            if(t.local){
+                if(!t.connected)removeTab(t);
+                else confirm("关闭 Termux？","将结束此标签的本机 Shell，请先保存工作。","关闭",()->removeTab(t));
+                return;
+            }
             if(t.connected&&t.persistent){
                 new AlertDialog.Builder(this).setTitle("关闭 "+t.label()+"？")
                     .setMessage("只断开本机会保留远端会话，其他设备可继续操作。结束远端会话会断开所有设备并终止此会话中的任务。")
@@ -1154,8 +1236,12 @@ public final class MainActivity extends Ui {
             }else if(t.resumable)confirm("移除本地标签页？","只移除此设备上的记录，不会结束远端会话。旧版服务无法重新查找已移除的会话。","移除",()->removeTab(t));
             else if(t.ended)removeTab(t);else confirm("关闭 "+t.label()+"？","此标签页对应的 SSH 连接将断开。","关闭",()->removeTab(t));
         });
-        if(t.remoteJump==null&&fromOverflow&&(t.legacy||(!t.resumable&&!t.persistent)))installChoice(t.host);
-        choice("jump",GREEN,"连接详情",t.pathLabel()+" · "+t.state(),()->{
+        if(!t.local&&t.remoteJump==null&&fromOverflow&&(t.legacy||(!t.resumable&&!t.persistent)))installChoice(t.host);
+        if(t.local)choice("term",BLUE,"本机 · Termux",t.state()+"  ·  "+t.cols+" × "+t.rows,()->
+            new AlertDialog.Builder(this).setTitle("Termux 本机终端")
+                .setMessage("由 Termux 在后台运行。关闭此标签将结束 Shell。\n\n如果启动失败，请确认已授予 pico 命令权限，在 ~/.termux/termux.properties 中设置 allow-external-apps = true，并运行 termux-reload-settings。")
+                .setPositiveButton("知道了",null).show());
+        else choice("jump",GREEN,"连接详情",t.pathLabel()+" · "+t.state(),()->{
             sheet(t.label(),false);
             String target=t.remoteJump==null?userHost(t.host):t.remoteJump.selected.destination();
             add(sheetBody,code(target,14,FG),-1,38);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""校验并发布已签名的 pico APK 到 GitHub Releases。"""
+"""发布已签名的 pico APK。若配置了固定下载目录，先更新并回读，再发布 GitHub Releases。"""
 import argparse
 import fcntl
 import hashlib
@@ -18,13 +18,17 @@ MAX_APK = 128 * 1024 * 1024
 PREFIX = "android-v"
 
 
-def stage(root, directory):
+def build_tools(root):
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
     version = re.search(r'buildToolsVersion\s*=\s*"([A-Za-z0-9._-]+)"',
                         (root / GRADLE).read_text(encoding="utf-8"))
     if not sdk or not version:
         raise ValueError("找不到 Android Build Tools，请使用项目的 Nix 开发环境")
-    tools = Path(sdk) / "build-tools" / version[1]
+    return Path(sdk) / "build-tools" / version[1]
+
+
+def stage(root, directory):
+    tools = build_tools(root)
     current = make_release(root, tools / "aapt")
     check_version(current, current)
     local = json.loads((root / "dist" / "latest.json").read_bytes())
@@ -32,6 +36,7 @@ def stage(root, directory):
         raise ValueError("本地清单与当前版本或 APK 不一致，请重新构建")
     apk = directory / current["filename"]
     shutil.copyfile(root / "dist" / apk.name, apk)
+    apk.chmod(0o600)
     with apk.open("rb") as stream:
         if apk.stat().st_size != current["size"] or hashlib.file_digest(stream, "sha256").hexdigest() != current["sha256"]:
             raise ValueError("准备发布时 APK 已改变")
@@ -168,7 +173,7 @@ def latest_android(github):
     return rows, latest[0]["tagName"]
 
 
-def publish(root=ROOT, create=False):
+def publish(root=ROOT, create=False, *, transfer=False):
     github = GitHub(root)
     with (root / "dist" / ".publish.lock").open("a") as lock, tempfile.TemporaryDirectory() as tmp:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -179,6 +184,9 @@ def publish(root=ROOT, create=False):
         manifest = directory / "latest.json"
         if manifest.stat().st_size > MAX_MANIFEST:
             raise ValueError("Android 清单超出大小限制")
+        if transfer:
+            from transfer_release import publish_if_configured
+            publish_if_configured(root, directory, release)
         rows, latest = latest_android(github)
         check_initial(latest is not None, create)
         if latest:
@@ -207,7 +215,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--create", action="store_true", help="首次创建 Android 发布")
     try:
-        publish(create=parser.parse_args().create)
+        publish(create=parser.parse_args().create, transfer=True)
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         reason = str(error) if isinstance(error, ValueError) else type(error).__name__
         raise SystemExit(f"发布失败，{reason}") from None

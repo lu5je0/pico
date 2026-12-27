@@ -27,6 +27,7 @@ Java 源文件位于 [src/main/java/dev/relay/ssh](src/main/java/dev/relay/ssh/)
 | 改动内容 | 主要文件 |
 | --- | --- |
 | 服务器、标签和界面 | `MainActivity`、`Ui`、`Profiles` |
+| 本机 Termux | `TermuxLauncher`、`TermuxSession`、`termux_pty.c` |
 | SSH 握手、跳板和凭据 | `Ssh`、`NativePrompts`、`Profiles` |
 | 持久化安装与会话发现 | `RelayInstaller`、`SessionDirectory`、`RelaySessions` |
 | 共享尺寸、终端画面、图形 | `RelayViewport`、`TerminalView`、`Vt`、`KittyGraphics` |
@@ -53,6 +54,8 @@ bash tools/build-rime-jni.sh
 
 两个入口共用 [native/build-jni.sh](native/build-jni.sh)，默认按顺序处理两个 ABI，可传 `x86_64` 或 `arm64-v8a` 单独重建。终端桥接库使用 [third_party/ghostty](../third_party/ghostty/) 中的头文件和静态库。中文输入桥接库通过 C API 加载 `librime.so`。完整重建步骤见 [Rime 引擎](native/rime/README.md) 和 [万象词典](native/wanxiang/README.md)。
 
+本机终端通过 Termux 的 `RUN_COMMAND` 后台接口调用随 APK 签名的 `libpicotermux.so`。该文件是独立 PIE 可执行程序，保持 Gradle 的 `useLegacyPackaging` 开启以便在安装时解压到 `nativeLibraryDir`。修改 [termux_pty.c](src/main/cpp/termux_pty.c) 后运行 `bash tools/build-termux.sh`，一并更新两个 ABI。它在 Termux 进程的用户身份下创建 PTY，双方通过一次性凭据校验后再传递终端数据，不需要在 Termux 安装额外的守护进程。
+
 修改 [共享 Rust 核心](../shared/pico-core/) 或 `core_*.inc` 后，在仓库根目录重建并一起提交两个 ABI 的 `libpicocore.so`。普通 APK 构建仍可直接使用预构建库。
 
 ```sh
@@ -73,6 +76,9 @@ javac --release 17 -d android/build/host android/src/main/java/dev/relay/ssh/{Gi
 java -cp android/build/host dev.relay.ssh.GitHubAssetsTest
 java -cp android/build/host dev.relay.ssh.UpdateFeedTest
 bash tools/check-ssh-deps.sh
+javac --release 17 -d android/build/host android/src/main/java/dev/relay/ssh/TermuxSession.java android/tests/TermuxSessionTest.java
+java -cp android/build/host dev.relay.ssh.TermuxSessionTest
+
 python3 -B tools/test-ssh.py
 python3 -B tools/test-recovery.py
 bash tools/trzsz-test.sh
