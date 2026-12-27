@@ -1216,7 +1216,8 @@ public final class MainActivity extends Ui {
         };
         for(KeyHaptics.Feel feel:feels){
             if(options.getChildCount()>0)gap(options,7);
-            TextView item=text(feel.label,16,FG);
+            String label=feel==KeyHaptics.Feel.NATIVE?feel.label:feel.label+"\n"+feel.duration+" ms";
+            TextView item=text(label,14,FG);
             item.setGravity(Gravity.CENTER);
             buttons[feel.ordinal()]=item;
             action(item,()->{
@@ -1227,7 +1228,7 @@ public final class MainActivity extends Ui {
             fill(options,item);
         }
         highlight.run();
-        add(sheetBody,options,-1,46);
+        add(sheetBody,options,-1,54);
         gap(sheetBody,4);
         add(sheetBody,hapticPath,-1,26);
         gap(sheetBody,8);
