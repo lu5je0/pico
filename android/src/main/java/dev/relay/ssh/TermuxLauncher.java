@@ -37,6 +37,8 @@ final class TermuxLauncher {
                 .putExtra(ACTION + "_STDIN", credentials)
                 .putExtra(ACTION + "_COMMAND_LABEL", "pico · 本机终端")
                 .putExtra(ACTION + "_BACKGROUND", true);
-        if (context.startService(intent) == null) throw new IOException("Termux unavailable");
+        // A cold Termux process cannot receive a plain background service start
+        // on recent Android. RunCommandService posts its own foreground notification.
+        if (context.startForegroundService(intent) == null) throw new IOException("Termux unavailable");
     }
 }

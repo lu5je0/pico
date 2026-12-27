@@ -72,6 +72,11 @@ public final class MainActivity extends Ui {
         super.onStart();
         querySessions(false);
     }
+    @Override protected void onResume(){
+        super.onResume();
+        // Android may have granted or revoked the Termux permission in Settings.
+        if(page.equals("home")&&list!=null)showList();
+    }
     // Store session handles, never terminal bytes, input, passwords, or private keys.
     private void rememberTabs(){
         JSONArray saved=new JSONArray();
@@ -326,6 +331,10 @@ public final class MainActivity extends Ui {
         list.removeAllViews();
         LinearLayout body=col();pad(body,18,8);
         list.addView(body,new ScrollView.LayoutParams(-1,-2));
+        // This is a virtual row, never an SSH profile or a possible jump host.
+        boolean enabled=checkSelfPermission(TermuxLauncher.PERMISSION)==PackageManager.PERMISSION_GRANTED;
+        boolean showTermux=(enabled||picking)&&"termux 本机终端 本地终端 local".contains(query.trim())
+                &&TermuxLauncher.installed(this);
         if(!search&&!picking){
             FrameLayout card=new FrameLayout(this);
             card.setBackground(rounded(0xff30302b,21));card.setClipToOutline(true);
@@ -337,24 +346,20 @@ public final class MainActivity extends Ui {
             View go=icon(t!=null?"go":"plus",t!=null?"继续会话":"添加服务器",BLACK,null);
             go.setBackground(rounded(YELLOW,20));add(first,go,36,36);
             add(summary,first,-1,36);gap(summary,16);
-            add(summary,t!=null?code(t.label(),25,FG):heading(servers.isEmpty()?"连接第一台服务器":"新建连接",21),-1,38);
+            add(summary,t!=null?code(t.label(),25,FG):heading(servers.isEmpty()&&!showTermux?"连接第一台服务器":"新建连接",21),-1,38);
             add(summary,name(t!=null?t.pathLabel()+"  ·  "+openTabs.size()+" 个标签页":"直连或通过跳板机连接",13,FG),-1,23);
             card.addView(summary);action(card,()->{if(t!=null)terminal();else editor(null);});add(body,card,-1,148);
         }
-        if(picking&&!search&&TermuxLauncher.installed(this)){
-            LinearLayout local=card();
-            add(local,option("term",BLUE,"本机 · Termux","新建本地终端",this::openTermux),-1,68);
-            add(body,local,-1,-2);
-        }
         ArrayList<JSONObject> shown=new ArrayList<>();
         for(JSONObject h:servers)if((name(h)+" "+userHost(h)).toLowerCase(Locale.ROOT).contains(query))shown.add(h);
-        if(shown.isEmpty()){
+        if(shown.isEmpty()&&!showTermux){
             gap(body,22);
             add(body,text(search?"没有匹配的服务器":"保存服务器后，点名称就能连接。首次连接时可以选择加密保存密码或私钥。",14,DIM),-1,-2);
             return;
         }
-        label(body,(picking?"选择服务器":"已保存的服务器")+"   "+shown.size());
+        label(body,(picking?"选择服务器":"已保存的服务器")+"   "+(shown.size()+(showTermux?1:0)));
         LinearLayout rows=card();add(body,rows,-1,-2);
+        if(showTermux)addTermuxRow(rows);
         for(JSONObject h:shown){
             if(rows.getChildCount()!=0)line(rows,68);
             LinearLayout line=row();gap(line,14);
@@ -371,6 +376,33 @@ public final class MainActivity extends Ui {
             add(line,icon("more","管理 "+name(h),DIM,()->editMenu(h)),45,-1);
             add(rows,line,-1,78);
         }
+    }
+    private void addTermuxRow(LinearLayout rows){
+        int active=0;
+        for(Tab tab:openTabs)if(tab.local&&tab.connected&&!tab.closed)active++;
+        LinearLayout line=row();gap(line,14);
+        add(line,badge("term",BLUE),40,40);gap(line,12);
+        LinearLayout title=col();title.setGravity(Gravity.CENTER_VERTICAL);
+        add(title,code("Termux",16,FG),-1,26);
+        String subtitle=picking?"新建本机终端":active==0?"本机终端":"本机  ·  "+active+" 个标签页";
+        add(title,text(subtitle,13,active>0?BLUE:DIM),-1,21);
+        fill(line,title);
+        action(line,()->{
+            if(!picking){
+                Tab match=null;
+                for(Tab t:openTabs)if(t.local&&!t.closed){
+                    if(match==null||(!match.connected&&t.connected)||(t==currentTab&&t.connected))match=t;
+                }
+                if(match!=null){
+                    currentTab=match;terminal();
+                    if(match.ended)match.start();
+                    return;
+                }
+            }
+            openTermux();
+        });
+        add(line,icon("plus","新建 Termux 标签页",DIM,this::openTermux),45,-1);
+        add(rows,line,-1,78);
     }
     private void editMenu(JSONObject h){
         sheet(name(h),false);
