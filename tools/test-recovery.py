@@ -16,6 +16,7 @@ JUMP = ID + ' box.local 2222 dev'
 LIST = BIN + 'list --json'
 PREPARE = BIN + 'prepare-jump ' + JUMP
 OPEN = BIN + 'jump ' + JUMP
+VIEW = 'PAWSSH_VIEWPORT=1 '
 
 
 def listing():
@@ -50,6 +51,10 @@ class Channel(asyncssh.SSHServerSession):
 
     def session_started(self):
         if self.pty:
+            if self.cmd.startswith(VIEW):
+                self.chan.write(b'\033]777;PawSSH;si')
+                self.chan.write(b'ze;144;51;0\007' + '你'.encode())
+                self.chan.write(b'\033]777;PawSSH;size;80;24;1\007')
             self.chan.write(b'OK')
             self.chan.exit(0)
         elif self.cmd == LIST:
@@ -63,7 +68,7 @@ class Channel(asyncssh.SSHServerSession):
         if self.cmd != PREPARE:
             return False
         self.events.append(self.data == "临时 mock $'42".encode())
-        self.chan.exit(0 if self.events.count(True) == 1 else 1)
+        self.chan.exit(1 if self.events.count(True) == 2 else 0)
         return True
 
 
@@ -98,10 +103,14 @@ async def run(out, cp):
             raise SystemExit(1)
     expected = ['auth', (LIST, False)] + ['auth', (PREPARE, False), True, (OPEN, True)] * 2
     expected += ['auth', (OPEN, True), 'auth', (LIST, False), (BIN + 'resume ' + ID, True),
-                 'auth', (BIN + 'attach ' + ID, True), 'auth']
+                 'auth', (BIN + 'attach ' + ID, True), 'auth', 'auth']
+    expected += ['auth', (LIST, False), (VIEW + BIN + 'resume ' + ID, True),
+                 'auth', (VIEW + BIN + 'attach ' + ID, True),
+                 'auth', (PREPARE, False), True, (VIEW + OPEN, True)]
     if events != expected:
         raise AssertionError('Unexpected route, PTY, authentication or secret delivery')
-    print('Recovery OK: pinned non-PTY listing, route matching, shared resume and jump password stdin')
+    print('Recovery OK: viewport protocol and scaling, automatic password via non-PTY stdin only on a new jump, never on '
+          'discovery, resume, direct SSH, ordinary forwarding or a rejected host key')
 
 
 if __name__ == '__main__':
@@ -112,5 +121,6 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as work:
         subprocess.run(['javac', '--release', '17', '-encoding', 'UTF-8', '-cp', cp, '-d', work,
                         'java/dev/relay/ssh/Ssh.java', 'java/dev/relay/ssh/RelaySessions.java',
+                        'java/dev/relay/ssh/RelayViewport.java',
                         'tools/RecoveryTest.java'], cwd=ROOT, check=True)
         asyncio.run(run(work, cp))

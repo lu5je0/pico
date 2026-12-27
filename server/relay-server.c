@@ -2,6 +2,9 @@
  * byte, a 32-byte lowercase hex session id for A/R/E/J, and native winsize for A/R/J/W.
  * R resumes an existing session only. A creates a session if absent.
  * J appends a fixed-size destination and only creates new SSH sessions.
+ * Y probes resize notifications, M probes input mode restoration.
+ * A/R/J accept an optional trailing byte 1
+ * for per-client viewport OSC. Classic clients receive the original stream.
  * After 'K' the server sends terminal output; client packets are D+bytes or W.
  * I lists sessions, Q returns JSON metadata, T+prefix stops a unique match,
  * X stops all sessions. P stages a jump password after V checks support.
@@ -35,7 +38,7 @@
 
 enum { SLOTS=24, PEERS=48, IDLEN=32, PREFIX=8, BLOCK=16384, KEEP=32768, LINE=4096,
        LIST_SIZE=(SLOTS+1)*768, DETACHED=3, MAX_CLIENTS=16,
-       OUTPUT=256*1024, INPUT=4*BLOCK, DRAINING=-2,
+       OUTPUT=256*1024, DRAINING=-2,
        SECRET_MAX=4096, PREPARE_TTL=60000 };
 static volatile sig_atomic_t stopping, resized;
 static struct sockaddr_un addr = { .sun_family = AF_UNIX };
@@ -383,7 +386,7 @@ struct peer {
     struct winsize size;
     uint64_t focus;
     unsigned head, queued;
-    bool behind;
+    bool behind, viewport;
 };
 struct session {
     char id[IDLEN];
@@ -395,7 +398,8 @@ struct session {
     struct destination to;
     GhosttyTerminal vt;
     struct history history;
-    unsigned char in[INPUT];
+    struct winsize size;
+    unsigned char in[BLOCK];
     unsigned inlen;
 };
 static struct peer peers[PEERS];
@@ -431,6 +435,26 @@ static void init_screen(struct session *s,const struct winsize *ws) {
     ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,&history);
     ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,&lines);
     s->vt=vt;
+}
+/* Restore only input modes that are still enabled on the live terminal.
+ * Never record and replay arbitrary CSI, clipboard commands or device queries.
+ * SGR pixel coordinates must be selected after ordinary SGR if both are set. */
+static bool restore_input_modes(GhosttyTerminal vt,int p) {
+    static const uint16_t modes[]={1,9,1000,1002,1003,1004,1005,1006,1015,1016,2004,2048};
+    struct peer *c=&peers[p];
+    for (size_t i=0;i<sizeof(modes)/sizeof(modes[0]);i++) {
+        // Enabling in-band size reports can immediately produce a reply.
+        // Only viewport-aware clients know to suppress it while previewing.
+        if (modes[i]==2048 && !c->viewport) continue;
+        GhosttyTerminalModeConfig mode={.mode=ghostty_mode_new(modes[i],false)};
+        if (ghostty_terminal_get(vt,GHOSTTY_TERMINAL_DATA_MODE,&mode)!=GHOSTTY_SUCCESS ||
+                !mode.value) continue;
+        int n=snprintf((char*)output[p]+c->queued,OUTPUT-c->queued,
+                       "\033[?%uh",(unsigned)modes[i]);
+        if (n<=0 || (size_t)n>=OUTPUT-c->queued) return false;
+        c->queued+=(unsigned)n;
+    }
+    return true;
 }
 static bool snapshot(struct session *s,int p) {
     struct peer *c=&peers[p];
@@ -470,6 +494,7 @@ static bool snapshot(struct session *s,int p) {
         c->queued+=8;
     }
     write_history(p,&filtered);
+    if (!restore_input_modes(vt,p)) goto done;
     unsigned shape=cursor.visual_style==GHOSTTY_CURSOR_STYLE_BAR?5:
                    cursor.visual_style==GHOSTTY_CURSOR_STYLE_UNDERLINE?3:1;
     int n=snprintf((char*)output[p]+c->queued,OUTPUT-c->queued,
@@ -480,15 +505,42 @@ done:
     if (fmt) ghostty_formatter_free(fmt);
     return ok;
 }
+static void queue_bytes(int p,const unsigned char *data,unsigned len) {
+    struct peer *c=&peers[p];
+    if (c->behind) return;
+    if (len>OUTPUT-c->queued) {
+        // Replace only the slow viewer's backlog with a sanitized screen
+        // when its socket next becomes writable, including fresh dimensions.
+        c->behind=true;
+        c->queued=0;
+        return;
+    }
+    unsigned start=(c->head+c->queued)%OUTPUT;
+    unsigned first=len>OUTPUT-start?OUTPUT-start:len;
+    memcpy(output[p]+start,data,first);
+    if (len>first) memcpy(output[p],data+first,len-first);
+    c->queued+=len;
+}
+static void viewport(const struct session *s,int p) {
+    if (!peers[p].viewport) return;
+    char message[64];
+    int n=snprintf(message,sizeof(message),"\033]777;PawSSH;size;%u;%u;%d\007",
+                   (unsigned)s->size.ws_col,(unsigned)s->size.ws_row,s->owner==p);
+    if (n>0 && (size_t)n<sizeof(message)) queue_bytes(p,(const unsigned char*)message,(unsigned)n);
+}
+static void update_views(const struct session *s) {
+    for (int p=0;p<PEERS;p++) if (peers[p].slot==s-sessions) viewport(s,p);
+}
 static void replay(struct session *s,int p,bool reset) {
     struct peer *c=&peers[p];
     // Cancel an incomplete stream before repainting an overrun display.
     const char clear[]="\030\033c";
     c->head=0;
     c->behind=false;
-    unsigned prefix=reset?sizeof(clear)-1:0;
-    if (prefix) memcpy(output[p],clear,prefix);
-    c->queued=prefix;
+    c->queued=0;
+    viewport(s,p);
+    if (reset) queue_bytes(p,(const unsigned char*)clear,sizeof(clear)-1);
+    unsigned prefix=c->queued;
     if (snapshot(s,p)) return;
     c->queued=prefix;
     write_history(p,&s->history);
@@ -505,7 +557,10 @@ static void detach(int p) {
     for (int i=0;i<PEERS;i++)
         if (peers[i].slot==slot && (s->owner<0 || peers[i].focus>peers[s->owner].focus))
             s->owner=i;
-    if (s->owner>=0) resize_session(s,&peers[s->owner].size,false);
+    if (s->owner>=0) {
+        resize_session(s,&peers[s->owner].size,false);
+        update_views(s);
+    }
 }
 static void close_session(struct session *s) {
     forget(lookup_ticket(s->id));
@@ -611,6 +666,7 @@ static bool start_session(struct session *s,const char *id,struct winsize *ws,st
     if (fcntl(master,F_SETFD,FD_CLOEXEC) || fcntl(master,F_SETFL,O_NONBLOCK)) {
         close_session(s); return false;
     }
+    s->size=*ws;
     init_screen(s,ws);
     return true;
 }
@@ -618,6 +674,7 @@ static void resize_session(struct session *s,struct winsize *ws,bool redraw) {
     struct winsize old;
     bool same=!ioctl(s->fd,TIOCGWINSZ,&old) && !memcmp(&old,ws,sizeof(old));
     if (ioctl(s->fd,TIOCSWINSZ,ws)) return;
+    s->size=*ws;
     if (!same && s->vt && (!screen_size(ws) ||
             ghostty_terminal_resize(s->vt,ws->ws_col,ws->ws_row,
                 ws->ws_xpixel/ws->ws_col,ws->ws_ypixel/ws->ws_row)!=GHOSTTY_SUCCESS)) {
@@ -754,7 +811,9 @@ static void askpass_request(int p,const char *prompt,size_t len) {
 }
 static void request(int p,const char *buf,ssize_t n) {
     if (buf[0]=='U') { askpass_request(p,buf+1,n-1); return; }
-    if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V')) { reply(p,'K'); return; }
+    if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V' || buf[0]=='Y' || buf[0]=='M')) {
+        reply(p,'K'); return;
+    }
     if (n==1 && buf[0]=='I') { list_sessions(p,false); return; }
     if (buf[0]=='Q' && (n==1 || (n==2 && buf[1]==1))) { list_sessions(p,true); return; }
     if (buf[0]=='T') { stop_session(p,buf+1,n-1); return; }
@@ -768,7 +827,8 @@ static void request(int p,const char *buf,ssize_t n) {
     bool end=buf[0]=='E',resume=buf[0]=='R',jump=buf[0]=='J';
     struct destination to;
     size_t expected=1+IDLEN+(end ? 0 : sizeof(struct winsize))+(jump ? sizeof(to) : 0);
-    if ((!end && !resume && !jump && buf[0]!='A') || (size_t)n!=expected ||
+    bool notify=!end && (size_t)n==expected+1 && buf[expected]==1;
+    if ((!end && !resume && !jump && buf[0]!='A') || (size_t)n!=expected+notify ||
         !valid_prefix(buf+1,IDLEN)) { reply(p,'E'); return; }
     struct winsize ws={0};
     if (!end) {
@@ -796,7 +856,8 @@ static void request(int p,const char *buf,ssize_t n) {
     unsigned total=0;
     for (int i=0;i<PEERS;i++) if (peers[i].slot>=0) total++;
     if (total>=PEERS-4) { reply(p,'L'); return; }
-    if (match>=0) {
+    bool existing=match>=0;
+    if (existing) {
         struct session *s=&sessions[match];
         /* R explicitly shares a session. Keep the old A/J guard against
          * accidental collisions and changing the target of an existing ID. */
@@ -810,8 +871,9 @@ static void request(int p,const char *buf,ssize_t n) {
         unsigned count=clients(match);
         if (count && !resume) { reply(p,'B'); return; }
         if (count>=MAX_CLIENTS) { reply(p,'L'); return; }
-        resize_session(s,&ws,count==0);
-        replay(s,p,false);
+        // Only a lone reattachment resizes. Joining a live session starts
+        // as a preview until this peer actually sends input.
+        if (!count) resize_session(s,&ws,true);
     } else {
         match=free_slot;
         if (match<0) { reply(p,'L'); return; }
@@ -819,9 +881,15 @@ static void request(int p,const char *buf,ssize_t n) {
     }
     peers[p].slot=match;
     peers[p].size=ws;
-    peers[p].focus=++focus;
-    sessions[match].owner=p;
-    sessions[match].activity=time(NULL);
+    peers[p].viewport=notify;
+    struct session *s=&sessions[match];
+    if (s->owner<0) {
+        s->owner=p;
+        peers[p].focus=++focus;
+        s->activity=time(NULL);
+    }
+    if (existing) replay(s,p,false);
+    else viewport(s,p);
     reply(p,'K');
 }
 static bool retry(void) { return errno==EAGAIN || errno==EINTR; }
@@ -830,8 +898,8 @@ static void peer_event(int p,short events) {
     int fd=c->fd;
     struct session *s=c->slot<0?NULL:&sessions[c->slot];
     if (events&(POLLERR|POLLNVAL)) { detach(p); return; }
-    // Recheck queue space: another viewer might have filled it since poll.
-    if ((events&POLLIN) && c->slot!=DRAINING && (!s || s->inlen<=INPUT-BLOCK)) {
+    // Finish any partial PTY write before another client can take ownership.
+    if ((events&POLLIN) && c->slot!=DRAINING && (!s || !s->inlen)) {
         char b[1+BLOCK];
         if (!s) {
             ssize_t first=recv(fd,b,1,MSG_PEEK);
@@ -846,19 +914,30 @@ static void peer_event(int p,short events) {
             wipe(b,n);
             return;
         }
-        bool resize=b[0]=='W' && n==1+sizeof(struct winsize);
         if (b[0]=='D' && n>1) {
-            memcpy(s->in+s->inlen,b+1,n-1);
-            s->inlen+=(unsigned)n-1;
-        } else if (resize) {
+            // Never coalesce bytes from two viewers under one PTY geometry.
+            // Apply the writer's latest physical size BEFORE its first byte.
+            if (s->owner!=p) {
+                s->owner=p;
+                resize_session(s,&c->size,false);
+                update_views(s);
+            }
+            c->focus=++focus;
+            s->activity=time(NULL);
+            ssize_t written=write(s->fd,b+1,n-1);
+            if (!written || (written<0 && !retry())) { close_session(s); return; }
+            if (written<0) written=0;
+            s->inlen=(unsigned)(n-1-written);
+            if (s->inlen) memcpy(s->in,b+1+written,s->inlen);
+        } else if (b[0]=='W' && n==1+sizeof(struct winsize)) {
             memcpy(&c->size,b+1,sizeof(c->size));
             if (!c->size.ws_row || !c->size.ws_col) { detach(p); return; }
+            if (s->owner==p && memcmp(&s->size,&c->size,sizeof(c->size))) {
+                resize_session(s,&c->size,false);
+                update_views(s);
+                s->activity=time(NULL);
+            }
         } else { detach(p); return; }
-        // The most recent input, resize or attachment owns the PTY geometry.
-        if (resize || s->owner!=p) resize_session(s,&c->size,false);
-        c->focus=++focus;
-        s->owner=p;
-        s->activity=time(NULL);
     } else if (events&POLLHUP) { detach(p); return; }
     if (events&POLLOUT) {
         if (s && c->behind) replay(s,p,true);
@@ -884,22 +963,7 @@ static bool can_read(int slot) {
     return !connected;
 }
 static void broadcast(int slot,const unsigned char *data,unsigned len) {
-    for (int p=0;p<PEERS;p++) {
-        struct peer *c=&peers[p];
-        if (c->slot!=slot || c->behind) continue;
-        if (len>OUTPUT-c->queued) {
-            // Replace only the slow viewer's backlog with a sanitized screen
-            // when its socket next becomes writable. Never replay raw controls.
-            c->behind=true;
-            c->queued=0;
-            continue;
-        }
-        unsigned start=(c->head+c->queued)%OUTPUT;
-        unsigned first=len>OUTPUT-start?OUTPUT-start:len;
-        memcpy(output[p]+start,data,first);
-        if (len>first) memcpy(output[p],data+first,len-first);
-        c->queued+=len;
-    }
+    for (int p=0;p<PEERS;p++) if (peers[p].slot==slot) queue_bytes(p,data,len);
 }
 static void pty_event(struct session *s,short events) {
     if ((events&POLLOUT) && s->inlen) {
@@ -945,7 +1009,7 @@ static int serve(void) {
         for (int p=0;p<PEERS;p++) {
             int slot=peers[p].slot;
             if (slot<0 && peers[p].fd>=0 && ts>peers[p].deadline) detach(p);
-            short events=(slot==-1 || (slot>=0 && sessions[slot].inlen<=INPUT-BLOCK))?POLLIN:0;
+            short events=(slot==-1 || (slot>=0 && !sessions[slot].inlen))?POLLIN:0;
             if (peers[p].queued || peers[p].behind) events|=POLLOUT;
             fds[1+p]=(struct pollfd){peers[p].fd,events,0};
         }
@@ -1126,7 +1190,7 @@ static int client(char op,const char *id,const struct destination *to) {
     }
     int fd=connect_daemon();
     if (fd<0) return 1;
-    char command[1+IDLEN+sizeof(struct winsize)+sizeof(*to)]={op}, response[LIST_SIZE];
+    char command[1+IDLEN+sizeof(struct winsize)+sizeof(*to)+1]={op}, response[LIST_SIZE];
     size_t len=1;
     if (id) { size_t size=strlen(id); memcpy(command+1,id,size); len+=size; }
     struct termios cooked,raw;
@@ -1139,6 +1203,10 @@ static int client(char op,const char *id,const struct destination *to) {
         len+=sizeof(struct winsize);
     }
     if (op=='J') { memcpy(command+len,to,sizeof(*to)); len+=sizeof(*to); }
+    // One capability check before opting in. A new binary may still be
+    // talking to a 1.3.0 daemon while an in-place upgrade is pending.
+    const char *preview=getenv("PAWSSH_VIEWPORT");
+    if (terminal && preview && !strcmp(preview,"1") && !client('Y',NULL,NULL)) command[len++]=1;
     // Require the complete sharing protocol, not an older experimental
     // daemon which can list sessions but cannot prepare a jump password.
     if (op=='Q') command[len++]=1;
@@ -1172,7 +1240,8 @@ static void usage(FILE *out) {
           "       relay-server stop PREFIX | stop --all  (keep the service running)\n"
           "       relay-server prepare-jump ID HOST PORT USER  (password via non-tty stdin)\n"
           "       relay-server jump ID HOST PORT USER  (start SSH on this gateway; resume with resume ID)\n"
-          "       relay-server attach ID | resume ID | end ID | serve | status | color-status | version\n"
+          "       relay-server attach ID | resume ID | end ID | serve | version\n"
+          "       relay-server status | color-status | resize-status | modes-status\n"
           "ID is 32 lowercase hex digits. PREFIX is a unique 8-32 digit prefix.\n",out);
 }
 int main(int argc,char **argv) {
@@ -1185,7 +1254,7 @@ int main(int argc,char **argv) {
         close(dir);
         return result;
     }
-    if (argc==2 && !strcmp(argv[1],"version")) { puts("relay-server 1.3.0"); return 0; }
+    if (argc==2 && !strcmp(argv[1],"version")) { puts("relay-server 1.3.2"); return 0; }
     if (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) { usage(stdout); return 0; }
     bool serving=argc==2 && !strcmp(argv[1],"serve");
     char op=0;
@@ -1197,6 +1266,8 @@ int main(int argc,char **argv) {
     }
     if (argc==2 && !strcmp(argv[1],"status")) op='S';
     if (argc==2 && !strcmp(argv[1],"color-status")) op='C';
+    if (argc==2 && !strcmp(argv[1],"resize-status")) op='Y';
+    if (argc==2 && !strcmp(argv[1],"modes-status")) op='M';
     if (argc==2 && (!strcmp(argv[1],"list") || !strcmp(argv[1],"ls"))) op='I';
     if (argc==3) {
         if ((!strcmp(argv[1],"list") || !strcmp(argv[1],"ls")) && !strcmp(argv[2],"--json")) op='Q';

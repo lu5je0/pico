@@ -1,7 +1,7 @@
 use crate::{
     config::FONT,
     transport::{Event, Pty, Relay, RemoteSession, Target},
-    vt::{Frame, Terminal},
+    vt::{CursorKind, Frame, Terminal},
 };
 use gpui::{prelude::*, *};
 use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc, time::Duration};
@@ -28,14 +28,19 @@ pub struct Pane {
     focus: FocusHandle,
     cell: (f32, f32),
     bounds: Bounds<Pixels>,
+    // grid is the client's physical PTY offer. The remote canvas can have
+    // another aspect ratio while this device is watching the active client.
     grid: (u16, u16, u16, u16),
+    viewport: Option<(u16, u16, bool)>,
     selection: Option<(usize, usize)>,
     dragging: bool,
     wheel: f32,
     preedit: String,
     ime: Bounds<Pixels>,
+    ime_focused: bool,
     frame: Option<Frame>,
     generation: u64,
+    resize_retry: bool,
 }
 impl EventEmitter<Notice> for Pane {}
 impl Focusable for Pane {
@@ -73,18 +78,22 @@ impl Pane {
             cell: (10., 22.),
             bounds: Bounds::default(),
             grid: (100, 32, 10, 22),
+            viewport: None,
             selection: None,
             dragging: false,
             wheel: 0.,
             preedit: String::new(),
             ime: Bounds::default(),
+            ime_focused: false,
             frame: None,
             generation: 0,
+            resize_retry: false,
         };
         p.start(cx);
         p
     }
     fn start(&mut self, cx: &mut Context<Self>) {
+        self.viewport = None;
         self.generation += 1;
         let generation = self.generation;
         let (tx, rx) = async_channel::bounded(32);
@@ -129,10 +138,26 @@ impl Pane {
                             match event {
                                 Event::Data(data) => {
                                     let reply = p.vt.write(&data);
-                                    if !reply.is_empty() {
+                                    if !reply.is_empty() && !p.previewing() {
                                         p.raw(&reply);
                                     }
                                     p.frame = None;
+                                }
+                                Event::Viewport { cols, rows, owner } => {
+                                    // Apply before the following snapshot bytes, even in a hidden tab.
+                                    if p.vt.resize(cols, rows, p.grid.2, p.grid.3) {
+                                        let changed = p.previewing() == owner;
+                                        p.viewport = Some((cols, rows, owner));
+                                        let reply = p.vt.drain_replies();
+                                        if owner && !reply.is_empty() {
+                                            p.raw(&reply)
+                                        }
+                                        p.frame = None;
+                                        p.selection = None;
+                                        if changed {
+                                            cx.emit(Notice::Changed);
+                                        }
+                                    }
                                 }
                                 Event::Persistent(id) => {
                                     p.id = Some(id);
@@ -260,34 +285,59 @@ impl Pane {
             }
         }
     }
+    pub fn previewing(&self) -> bool {
+        matches!(self.viewport, Some((_, _, false)))
+    }
+    fn canvas_size(&self) -> (u16, u16) {
+        self.viewport
+            .map(|(c, r, _)| (c, r))
+            .unwrap_or((self.grid.0, self.grid.1))
+    }
     fn index(&self, pt: Point<Pixels>) -> usize {
         let x = (f32::from(pt.x - self.bounds.left()) / self.cell.0)
             .floor()
-            .clamp(0., self.grid.0 as f32 - 1.) as usize;
+            .clamp(0., self.canvas_size().0 as f32 - 1.) as usize;
         let y = (f32::from(pt.y - self.bounds.top()) / self.cell.1)
             .floor()
-            .clamp(0., self.grid.1 as f32 - 1.) as usize;
-        y * self.grid.0 as usize + x
+            .clamp(0., self.canvas_size().1 as f32 - 1.) as usize;
+        y * self.canvas_size().0 as usize + x
     }
-    fn report(&self, pt: Point<Pixels>, button: u8, up: bool) -> bool {
-        if !(self.vt.mode(1000) || self.vt.mode(1002) || self.vt.mode(1003)) {
+    fn tracks_mouse(&self) -> bool {
+        self.vt.mode(1000) || self.vt.mode(1002) || self.vt.mode(1003)
+    }
+    fn report(&self, pt: Point<Pixels>, button: u8, up: bool, mods: Modifiers) -> bool {
+        if !self.tracks_mouse() {
             return false;
         }
-        let i = self.index(pt);
-        let cols = self.grid.0 as usize;
-        let (x, y) = (i % cols + 1, i / cols + 1);
-        if self.vt.mode(1006) {
+        let (cols, rows) = self.canvas_size();
+        let pixels = self.vt.mode(1016);
+        // Coordinates are relative to the PTY surface, excluding all chrome,
+        // padding and shadow. SGR 1016 is one-based in physical pixels.
+        let x = mouse_coord(
+            (pt.x - self.bounds.left()).into(),
+            self.cell.0,
+            cols,
+            if pixels { self.grid.2 } else { 1 },
+        );
+        let y = mouse_coord(
+            (pt.y - self.bounds.top()).into(),
+            self.cell.1,
+            rows,
+            if pixels { self.grid.3 } else { 1 },
+        );
+        let flags = 8 * u8::from(mods.alt) + 16 * u8::from(mods.control);
+        if pixels || self.vt.mode(1006) {
             let end = if up { 'm' } else { 'M' };
-            self.raw(format!("\x1b[<{button};{x};{y}{end}").as_bytes());
+            self.raw(format!("\x1b[<{};{x};{y}{end}", button + flags).as_bytes());
         } else {
             self.raw(&[
                 27,
                 91,
                 77,
-                32 + if up { 3 } else { button },
+                32 + flags + if up { 3 } else { button },
                 (x + 32).min(255) as u8,
                 (y + 32).min(255) as u8,
-            ])
+            ]);
         }
         true
     }
@@ -299,7 +349,7 @@ impl Pane {
             MouseButton::Middle => 1,
             _ => 2,
         };
-        if !e.modifiers.shift && self.report(e.position, code, false) {
+        if !e.modifiers.shift && self.report(e.position, code, false, e.modifiers) {
             self.dragging = false;
             return;
         }
@@ -343,8 +393,17 @@ impl Pane {
                 self.selection = Some((start, self.index(e.position)));
                 cx.notify()
             }
-        } else if !e.modifiers.shift && (self.vt.mode(1003) || e.dragging() && self.vt.mode(1002)) {
-            self.report(e.position, if e.dragging() { 32 } else { 35 }, false);
+        } else if !e.modifiers.shift
+            && (!self.previewing() || e.pressed_button.is_some())
+            && (self.vt.mode(1003) || e.pressed_button.is_some() && self.vt.mode(1002))
+        {
+            let motion = match e.pressed_button {
+                Some(MouseButton::Left) => 32,
+                Some(MouseButton::Middle) => 33,
+                Some(MouseButton::Right) => 34,
+                _ => 35,
+            };
+            self.report(e.position, motion, false, e.modifiers);
         }
     }
     fn up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -354,7 +413,7 @@ impl Pane {
             _ => 2,
         };
         if !self.dragging && !e.modifiers.shift {
-            self.report(e.position, code, true);
+            self.report(e.position, code, true, e.modifiers);
         }
         if self.dragging && self.selection.is_some_and(|(a, b)| a == b) {
             self.selection = None;
@@ -364,7 +423,7 @@ impl Pane {
     }
     fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         let d = f32::from(e.delta.pixel_delta(px(self.cell.1)).y) / self.cell.1;
-        if e.modifiers.control {
+        if e.modifiers.control && !self.tracks_mouse() {
             if d != 0. {
                 cx.emit(Notice::Zoom(d.signum()))
             }
@@ -378,9 +437,9 @@ impl Pane {
         }
         let count = n.unsigned_abs().min(80);
         let btn = if n > 0 { 64 } else { 65 };
-        if !e.modifiers.shift && self.report(e.position, btn, false) {
+        if !e.modifiers.shift && self.report(e.position, btn, false, e.modifiers) {
             for _ in 1..count {
-                self.report(e.position, btn, false);
+                self.report(e.position, btn, false, e.modifiers);
             }
         } else if self.vt.mode(1049) || self.vt.mode(47) {
             for _ in 0..count {
@@ -392,6 +451,11 @@ impl Pane {
             self.frame = None;
             cx.notify()
         }
+    }
+    pub fn invalidate_grid(&mut self, cx: &mut Context<Self>) {
+        self.frame = None;
+        self.resize_retry = false;
+        cx.notify();
     }
     fn paint(&mut self, area: Bounds<Pixels>, w: &mut Window, cx: &mut App) {
         let zoom = w.scale_factor().max(1.);
@@ -407,10 +471,20 @@ impl Pane {
             (ch * zoom).round() as u16,
         );
         self.bounds = area;
-        self.cell = (cw, ch);
         if self.grid != dims {
+            let (vt_cols, vt_rows) = self
+                .viewport
+                .map(|(c, r, _)| (c, r))
+                .unwrap_or((cols, rows));
+            if !self.vt.resize(vt_cols, vt_rows, dims.2, dims.3) {
+                if !self.resize_retry {
+                    self.resize_retry = true;
+                    w.request_animation_frame();
+                }
+                return;
+            }
+            self.resize_retry = false;
             self.grid = dims;
-            self.vt.resize(cols, rows, dims.2, dims.3);
             if let Some(p) = self.pty.as_ref() {
                 p.resize(
                     cols,
@@ -419,12 +493,29 @@ impl Pane {
                     rows.saturating_mul(dims.3),
                 );
             }
+            // Mode 2048 writes a reply during resize, without another read.
+            let reply = self.vt.drain_replies();
+            if !reply.is_empty() && !self.previewing() {
+                self.raw(&reply);
+            }
             self.frame = None;
             self.selection = None
         }
-        let focused = self.focus.is_focused(w);
+        let fit = if self.viewport.is_some() {
+            preview_scale(
+                self.canvas_size(),
+                (cw, ch),
+                (area.size.width.into(), area.size.height.into()),
+            )
+        } else {
+            1.
+        };
+        let (cw, ch, fs) = (cw * fit, ch * fit, fs * fit);
+        let zoom = zoom / fit;
+        self.cell = (cw, ch);
+        let focused = self.focus.is_focused(w) && w.is_window_active();
         let frame = self.frame.get_or_insert_with(|| self.vt.frame());
-        let cursor = frame.cursor;
+        let cursor = frame.cursor_span(focused, !self.preedit.is_empty());
         if !self.textures.is_empty() {
             let current = frame
                 .images
@@ -508,24 +599,34 @@ impl Pane {
             }
         }
         images(w, -1073741824, -1);
-        if let Some((x, y, shape)) = cursor {
-            let mut r = rect(x as usize, y as usize, 1);
-            self.ime = r;
-            if focused && self.preedit.is_empty() {
-                if shape == 1 {
-                    r.size.width = px(1.8)
+        if let Some(span) = cursor {
+            let mut r = rect(span.x, span.y, span.cols);
+            match span.kind {
+                CursorKind::Preedit => {}
+                CursorKind::Outline => {
+                    w.paint_quad(outline(r, rgb(0x928374), BorderStyle::Solid));
                 }
-                if shape == 2 {
-                    r.origin.y += px(ch - 2.);
-                    r.size.height = px(2.)
+                kind => {
+                    if kind == CursorKind::Beam {
+                        r.size.width = px(cw.min(1.8));
+                    } else if kind == CursorKind::Underline {
+                        let thickness = ch.min(2.);
+                        r.origin.y += px(ch - thickness);
+                        r.size.height = px(thickness);
+                    }
+                    w.paint_quad(fill(r, rgb(0xecdbb2)));
                 }
-                w.paint_quad(fill(r, rgb(0xecdbb2)));
-            } else if !focused {
-                w.paint_quad(outline(r, rgb(0x928374), BorderStyle::Solid));
             }
-        } else {
-            self.ime = rect(0, 0, 1)
         }
+        // Avoid publishing a transient (0,0) while a TUI hides the cursor to redraw.
+        if let Some((x, y)) = frame.ime_cell() {
+            let next = rect(x, y, 1);
+            if focused && (!self.ime_focused || self.ime != next) {
+                w.invalidate_character_coordinates();
+            }
+            self.ime = next;
+        }
+        self.ime_focused = focused;
         for (y, cells) in frame.cells.chunks(cols).enumerate() {
             let mut x = 0;
             while x < cols {
@@ -537,7 +638,7 @@ impl Pane {
                 let start = x;
                 let style = |j: usize| {
                     let cell = &cells[j];
-                    let fg = if focused && cursor == Some((j as u16, y as u16, 0)) {
+                    let fg = if cursor.is_some_and(|span| span.inverts(j, y)) {
                         0x191919
                     } else if sel.as_ref().is_some_and(|s| s.contains(&(y * cols + j))) {
                         0xc1c1c1
@@ -550,7 +651,7 @@ impl Pane {
                 x += 1;
                 // Shape ASCII runs together. Wide glyphs always start on the VT cell boundary.
                 if c.text.is_ascii() {
-                    while x < cols && style(x) == (fg, flags) && cells[x].text.is_ascii() {
+                    while x < cols && cells[x].flags == flags && cells[x].text.is_ascii() {
                         x += 1
                     }
                     while x > start + 1 && cells[x - 1].text.is_empty() {
@@ -570,28 +671,55 @@ impl Pane {
                     }
                     s
                 };
-                let width = if text.is_ascii() { Some(px(cw)) } else { None };
+                let ascii = text.is_ascii();
                 let run = TextRun {
                     len: text.len(),
                     font: fonts[(flags & 3) as usize].clone(),
-                    color: rgb(fg).into(),
+                    color: rgb(if ascii { 0xffffff } else { fg }).into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
                 };
                 let line = w
                     .text_system()
-                    .shape_line(text.into(), px(fs), &[run], width);
-                let _ = line.paint(pos(start, y), px(ch), w, cx);
+                    .shape_line(text.into(), px(fs), &[run], None);
+                if ascii {
+                    // Layout does not depend on cursor/selection/ANSI colors.
+                    // Byte indices are cell offsets for this ASCII-only run.
+                    let baseline = (px(ch) + line.ascent - line.descent) * 0.5;
+                    for shaped in &line.runs {
+                        for glyph in &shaped.glyphs {
+                            let col = start + glyph.index;
+                            if col >= x || cells[col].text.is_empty() || cells[col].text == " " {
+                                continue;
+                            }
+                            let mut origin = pos(col, y);
+                            origin.x = px(snap(origin.x.into()));
+                            origin.y += baseline;
+                            let _ = w.paint_glyph(
+                                origin,
+                                shaped.font_id,
+                                glyph.id,
+                                px(fs),
+                                rgb(style(col).0).into(),
+                            );
+                        }
+                    }
+                } else {
+                    let _ = line.paint(pos(start, y), px(ch), w, cx);
+                }
                 for offset in [
                     if flags & 4 != 0 { ch - 2. } else { -1. },
                     if flags & 8 != 0 { ch * 0.54 } else { -1. },
                 ] {
                     if offset >= 0. {
-                        let mut r = rect(start, y, x - start);
-                        r.origin.y += px(offset);
-                        r.size.height = px(1.);
-                        w.paint_quad(fill(r, rgb(fg)))
+                        let span = (x - start).max(c.glyph_width()).min(cols - start);
+                        for col in start..start + span {
+                            let mut r = rect(col, y, 1);
+                            r.origin.y += px(offset);
+                            r.size.height = px(1.);
+                            w.paint_quad(fill(r, rgb(style(col).0)));
+                        }
                     }
                 }
             }
@@ -648,10 +776,9 @@ impl Render for Pane {
             .id("pty")
             .relative()
             .size_full()
-            .bg(rgb(PAPER))
             .overflow_hidden()
             .track_focus(&focus)
-            .cursor_text()
+            .when(!self.tracks_mouse(), |el| el.cursor_text())
             .p(px(self.padding))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::down))
@@ -770,5 +897,45 @@ impl EntityInputHandler for Pane {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         Some(0)
+    }
+}
+
+fn mouse_coord(offset: f32, cell: f32, count: u16, units: u16) -> u32 {
+    let max = count as u32 * units as u32;
+    ((offset * units as f32 / cell).floor() as u32).min(max.saturating_sub(1)) + 1
+}
+fn preview_scale(
+    (cols, rows): (u16, u16),
+    (cw, ch): (f32, f32),
+    (width, height): (f32, f32),
+) -> f32 {
+    (width / (cols as f32 * cw))
+        .min(height / (rows as f32 * ch))
+        .clamp(0.001, 1.)
+}
+#[cfg(test)]
+mod viewport_tests {
+    #[test]
+    fn pointer_coordinates_cover_physical_sgr_and_cell_modes() {
+        assert_eq!(super::mouse_coord(0., 10., 100, 17), 1);
+        assert_eq!(super::mouse_coord(146., 10., 100, 17), 249);
+        assert_eq!(super::mouse_coord(146., 10., 100, 1), 15);
+        assert_eq!(super::mouse_coord(2000., 10., 100, 17), 1700);
+        assert_eq!(super::mouse_coord(-1., 10., 100, 1), 1);
+    }
+    #[test]
+    fn fit_entire_viewport_without_enlarging() {
+        assert_eq!(
+            super::preview_scale((120, 40), (10., 22.), (600., 1200.)),
+            0.5
+        );
+        assert_eq!(
+            super::preview_scale((64, 80), (10., 22.), (1600., 880.)),
+            0.5
+        );
+        assert_eq!(
+            super::preview_scale((64, 30), (10., 22.), (1600., 880.)),
+            1.
+        );
     }
 }

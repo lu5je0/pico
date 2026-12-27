@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""校验本地 PawSSH 安装包，生成与 APK 同目录的静态更新清单。"""
+"""校验本地 pico 安装包，生成与 APK 同目录的静态更新清单。"""
 import argparse
 import hashlib
 import json

@@ -36,6 +36,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && !strcmp(argv[1], "color-status"))
         return access("legacy", F_OK) == 0 || getenv("COLOR_FAIL") != NULL;
+    if (argc == 2 && !strcmp(argv[1], "resize-status"))
+        return access("v130", F_OK) == 0 || getenv("RESIZE_FAIL") != NULL;
+    if (argc == 2 && !strcmp(argv[1], "modes-status"))
+        return access("v131", F_OK) == 0 || getenv("MODES_FAIL") != NULL;
     if (argc == 3 && !strcmp(argv[1], "list") && !strcmp(argv[2], "--json")) {
         if (access("legacy", F_OK) == 0 || access("v121", F_OK) == 0 ||
             getenv("JSON_FAIL") || getenv("COLOR_FAIL"))
@@ -96,7 +100,7 @@ case "$1" in
         # A new client opening the same directory must be blocked here.
         if (exec 8<"$HOME/.local/bin"; flock -n 8); then exit 86; fi
         test -z "$RESTART_FAIL" || exit 87
-        if test -z "$RESTART_STALE"; then rm -f "$HOME/legacy" "$HOME/v121"; fi ;;
+        if test -z "$RESTART_STALE"; then rm -f "$HOME/legacy" "$HOME/v121" "$HOME/v130" "$HOME/v131"; fi ;;
     *) exit 83 ;;
 esac
 """)
@@ -134,8 +138,14 @@ esac
         self.assertEqual(probe(current), "RELAY_READY")
         self.assertEqual(probe(current, COLOR_FAIL="1"), "RELAY_LEGACY")
         self.assertEqual(probe(current, JSON_FAIL="1"), "RELAY_LEGACY")
+        self.assertEqual(probe(current, RESIZE_FAIL="1"), "RELAY_SHARED")
+        self.assertEqual(probe(current, MODES_FAIL="1"), "RELAY_READY")
         self.assertEqual(probe(current, STATUS_FAIL="1"), "RELAY_INSTALL")
         for old, state in (
+            ("e0b225a97d32ebd27ece5a8d949f112106e8338a8a78d35c6db9b6218a2c6cc0", "RELAY_READY"),
+            ("8d08131f4400be0f30841d0c837681b9c8e163301faf3dc0c3c482fd01513710", "RELAY_READY"),
+            ("9b71a88fd0465fd6619938ba697d91b02c6d29445197a28e15332e7141a0378b", "RELAY_SHARED"),
+            ("709e1e903ce384bd788b71a94141840c9ea717700d07885ca539f49e5ca0dcda", "RELAY_SHARED"),
             ("9f021ddce0afe51c24350e16e4ffef4aa32f58d495b057e9aeacd5ffcce5c93b", "RELAY_LEGACY"),
             ("dcce417936acdad0e84548d82084771f462e48e83209da5f0f1bd190f30c74be", "RELAY_LEGACY"),
             ("9692e739dfb4760495fbc508afa341a75ed5ddf1f8ae6bfa2ee07b9b01165b6d", "RELAY_DIRECT"),
@@ -183,7 +193,7 @@ esac
         self.assertFalse((self.home / "relative").exists())
         self.assertTrue(self.unit.exists())
 
-    def test_sharing_capable_update_never_restarts(self):
+    def test_modes_capable_update_never_restarts(self):
         self.install()
         upgraded = self.binary + b"test second version" * 25000
         with self.bin.open("rb") as old:
@@ -225,6 +235,41 @@ esac
         self.install(program=self.binary+b"1.3")
         self.assertEqual(self.calls.read_text().splitlines().count("restart "+NAME),1)
         self.assertFalse((self.home / "v121").exists())
+
+    def test_shared_daemon_pending_until_idle_then_upgrade(self):
+        self.install()
+        (self.home / "v130").touch()
+        upgrade = self.binary+b"1.3.1"
+        for state in ("attached", "detached"):
+            self.install(program=upgrade, pending=True,
+                         LISTING=f"ID\tPID\tSTATE\tROWS\tCOLS\nbadc0ffe\t52\t{state}\t30\t80\n")
+        self.assertNotIn("restart ", self.calls.read_text())
+        self.install(program=upgrade)
+        self.install(program=upgrade)
+        self.assertEqual(self.calls.read_text().splitlines().count("restart "+NAME),1)
+        self.assertFalse((self.home / "v130").exists())
+
+    def test_shared_daemon_restart_must_enable_resize(self):
+        self.install()
+        (self.home / "v130").touch()
+        self.install(success=False, RESTART_STALE="1")
+        self.assertTrue((self.home / "v130").exists())
+        self.install()
+        self.assertFalse((self.home / "v130").exists())
+
+    def test_viewport_daemon_preserves_tabs_until_idle_before_restoring_modes(self):
+        self.install()
+        (self.home / "v131").touch()
+        upgrade = self.binary+b"1.3.2"
+        for state in ("attached", "detached"):
+            self.install(program=upgrade, pending=True,
+                         LISTING=f"ID\tPID\tSTATE\tROWS\tCOLS\nbadc0ffe\t52\t{state}\t30\t80\n")
+        self.assertNotIn("restart ", self.calls.read_text())
+        self.install(program=upgrade, success=False, RESTART_STALE="1")
+        self.install(program=upgrade)
+        self.install(program=upgrade)
+        self.assertEqual(self.calls.read_text().splitlines().count("restart "+NAME),2)
+        self.assertFalse((self.home / "v131").exists())
 
     def test_no_restart_without_positive_idle_check(self):
         self.install()

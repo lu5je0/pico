@@ -8,6 +8,6 @@ fi
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 cargo build --release --locked "$@"
 mkdir -p ../dist
-install -m755 "${CARGO_TARGET_DIR:-target}/release/pawssh" ../dist/pawssh.new-$$
-mv -f ../dist/pawssh.new-$$ ../dist/pawssh
-../dist/pawssh --version
+install -m755 "${CARGO_TARGET_DIR:-target}/release/pico" ../dist/pico.new-$$
+mv -f ../dist/pico.new-$$ ../dist/pico
+../dist/pico --version

@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { BOLD=1, ITALIC=2, UNDERLINE=4, STRIKE=8, SPACER=16, MAX_REPLY=1024*1024 };
+enum { BOLD=1, ITALIC=2, UNDERLINE=4, STRIKE=8, SPACER=16, WIDE=32, MAX_REPLY=1024*1024 };
 enum { MAX_IMAGE_BYTES=24*1024*1024, MAX_IMAGE_SIDE=8192, MAX_PLACEMENTS=2048 };
 
 // Shared layout with src/vt.rs. Most graphemes fit inline. Longer UTF-8
@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     uint16_t cols, rows, x, y;
     uint8_t shape;
+    bool pending_wrap;
 } FrameInfo;
 
 typedef struct {
@@ -237,14 +238,21 @@ bool paw_vt_mode(const PawVt *v, uint16_t number) {
     return ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_MODE, &mode) == GHOSTTY_SUCCESS && mode.value;
 }
 
-void paw_vt_resize(PawVt *v, uint16_t cols, uint16_t rows, uint16_t width, uint16_t height) {
+bool paw_vt_resize(PawVt *v, uint16_t cols, uint16_t rows, uint16_t width, uint16_t height) {
     GhosttySizeReportSize old = v->size;
     if (cols == old.columns && rows == old.rows && width == old.cell_width && height == old.cell_height)
-        return;
+        return true;
+    // libghostty may synchronously issue a mode 2048 size report. Make the
+    // new size visible to the callback, but commit both changes together.
+    size_t pending = v->reply_len;
     v->size = (GhosttySizeReportSize){.columns=cols, .rows=rows, .cell_width=width, .cell_height=height};
-    if (ghostty_terminal_resize(v->terminal, cols, rows, width, height) != GHOSTTY_SUCCESS)
+    if (ghostty_terminal_resize(v->terminal, cols, rows, width, height) != GHOSTTY_SUCCESS) {
         v->size = old;
+        v->reply_len = pending;
+        return false;
+    }
     v->redraw = true;
+    return true;
 }
 
 void paw_vt_scroll(PawVt *v, int32_t lines, bool bottom) {
@@ -308,7 +316,8 @@ static bool render_row(PawVt *v, RenderCell *out, const GhosttyRenderStateColors
                      ((f & GHOSTTY_STYLE_FLAG_ITALIC) ? ITALIC : 0) |
                      (GHOSTTY_STYLE_UNDERLINE(style) ? UNDERLINE : 0) |
                      ((f & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) ? STRIKE : 0) |
-                     (spacer ? SPACER : 0);
+                     (spacer ? SPACER : 0) |
+                     (wide == GHOSTTY_CELL_WIDE_WIDE ? WIDE : 0);
         out->bg = pack(bg);
         out->fg = (f & GHOSTTY_STYLE_FLAG_INVISIBLE) ? out->bg : pack(fg);
         if (spacer || (f & GHOSTTY_STYLE_FLAG_INVISIBLE)) out->len = 0;
@@ -340,8 +349,12 @@ const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
         ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors) != GHOSTTY_SUCCESS ||
         ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &v->row) != GHOSTTY_SUCCESS)
         return NULL;
+    ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &info->pending_wrap);
     if (cursor.visible && cursor.viewport_has_value && cursor.viewport_x < cols && cursor.viewport_y < rows) {
-        info->x = cursor.viewport_x;
+        // DECSCUSR applies to the whole glyph. A CUP command or pending wrap
+        // can leave the real VT cursor on the second cell. Only normalize the
+        // drawing coordinate, preserving the PTY's reported cursor position.
+        info->x = cursor.viewport_x - (cursor.wide_tail && cursor.viewport_x > 0);
         info->y = cursor.viewport_y;
         info->shape = cursor.visual_style == GHOSTTY_CURSOR_STYLE_BAR ? 1 :
                       cursor.visual_style == GHOSTTY_CURSOR_STYLE_UNDERLINE ? 2 : 0;

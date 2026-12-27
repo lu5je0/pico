@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name" translatable="false">PawSSH</string>
+    <string name="app_name" translatable="false">pico</string>
     <color name="terminal_bg">#252525</color>
     <color name="icon_bg">#34283D</color>
     <color name="key_accent">#FCC73C</color>

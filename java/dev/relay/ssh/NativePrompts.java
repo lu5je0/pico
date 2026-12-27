@@ -15,7 +15,6 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Locale;
@@ -186,43 +185,6 @@ final class NativePrompts {
     boolean pinned(String host,int port,byte[] key){
         try{return !destroyed&&fingerprint(key).equals(profiles.known(endpoint(host,port)));}
         catch(Exception failure){return false;}
-    }
-    private static String account(JSONObject profile){
-        return profile.optString("user")+"@"+endpoint(profile.optString("host"),profile.optInt("port"));
-    }
-    byte[] jumpPassword(JSONObject target,JSONObject gateway) throws Exception {
-        if(destroyed||!"password".equals(target.optString("auth"))
-                ||target.optInt("jump")!=gateway.optInt("id")||gateway.optInt("jump")!=0)return null;
-        String address=endpoint(gateway.optString("host"),gateway.optInt("port"));
-        String pin=profiles.known(address);
-        if(pin==null||!profiles.get(target.getInt("id")).optBoolean("saved"))return null;
-        if(!profiles.allowed(target,gateway,pin)){
-            Boolean answer=ask(reply->{
-                CheckBox remember=new CheckBox(screen);
-                remember.setText("记住此跳板机与目标账号的授权");
-                remember.setChecked(false);
-                dialog=new AlertDialog.Builder(screen).setTitle("允许跳板机使用目标密码？")
-                        .setMessage("跳板机  "+account(gateway)+"\n目标  "+account(target)
-                                +"\n\n将通过已验证的 SSH 连接发送已保存的目标密码。跳板机及其管理员可以读取此密码。请仅在信任这台跳板机时允许。")
-                        .setView(remember)
-                        .setPositiveButton("允许发送",(d,w)->{
-                            if(remember.isChecked())profiles.allow(target,gateway,pin);
-                            reply.complete(true);
-                        })
-                        .setNegativeButton("手动输入",(d,w)->reply.complete(false))
-                        .setOnCancelListener(d->reply.complete(false)).show();
-            });
-            if(!Boolean.TRUE.equals(answer))return null;
-        }
-        if(destroyed||!pin.equals(profiles.known(address)))return null;
-        JSONObject saved=profiles.recall(target);
-        if(saved==null)return null;
-        String password=saved.optString("password","");
-        if(password.isEmpty()||password.indexOf('\0')>=0||password.indexOf('\r')>=0||password.indexOf('\n')>=0)return null;
-        byte[] secret=password.getBytes(StandardCharsets.UTF_8);
-        if(secret.length<=4096)return secret;
-        Arrays.fill(secret,(byte)0);
-        return null;
     }
     boolean verify(String host,int port,String algorithm,byte[] key) throws Exception {
         String endpoint=endpoint(host,port);

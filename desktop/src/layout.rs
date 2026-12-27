@@ -110,12 +110,16 @@ impl Node {
 }
 
 pub struct Tab {
+    pub key: usize,
     pub root: Node,
     pub active: View,
 }
 impl Tab {
     pub fn new(pane: View) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
         Self {
+            key: NEXT.fetch_add(1, Ordering::Relaxed),
             root: Node::Leaf(pane.clone()),
             active: pane,
         }

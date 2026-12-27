@@ -1,6 +1,8 @@
 package dev.relay.ssh;
 
 import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Base64;
@@ -14,22 +16,34 @@ public final class RecoveryTest implements Ssh.Listener {
     private final String mode;
     private final CountDownLatch done=new CountDownLatch(1);
     private byte[] supplied;
-    private boolean connected,failed,requested,received;
+    private boolean connected,failed,requested,received,ordinary;
+    private final ArrayList<String> preview=new ArrayList<>();
+    private final ByteArrayOutputStream output=new ByteArrayOutputStream();
+    private final RelayViewport decoder=new RelayViewport(output::writeBytes,
+            (c,r,owner)->preview.add(c+"x"+r+" "+owner+" "+output.size()));
 
     RecoveryTest(String mode,byte[] pin){this.mode=mode;this.pin=pin;}
-    @Override public boolean verify(String host,int port,String algorithm,byte[] raw){return Arrays.equals(pin,raw);}
-    @Override public boolean resuming(){return mode.equals("resume");}
+    @Override public boolean verify(String host,int port,String algorithm,byte[] raw){
+        return !mode.equals("wrong-pin")&&Arrays.equals(pin,raw);
+    }
+    @Override public boolean resuming(){return mode.equals("resume")||mode.equals("view-resume");}
+    @Override public boolean viewport(){return mode.startsWith("view-");}
     @Override public String prepareRelay(Ssh.Remote remote) throws Exception {
+        if(mode.equals("ordinary"))return null;
         if(resuming())require(RelaySessions.read(remote).find(ID)!=null);
         return ID;
     }
+    @Override public Ssh.Host targetCredentials(Ssh.Host endpoint){
+        ordinary=true;
+        return null; // Stop before the direct-tcpip connection, with no password handoff.
+    }
     @Override public byte[] jumpPassword(){
         requested=true;
-        return supplied=mode.equals("manual")?null:"临时 mock $'42".getBytes(StandardCharsets.UTF_8);
+        return supplied=mode.equals("manual")?null:Ssh.passwordBytes("临时 mock $'42");
     }
     @Override public void jumpPasswordFailed(){failed=true;}
     @Override public void connected(){connected=true;}
-    @Override public void data(byte[] bytes){received=true;}
+    @Override public void data(byte[] bytes){received=true;if(viewport())decoder.feed(bytes);}
     @Override public void ended(String reason){done.countDown();}
 
     private static void require(boolean test){if(!test)throw new AssertionError();}
@@ -60,17 +74,52 @@ public final class RecoveryTest implements Ssh.Listener {
     private void run(Ssh.Host gateway) throws Exception {
         Ssh.Host target=new Ssh.Host(mode.equals("invalid")?"bad;host":"box.local",2222,"dev",null,null,null);
         try(Ssh ssh=new Ssh(this)){
-            if(mode.equals("direct"))ssh.connect(gateway,null,80,24);
+            if(mode.equals("direct")||mode.equals("view-direct"))ssh.connect(gateway,null,80,24);
             else ssh.connect(target,gateway,80,24);
             require(done.await(10,TimeUnit.SECONDS));
         }
-        require(connected==!mode.equals("invalid")&&received==connected);
-        require(requested==(mode.equals("manual")||mode.equals("password")||mode.equals("rejected")));
+        require(ordinary==mode.equals("ordinary"));
+        require(connected==!(mode.equals("invalid")||mode.equals("wrong-pin")||ordinary)&&received==connected);
+        require(requested==(mode.equals("manual")||mode.equals("password")||mode.equals("rejected")||mode.equals("view-jump")));
         require(failed==mode.equals("rejected"));
         if(supplied!=null)require(Arrays.equals(supplied,new byte[supplied.length]));
+        if(viewport()){
+            require(preview.equals(java.util.List.of("144x51 false 0","80x24 true 3")));
+            require(output.toString(StandardCharsets.UTF_8).equals("你OK"));
+        }
+    }
+    private static void viewportRecords(){
+        String tag="\033]777;PawSSH;size;";
+        String before="\033[34m你🙂\033[0m\033]0;demo\007\033_Ga=T;AAAA\033\\";
+        String after="\033[6n中文";
+        byte[] stream=(before+tag+"512;256;0\007"+after+tag+"63;27;1\007done").getBytes(StandardCharsets.UTF_8);
+        for(int n=1;n<=stream.length;n++){
+            var output=new ByteArrayOutputStream();
+            var modes=new ArrayList<String>();
+            var decoder=new RelayViewport(output::writeBytes,(c,r,owner)->
+                    modes.add(c+"x"+r+" "+owner+" "+output.toString(StandardCharsets.UTF_8)));
+            for(int i=0;i<stream.length;i+=n)decoder.feed(Arrays.copyOfRange(stream,i,Math.min(stream.length,i+n)));
+            require(modes.equals(java.util.List.of("512x256 false "+before,"63x27 true "+before+after)));
+            require(output.toString(StandardCharsets.UTF_8).equals(before+after+"done"));
+        }
+        for(String invalid:new String[]{"0;1;1","513;2;1","12;257;0","1;1;2","1;2;10",";2;0","1;2;0;","99999999999;0;1","x;1;0"}){
+            var output=new ByteArrayOutputStream();
+            var decoder=new RelayViewport(output::writeBytes,(c,r,owner)->{throw new AssertionError();});
+            byte[] data=(tag+invalid+"\007tail").getBytes(StandardCharsets.UTF_8);
+            for(byte b:data)decoder.feed(new byte[]{b});
+            require(Arrays.equals(data,output.toByteArray()));
+        }
+        require(RelayViewport.fit(600,300,1200,300)==.5f);
+        require(RelayViewport.fit(600,300,600,1200)==.25f);
+        require(RelayViewport.fit(600,300,300,150)==1f);
     }
 
     public static void main(String[] args) throws Exception {
+        viewportRecords();
+        for(String bad:new String[]{"","\n","bad\rvalue","bad\0value","x".repeat(4097),"中".repeat(1366)})
+            require(Ssh.passwordBytes(bad)==null);
+        require(Ssh.passwordBytes("x".repeat(4096)).length==4096);
+        require(Arrays.equals(Ssh.passwordBytes(" 保留 空格 ")," 保留 空格 ".getBytes(StandardCharsets.UTF_8)));
         byte[] pin=Base64.getDecoder().decode(args[1]);
         Ssh.Host gateway=new Ssh.Host("127.0.0.1",Integer.parseInt(args[0]),"fixture","test",null,null);
         try{
@@ -78,7 +127,8 @@ public final class RecoveryTest implements Ssh.Listener {
             throw new AssertionError("unknown fingerprint accepted");
         }catch(com.jcraft.jsch.JSchException expected){}
         routes(Ssh.inspect(gateway,(h,p,key)->Arrays.equals(pin,key),RelaySessions::read));
-        for(String mode:new String[]{"password","rejected","manual","resume","direct","invalid"})
+        for(String mode:new String[]{"password","rejected","manual","resume","direct","invalid","ordinary","wrong-pin",
+                                    "view-resume","view-direct","view-jump"})
             new RecoveryTest(mode,pin).run(gateway);
     }
 }

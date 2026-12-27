@@ -255,7 +255,7 @@ final class ReleaseSource {
             PackageInfo apk = pm.getPackageArchiveInfo(file.getAbsolutePath(), flags);
             PackageInfo installed = pm.getPackageInfo(ctx.getPackageName(), flags);
             if (apk == null || !ctx.getPackageName().equals(apk.packageName))
-                throw new IOException("安装包不属于 PawSSH");
+                throw new IOException("安装包不属于 "+ctx.getString(R.string.app_name));
             if (code(apk) != release.code || !release.name.equals(apk.versionName))
                 throw new IOException("安装包版本与更新清单不符");
             if (code(apk) <= code(installed)) throw new IOException("只能安装更高版本");

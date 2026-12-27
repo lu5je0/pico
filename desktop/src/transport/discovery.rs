@@ -112,7 +112,10 @@ pub fn discover(first: &SshHost) -> Result<Vec<RemoteSession>> {
         linux::execute(None, control.channel(false, Some(cmd)), input, deadline)
     };
     let (_, state) = control.probe(request)?;
-    ensure!(state == "RELAY_READY", "服务器未启用共享会话");
+    ensure!(
+        matches!(state.as_str(), "RELAY_READY" | "RELAY_SHARED"),
+        "服务器未启用共享会话"
+    );
     parse(&request(LIST, &[])?)
 }
 

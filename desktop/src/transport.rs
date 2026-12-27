@@ -69,6 +69,7 @@ pub enum Target {
 #[derive(Debug)]
 pub enum Event {
     Data(Vec<u8>),
+    Viewport { cols: u16, rows: u16, owner: bool },
     Persistent(String),
     Sessions(Vec<RemoteSession>),
     Exit(String),
@@ -85,11 +86,13 @@ pub fn session_id() -> String {
 #[cfg(target_os = "linux")]
 mod credentials;
 #[cfg(target_os = "linux")]
-pub use credentials::{askpass, clear_password, gateway_trusted, save_password};
+pub use credentials::{askpass, clear_password, save_password};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 mod ssh;
+#[cfg(target_os = "linux")]
+mod viewport;
 #[cfg(target_os = "linux")]
 pub use linux::Pty;
 #[cfg(target_os = "linux")]

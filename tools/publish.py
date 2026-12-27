@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""将已构建的 PawSSH APK 和静态清单发布到项目专用的 transfer 目录。"""
+"""将已构建的 pico APK 和静态清单发布到项目专用的 transfer 目录。"""
 import fcntl
 import hashlib
 from http.client import HTTPException
@@ -61,7 +61,7 @@ def fetch(url, limit=65536):
 def check_version(current, live):
     if (not isinstance(live, dict) or live.get("package_name") != PACKAGE
             or type(live.get("version_code")) is not int or live["version_code"] < 1):
-        raise ValueError("远端目录没有有效的 PawSSH 版本清单")
+        raise ValueError("远端目录没有有效的 pico 版本清单")
     code = live["version_code"]
     if code > current["version_code"]:
         raise ValueError("拒绝降级已发布版本")
@@ -72,7 +72,7 @@ def check_version(current, live):
 
 def upload(base, directory):
     command = ["transfer", "--yes", "--entry", "none", "--expire", "never",
-               "--bundle-name", "PawSSH", "--update", bundle_id(base), str(directory)]
+               "--bundle-name", "pico", "--update", bundle_id(base), str(directory)]
     # transfer 遇到非终端 stdin 会忽略文件参数。它的输出可能含有私密链接。
     master, slave = pty.openpty()
     try:

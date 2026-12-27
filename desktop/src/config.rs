@@ -54,17 +54,44 @@ pub struct Handle {
 }
 
 pub fn directory() -> PathBuf {
-    if let Some(s) = env::var_os("PAWSSH_CONFIG_DIR").filter(|s| !s.is_empty()) {
+    if let Some(s) = env::var_os("PICO_CONFIG_DIR")
+        .or_else(|| env::var_os("PAWSSH_CONFIG_DIR"))
+        .filter(|s| !s.is_empty())
+    {
         return s.into();
     }
-    let base = env::var_os("XDG_CONFIG_HOME")
+    home().join(".dotfiles/pico")
+}
+fn home() -> PathBuf {
+    PathBuf::from(env::var_os("HOME").expect("需要 HOME 或 PICO_CONFIG_DIR"))
+}
+fn state_path() -> PathBuf {
+    if let Some(s) = env::var_os("PICO_CONFIG_DIR")
+        .or_else(|| env::var_os("PAWSSH_CONFIG_DIR"))
+        .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(s).join("sessions.json");
+    }
+    env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
-        .filter(|s| s.is_absolute())
-        .unwrap_or_else(|| {
-            PathBuf::from(env::var_os("HOME").expect("需要 HOME 或 PAWSSH_CONFIG_DIR"))
-                .join(".config")
-        });
-    base.join("pawssh")
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(".local/state"))
+        .join("pico/sessions.json")
+}
+fn protect_local_file(dir: &Path) -> Result<()> {
+    use std::io::ErrorKind;
+    fs::create_dir_all(dir)?;
+    let ignore = dir.join(".gitignore");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(ignore)
+    {
+        Ok(mut f) => f.write_all(b"/servers.local.json\n/.*.tmp\n")?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
 }
 
 fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -118,8 +145,13 @@ pub fn same_host(a: &SshHost, b: &SshHost) -> bool {
 impl Settings {
     pub fn load() -> Result<Self> {
         let path = directory().join("settings.json");
-        let cfg: Self = serde_json::from_str(&read_or(&path, "{}")?)
+        let mut cfg: Self = serde_json::from_str(&read_or(&path, "{}")?)
             .with_context(|| format!("读取 {} 失败", path.display()))?;
+        let hosts = directory().join("servers.local.json");
+        if hosts.try_exists()? {
+            cfg.servers = serde_json::from_str(&fs::read_to_string(&hosts)?)
+                .with_context(|| format!("读取 {} 失败", hosts.display()))?;
+        }
         cfg.check()?;
         Ok(cfg)
     }
@@ -168,10 +200,17 @@ impl Settings {
     }
     pub fn save(&self) -> Result<()> {
         self.check()?;
-        atomic(
-            &directory().join("settings.json"),
-            &serde_json::to_vec_pretty(self)?,
-        )
+        let dir = directory();
+        protect_local_file(&dir)?;
+        let mut general = serde_json::to_value(self)?;
+        general.as_object_mut().unwrap().remove("servers");
+        let settings = serde_json::to_vec_pretty(&general)?;
+        let hosts = serde_json::to_vec_pretty(&self.servers)?;
+        let path = dir.join("settings.json");
+        if fs::read(&path).ok().as_ref() != Some(&settings) {
+            atomic(&path, &settings)?;
+        }
+        atomic(&dir.join("servers.local.json"), &hosts)
     }
     pub fn target(&self, p: &Profile, policy: Relay) -> Result<Target> {
         let jump = match p.jump.as_ref() {
@@ -185,7 +224,7 @@ impl Settings {
         })
     }
     pub fn handles(&self) -> Vec<Handle> {
-        let path = directory().join("sessions.json");
+        let path = state_path();
         let mut handles: Vec<Handle> = read_or(&path, "[]")
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -221,18 +260,12 @@ impl Settings {
             gateway: jump.clone(),
             id: token.into(),
         });
-        atomic(
-            &directory().join("sessions.json"),
-            &serde_json::to_vec(&all)?,
-        )
+        atomic(&state_path(), &serde_json::to_vec(&all)?)
     }
     pub fn forget(&self, token: &str) -> Result<()> {
         let mut all = self.handles();
         all.retain(|h| h.id != token);
-        atomic(
-            &directory().join("sessions.json"),
-            &serde_json::to_vec(&all)?,
-        )
+        atomic(&state_path(), &serde_json::to_vec(&all)?)
     }
 }
 

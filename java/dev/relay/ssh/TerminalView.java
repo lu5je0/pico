@@ -12,11 +12,12 @@ final class TerminalView extends View {
     static final int MIN_SP=6, MAX_SP=30, DEFAULT_SP=11;
     static final int DEFAULT_SIDE_DP=1, MAX_SIDE_DP=24;
     static final int DEFAULT_VERTICAL_DP=6, MAX_VERTICAL_DP=48;
-    private static final int MAX_ROWS=256;
+    private static final int MAX_ROWS=RelayViewport.MAX_ROWS;
     interface Callbacks {
         void send(byte[] bytes);
         void typed(String name,boolean ctrl,boolean alt,boolean shift);
         void size(int cols,int rows,int width,int height);
+        void viewportChanged();
         void zoom(int value);
         void copyScreen(String text);
     }
@@ -32,6 +33,13 @@ final class TerminalView extends View {
     private int sideDp=DEFAULT_SIDE_DP,topDp=DEFAULT_VERTICAL_DP,bottomDp=DEFAULT_VERTICAL_DP;
     private int cols=80,rows=24,minRowHeight,baselineOffset,side;
     private float cellWidth=1,cellHeight=1,advance;
+    // Local SSH geometry is independent of the mirrored VT. Geometry changes
+    // and the corresponding native frame snapshot are synchronized on vt.
+    private int localCols=80,localRows=24,viewCols=80,viewRows=24,contentWidth,contentHeight,contentTop;
+    private float localWidth=1,localHeight=1,viewScale=1,viewLeft;
+    private int virtualWidth;
+    private boolean layoutDirty=true;
+    private volatile boolean preview;
     private final int[] rowY=new int[MAX_ROWS+1];
     private int[] cells=new int[4+80*24*5];
     private final char[] glyph=new char[4];
@@ -60,11 +68,11 @@ final class TerminalView extends View {
             public boolean onDown(MotionEvent e){scrollPx=0;return true;}
             public boolean onSingleTapUp(MotionEvent e){
                 if(!pinched&&(vt.mode(1000)||vt.mode(1002)||vt.mode(1003))){
-                    int c=Math.min(cols,1+(int)(Math.max(0,e.getX()-side)/cellWidth));
+                    int c=mouseColumn(e.getX());
                     int r=mouseRow(e.getY());
                     if(vt.mode(1016)){
-                        c=1+(int)(Math.max(0,e.getX()-side)*Math.round(cellWidth)/cellWidth);
-                        r=1+(int)(Math.max(0,e.getY()-rowY[0])*Math.round(cellHeight)/cellHeight);
+                        c=mousePixel(e.getX()-viewLeft,cellWidth,cols);
+                        r=mousePixel(e.getY()-rowY[0],cellHeight,rows);
                     }
                     if(vt.mode(1006)||vt.mode(1016))send("\033[<0;"+c+";"+r+"M\033[<0;"+c+";"+r+"m");
                     else {
@@ -79,15 +87,20 @@ final class TerminalView extends View {
             }
             public boolean onScroll(MotionEvent e1,MotionEvent e2,float x,float y){
                 if(pinched||e2.getPointerCount()!=1)return false;
-                scrollPx-=y;
+                scrollPx-=y/viewScale;
                 int delta=(int)(scrollPx/cellHeight);
                 if(delta==0)return true;
                 scrollPx-=delta*cellHeight;
                 if(vt.mode(1000)||vt.mode(1002)||vt.mode(1003)){
-                    int c=Math.min(cols,1+(int)(Math.max(0,e2.getX()-side)/cellWidth));
+                    int c=mouseColumn(e2.getX());
                     int r=mouseRow(e2.getY());
+                    boolean pixels=vt.mode(1016);
+                    if(pixels){
+                        c=mousePixel(e2.getX()-viewLeft,cellWidth,cols);
+                        r=mousePixel(e2.getY()-rowY[0],cellHeight,rows);
+                    }
                     int wheel=delta>0?64:65;
-                    String event=vt.mode(1006)?"\033[<"+wheel+";"+c+";"+r+"M":
+                    String event=(pixels||vt.mode(1006))?"\033[<"+wheel+";"+c+";"+r+"M":
                         "\033[M"+(char)(wheel+32)+(char)(Math.min(95,c)+32)+(char)(Math.min(95,r)+32);
                     for(int k=0;k<Math.min(Math.abs(delta),8);k++)send(event);
                 }else if(vt.mode(1049)||vt.mode(47)){
@@ -107,8 +120,15 @@ final class TerminalView extends View {
         this.sideDp=sideDp;this.topDp=topDp;this.bottomDp=bottomDp;
         fit();
     }
+    private int mouseColumn(float x){
+        return Math.min(cols,1+(int)(Math.max(0,x-viewLeft)/viewScale/cellWidth));
+    }
+    private int mousePixel(float distance,float cell,int count){
+        int pitch=Math.max(1,Math.round(cell));
+        return Math.min(count*pitch,1+(int)(Math.max(0,distance)/viewScale*pitch/cell));
+    }
     private int mouseRow(float y){
-        int i=Arrays.binarySearch(rowY,0,rows+1,(int)y);
+        int i=Arrays.binarySearch(rowY,0,rows+1,rowY[0]+(int)((y-rowY[0])/viewScale));
         return Math.max(1,Math.min(rows,i>=0?i+1:-i-1));
     }
     private int baseline(int row){
@@ -145,28 +165,73 @@ final class TerminalView extends View {
         int padding=Math.min(total,Math.max(0,getHeight()-minRowHeight));
         if(padding<total)top=Math.round((float)top*padding/total);
         int height=getHeight()-padding;
-        cols=Math.max(2,Math.min(512,(int)(width/advance)));
-        rows=Math.max(1,Math.min(MAX_ROWS,height/minRowHeight));
-        cellWidth=(float)width/cols;
-        cellHeight=(float)height/rows;
-        // Shared integer boundaries distribute residual pixels with no gap after the final row.
-        for(int i=0;i<=rows;i++)rowY[i]=top+(i*height+rows/2)/rows;
-        if(cells.length<4+cols*rows*5)cells=new int[4+cols*rows*5];
-        vt.size(cols,rows,Math.max(1,Math.round(cellWidth)),Math.round(cellHeight));
-        out.size(cols,rows,cols*Math.round(cellWidth),rows*Math.round(cellHeight));
-        byte[] report=vt.write(null);
-        if(report!=null&&report.length!=0)out.send(report);
+        synchronized(vt){
+            contentTop=top;contentWidth=width;contentHeight=height;
+            localCols=Math.max(2,Math.min(RelayViewport.MAX_COLS,(int)(width/advance)));
+            localRows=Math.max(1,Math.min(MAX_ROWS,height/minRowHeight));
+            localWidth=(float)width/localCols;
+            localHeight=(float)height/localRows;
+            // A resize from a real layout change always describes this phone.
+            // Incoming remote dimensions must never feed back into this call.
+            out.size(localCols,localRows,localCols*Math.max(1,Math.round(localWidth)),
+                    localRows*Math.max(1,Math.round(localHeight)));
+            resizeVt(preview?viewCols:localCols,preview?viewRows:localRows);
+            updateGrid();
+        }
         invalidate();
     }
+    private void resizeVt(int c,int r){
+        viewCols=c;viewRows=r;layoutDirty=true;
+        vt.size(c,r,Math.max(1,Math.round(localWidth)),Math.max(1,Math.round(localHeight)));
+        byte[] report=vt.write(null);
+        if(!preview&&report!=null&&report.length!=0)out.send(report);
+    }
+    // Only the UI thread mutates layout buffers, and they remain stable while
+    // drawing even if the SSH reader receives another viewport notification.
+    private void updateGrid(){
+        if(!layoutDirty||contentWidth<=0||contentHeight<=0)return;
+        layoutDirty=false;
+        cols=viewCols;rows=viewRows;
+        virtualWidth=Math.max(1,Math.round(cols*localWidth));
+        int height=Math.max(1,Math.round(rows*localHeight));
+        cellWidth=(float)virtualWidth/cols;
+        cellHeight=(float)height/rows;
+        viewScale=RelayViewport.fit(contentWidth,contentHeight,virtualWidth,height);
+        viewLeft=side+Math.max(0,(contentWidth-virtualWidth*viewScale)/2);
+        // Shared integer boundaries distribute residual pixels with no gap after the final row.
+        for(int i=0;i<=rows;i++)rowY[i]=contentTop+(i*height+rows/2)/rows;
+        if(cells.length<4+cols*rows*5)cells=new int[4+cols*rows*5];
+    }
+    boolean previewing(){return preview;}
+    void remoteSize(int c,int r,boolean owner){
+        if(c<1||c>RelayViewport.MAX_COLS||r<1||r>MAX_ROWS)return;
+        synchronized(vt){
+            if(stopped)return;
+            boolean changed=preview==owner;
+            preview=!owner;
+            if(viewCols!=c||viewRows!=r)resizeVt(c,r);
+            if(changed)post(out::viewportChanged);
+        }
+        postInvalidateOnAnimation();
+    }
     void feed(byte[] bytes){
-        if(stopped)return;
-        byte[] response=vt.write(bytes);
-        if(response!=null&&response.length!=0)out.send(response);
+        synchronized(vt){
+            if(stopped)return;
+            byte[] response=vt.write(bytes);
+            if(!preview&&response!=null&&response.length!=0)out.send(response);
+        }
         postInvalidateOnAnimation();
     }
     void dispose(){stopped=true;images.clear();vt.close();}
     @Override protected void onDetachedFromWindow(){images.clear();super.onDetachedFromWindow();}
-    void reset(){vt.write(new byte[]{27,'c'});invalidate();}
+    void reset(){
+        synchronized(vt){
+            preview=false;
+            vt.write(new byte[]{27,'c'});
+            if(viewCols!=localCols||viewRows!=localRows)resizeVt(localCols,localRows);
+        }
+        invalidate();
+    }
     private void send(String str){
         if(str.isEmpty())return;
         vt.scroll(-999999);
@@ -214,12 +279,18 @@ final class TerminalView extends View {
     }
 
     @Override protected void onDraw(Canvas canvas){
-        if(!vt.frame(cells,images))return;
+        synchronized(vt){
+            updateGrid();
+            if(!vt.frame(cells,images))return;
+        }
         if(images.delay>0)postInvalidateDelayed(images.delay);
         final int cx=cells[0],cy=cells[1],shape=cells[2];
         final int l=side;
         canvas.save();
-        canvas.clipRect(l,rowY[0],getWidth()-l,rowY[rows]);
+        canvas.translate(viewLeft,rowY[0]);
+        canvas.scale(viewScale,viewScale);
+        canvas.translate(-l,-rowY[0]);
+        canvas.clipRect(l,rowY[0],l+virtualWidth,rowY[rows]);
         images.draw(canvas,0,l,rowY[0],cellWidth,cellHeight);
         for(int y=0;y<rows;y++){
             int top=rowY[y],bottom=rowY[y+1];
@@ -251,7 +322,7 @@ final class TerminalView extends View {
         images.draw(canvas,2,l,rowY[0],cellWidth,cellHeight);
         if(!composing.isEmpty()&&cx>=0&&cy>=0&&cy<rows){
             float pad=dp(1),w=preeditInk.measureText(composing)+2*pad;
-            float x=Math.max(l,Math.min(l+cx*cellWidth,getWidth()-l-w));
+            float x=Math.max(l,Math.min(l+cx*cellWidth,l+virtualWidth-w));
             float center=(rowY[cy]+rowY[cy+1])*.5f;
             float half=(rowY[cy+1]-rowY[cy])*.4f;
             bg.setColor(0xffebdcb2);
@@ -261,7 +332,8 @@ final class TerminalView extends View {
         canvas.restore();
     }
     String visibleText(){
-        StringBuilder result=new StringBuilder();vt.frame(cells);
+        StringBuilder result=new StringBuilder();
+        synchronized(vt){updateGrid();vt.frame(cells);}
         for(int row=0;row<rows;row++){
             int start=result.length();
             for(int col=0;col<cols;col++){

@@ -51,6 +51,6 @@ mkdir -p dist
 out="dist/RelaySSH-$version.apk"
 cp "$apk" "$out"
 # Keep the feed filename accepted by installed 0.1.2 and 0.1.3 clients.
-cp "$out" "dist/PawSSH-$version.apk"
+cp "$out" "dist/pico-$version.apk"
 sha256sum "$out"
 python3 tools/release.py --aapt "$tools/aapt"

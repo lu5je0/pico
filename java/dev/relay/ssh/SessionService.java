@@ -13,7 +13,7 @@ public final class SessionService extends Service {
                 new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT|Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
         startForeground(71,new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_terminal)
-                .setContentTitle("PawSSH").setContentText("正在保持 SSH 会话，点按返回终端")
+                .setContentTitle(getString(R.string.app_name)).setContentText("正在保持 SSH 会话，点按返回终端")
                 .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).build());
         return START_NOT_STICKY;
     }

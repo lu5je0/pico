@@ -26,7 +26,6 @@ pub struct Editor {
     fields: Vec<Entity<Field>>,
     profile: Option<Profile>,
     original: String,
-    trust: bool,
     clear: bool,
     busy: bool,
 }
@@ -44,7 +43,6 @@ enum Op {
     Install,
     Persist,
     Jump,
-    Trust,
     Clear,
     Save(bool),
     Binding(String),
@@ -176,8 +174,20 @@ impl Desktop {
         match &self.overlay {
             Layer::Settings => {
                 rows.push(Item::new(
+                    "history",
+                    "恢复会话",
+                    if self.has_sessions() { "有会话" } else { "" },
+                    Go(Layer::Sessions),
+                ));
+                rows.push(Item::new(
+                    "plus",
+                    "连接服务器",
+                    "右键 ＋",
+                    Go(Layer::Servers(25)),
+                ));
+                rows.push(Item::new(
                     "server",
-                    "服务器".to_owned(),
+                    "管理服务器".to_owned(),
                     format!("{} 台", self.settings.servers.len()),
                     Go(Layer::Hosts),
                 ));
@@ -224,14 +234,6 @@ impl Desktop {
                     Jump,
                 ));
                 rows.push(Item::new("history", "持久化", mark(p.persistent), Persist));
-                if p.jump.is_some() && p.persistent {
-                    rows.push(Item::new(
-                        "check",
-                        "允许跳板机使用目标密码",
-                        mark(e.trust),
-                        Trust,
-                    ))
-                }
                 if !p.address.credential.is_empty() {
                     rows.push(Item::new(
                         "close",
@@ -351,10 +353,6 @@ impl Desktop {
         });
         self.popup(Layer::Host, w, cx);
         let a = &p.address;
-        let trust = self
-            .settings
-            .via(&p)
-            .is_some_and(|g| transport::gateway_trusted(a, &g.address));
         let mut fields = vec![];
         for (s, hint) in [
             (p.name.clone(), "名称"),
@@ -378,7 +376,6 @@ impl Desktop {
             fields,
             profile: Some(p),
             original: String::new(),
-            trust,
             clear: false,
             busy: false,
         });
@@ -409,16 +406,6 @@ impl Desktop {
             a.credential = old.credential.clone()
         }
         p.address = a;
-        let gw = self.settings.via(&p).map(|g| g.address.clone());
-        let trust = e.trust && p.persistent;
-        if let Some(g) = &gw
-            && !p.address.credential.is_empty()
-            && password.is_empty()
-            && transport::gateway_trusted(&p.address, g) != trust
-            && p.persistent
-        {
-            anyhow::bail!("变更跳板机授权时请重新输入密码，或清除已存密码")
-        }
         if p.persistent && p.jump.is_some() && p.address.user.is_empty() {
             anyhow::bail!("跳板持久会话需要填写目标用户名")
         }
@@ -430,9 +417,6 @@ impl Desktop {
             settings.servers.push(p.clone())
         }
         settings.check()?;
-        if trust && password.is_empty() && p.address.credential.is_empty() && !e.clear {
-            anyhow::bail!("请填写需要保存的目标密码")
-        }
         if !changed {
             settings.save()?;
             self.saved(settings, p, connect, w, cx);
@@ -445,11 +429,7 @@ impl Desktop {
                 .background_executor()
                 .spawn(async move {
                     if !password.is_empty() {
-                        let token = transport::save_password(
-                            &p.address,
-                            &password,
-                            gw.as_ref().filter(|_| trust),
-                        )?;
+                        let token = transport::save_password(&p.address, &password)?;
                         p.address.credential = token;
                         settings
                             .servers
@@ -516,7 +496,7 @@ impl Desktop {
         use Op::*;
         match op {
             Back => match self.overlay {
-                Layer::Keys | Layer::Hosts | Layer::Appearance => {
+                Layer::Sessions | Layer::Keys | Layer::Hosts | Layer::Appearance => {
                     self.popup(Layer::Settings, w, cx)
                 }
                 Layer::Host | Layer::Install(_) | Layer::Delete(_) => {
@@ -583,7 +563,7 @@ impl Desktop {
                     self.popup(Layer::Hosts, w, cx)
                 }
             }
-            Jump | Persist | Clear | Trust => {
+            Jump | Persist | Clear => {
                 let e = self.editor.as_mut().unwrap();
                 let p = e.profile.as_mut().unwrap();
                 match op {
@@ -601,20 +581,8 @@ impl Desktop {
                         }
                         let pos = options.iter().position(|o| o == &p.jump).unwrap_or(0);
                         p.jump = options[(pos + 1) % options.len()].clone();
-                        e.trust = self
-                            .settings
-                            .via(p)
-                            .is_some_and(|g| transport::gateway_trusted(&p.address, &g.address));
                     }
                     Persist => p.persistent = !p.persistent,
-                    Trust => {
-                        e.trust = !e.trust;
-                        if e.trust {
-                            self.message =
-                                "仅信任自己的跳板机。新建持久化连接时，跳板机可读取目标密码。"
-                                    .into()
-                        }
-                    }
                     Clear => e.clear = !e.clear,
                     _ => {}
                 }
@@ -643,7 +611,6 @@ impl Desktop {
                     fields: vec![field],
                     profile: None,
                     original: line,
-                    trust: false,
                     clear: false,
                     busy: false,
                 })
@@ -803,11 +770,11 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (title, x, size) = match &self.overlay {
-            Layer::Settings => ("设置", 5., 260.),
+            Layer::Settings => ("pico", 5., 272.),
             Layer::Hosts => ("服务器", 5., 366.),
             Layer::Servers(x) => ("连接服务器", *x as f32 - 20., 382.),
             Layer::Host => ("服务器配置", 5., 415.),
-            Layer::Sessions => ("恢复会话", 37., 456.),
+            Layer::Sessions => ("恢复会话", 5., 456.),
             Layer::Keys => ("快捷键", 5., 500.),
             Layer::Binding => ("编辑快捷键", 5., 500.),
             Layer::Appearance => ("外观", 5., 290.),
@@ -817,7 +784,7 @@ impl Desktop {
             Layer::TabMenu => ("当前标签", 74., 265.),
             Layer::Delete(_) => ("删除服务器", 5., 320.),
             Layer::Install(_) => ("安装持久化服务", 5., 365.),
-            Layer::End(..) => ("结束会话", 37., 365.),
+            Layer::End(..) => ("结束会话", 5., 365.),
             _ => ("切换标签", 74., 320.),
         };
         let size = f32::min(size, width - 14.);
@@ -873,6 +840,7 @@ impl Desktop {
         let back = matches!(
             self.overlay,
             Layer::Hosts
+                | Layer::Sessions
                 | Layer::Host
                 | Layer::Keys
                 | Layer::Binding

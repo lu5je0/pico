@@ -30,18 +30,52 @@ const ARM: &[u8] = include_bytes!("../../../assets/relay/relay-server-aarch64");
 const ENDED: &str = "远端会话已结束";
 const LIST: &str = r#"exec "$HOME/.local/bin/relay-server" list --json"#;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Capability {
     Absent,
     Legacy,
     Shared,
+    Viewport,
+}
+
+impl Capability {
+    fn probe(state: &str, install: bool, via: bool) -> Result<Self> {
+        Ok(match state {
+            "RELAY_READY" => Self::Viewport,
+            "RELAY_SHARED" if !install => Self::Shared,
+            "RELAY_LEGACY" if !install => Self::Legacy,
+            "RELAY_DIRECT" if !install && !via => Self::Legacy,
+            "RELAY_SHARED" | "RELAY_LEGACY" | "RELAY_DIRECT" | "RELAY_INSTALL" => Self::Absent,
+            _ => bail!("无法确认 Relay Server 状态"),
+        })
+    }
+
+    fn shared(self) -> bool {
+        matches!(self, Self::Shared | Self::Viewport)
+    }
+
+    fn interactive_command(self, args: &str) -> String {
+        let prefix = if self == Self::Viewport {
+            "PAWSSH_VIEWPORT=1 "
+        } else {
+            ""
+        };
+        format!(r#"{prefix}exec "$HOME/.local/bin/relay-server" {args}"#)
+    }
 }
 
 enum Login {
     Interactive,
+    VerifyGateway,
     Batch,
     SilentPassword,
     Password,
+}
+
+fn new_password_jump(target: &SshHost, via: bool, relay: &Relay) -> bool {
+    via && !target.user.is_empty()
+        && !target.credential.is_empty()
+        && matches!(relay, Relay::Auto(_) | Relay::Install(_))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -153,7 +187,7 @@ struct Control {
 
 impl Control {
     fn new() -> Result<Self> {
-        let dir = PathBuf::from(format!("/tmp/pawssh-{}", session_id()));
+        let dir = PathBuf::from(format!("/tmp/pico-{}", session_id()));
         DirBuilder::new().mode(0o700).create(&dir)?;
         Ok(Self {
             socket: dir.join("control"),
@@ -178,7 +212,11 @@ impl Control {
                 "-oConnectionAttempts=1",
             ]);
         }
-        if matches!(login, Login::Batch) {
+        if matches!(login, Login::VerifyGateway) {
+            // A gateway which may receive the target password must have a
+            // verified key even if a user's wildcard SSH config opts out.
+            cmd.arg("-oStrictHostKeyChecking=ask");
+        } else if matches!(login, Login::Batch) {
             cmd.args(["-oBatchMode=yes", "-oPreferredAuthentications=publickey"]);
         } else if matches!(login, Login::Password | Login::SilentPassword) {
             // Authenticate only to a previously trusted host. All other
@@ -215,6 +253,7 @@ impl Control {
         worker: &mut Worker,
         host: &SshHost,
         via: Option<&Control>,
+        verify_gateway: bool,
     ) -> Result<Terminal> {
         if !host.credential.is_empty() {
             let secret = credentials::lookup(worker, host);
@@ -239,8 +278,13 @@ impl Control {
                 ))?,
             }
         }
-        let mut tty = worker.start(self.master(host, Login::Interactive, via))?;
-        if let Some(status) = worker.interact(&mut tty, Some(&self.socket))? {
+        let login = if verify_gateway {
+            Login::VerifyGateway
+        } else {
+            Login::Interactive
+        };
+        let mut tty = worker.start(self.master(host, login, via))?;
+        if let Some(status) = worker.interact(&mut tty, Some(&self.socket), false)? {
             bail!("{}", exit_reason(status, false));
         }
         Ok(tty)
@@ -250,23 +294,12 @@ impl Control {
         &self,
         worker: &Worker,
         target: &SshHost,
-        gateway: &SshHost,
         route: &str,
         shared: bool,
     ) -> Result<()> {
-        if target.credential.is_empty() {
-            return Ok(());
-        }
-        if !credentials::gateway_trusted(target, gateway) {
-            return worker.emit(Event::Data(
-                "\r\n未授权此跳板机使用目标密码，请在终端登录。\r\n"
-                    .as_bytes()
-                    .to_vec(),
-            ));
-        }
         if shared {
             let command = format!(r#"exec "$HOME/.local/bin/relay-server" prepare-jump {route}"#);
-            let prepared = credentials::lookup(worker, target)
+            let prepared = credentials::jump_password(worker, target)
                 .and_then(|password| self.request(worker, &command, &password.0));
             if prepared.is_ok_and(|reply| reply.is_empty()) {
                 return Ok(());
@@ -330,15 +363,10 @@ impl Control {
     fn ready(&self, worker: &Worker, relay: &Relay, via: bool) -> Result<Capability> {
         let (program, state) = self.probe(|cmd, bytes| self.request(worker, cmd, bytes))?;
         let install = matches!(relay, Relay::Install(_));
-        match state.as_str() {
-            "RELAY_READY" => return Ok(Capability::Shared),
-            "RELAY_LEGACY" if !install => return Ok(Capability::Legacy),
-            "RELAY_DIRECT" if !install && !via => return Ok(Capability::Legacy),
-            "RELAY_LEGACY" | "RELAY_DIRECT" | "RELAY_INSTALL" => {}
-            _ => bail!("无法确认 Relay Server 状态"),
-        }
+        let current = Capability::probe(&state, install, via)?;
+        // Explicit upgrades also cover compatible patch versions with the same probe result.
         if !install {
-            return Ok(Capability::Absent);
+            return Ok(current);
         }
         worker.emit(Event::Data(
             "\r\n正在安装 Relay Server…\r\n".as_bytes().to_vec(),
@@ -349,7 +377,7 @@ impl Control {
             .replace("__RELAY_UNIT_B64__", &STANDARD.encode(UNIT));
         let result = self.request(worker, "sh -s", script.as_bytes())?;
         match result.lines().last() {
-            Some("RELAY_READY") => Ok(Capability::Shared),
+            Some("RELAY_READY") => Ok(Capability::Viewport),
             Some("RELAY_PENDING") => {
                 worker.emit(Event::Data("\r\n文件已更新，现有持久会话已保留。结束全部持久会话后，请再次安装以启用新版。\r\n本次使用普通 SSH。\r\n".as_bytes().to_vec()))?;
                 Ok(Capability::Absent)
@@ -385,16 +413,19 @@ impl Worker {
     fn terminal(
         &mut self,
         command: Command,
-        session: Option<(&str, Option<&Control>)>,
+        session: Option<(&str, &Control, Capability)>,
     ) -> Result<String> {
         let mut tty = self.start(command)?;
-        if let Some((id, control)) = session {
+        if let Some((id, control, capability)) = session {
             self.emit(Event::Persistent(id.to_owned()))?;
-            if let Some(control) = control {
+            if capability.shared() {
                 discovery::after_attach(self, control);
             }
         }
-        let status = self.interact(&mut tty, None)?.context("SSH 退出状态丢失")?;
+        let viewport = session.is_some_and(|(_, _, cap)| cap == Capability::Viewport);
+        let status = self
+            .interact(&mut tty, None, viewport)?
+            .context("SSH 退出状态丢失")?;
         Ok(exit_reason(status, session.is_some()))
     }
 
@@ -408,8 +439,9 @@ impl Worker {
             return self.terminal(ordinary(host, None), None);
         }
         let control = Control::new()?;
-        let _master = control.authenticate(self, jump.unwrap_or(host), None)?;
         let via = jump.is_some();
+        let prepare = new_password_jump(host, via, relay);
+        let _master = control.authenticate(self, jump.unwrap_or(host), None, prepare)?;
         let enabled = match relay {
             Relay::Off => Capability::Absent,
             Relay::Auto(_) if via && host.user.is_empty() => Capability::Absent,
@@ -426,7 +458,7 @@ impl Worker {
             if via && !host.credential.is_empty() {
                 // Ordinary tunnels authenticate end-to-end from this computer.
                 let target = Control::new()?;
-                let _inner = target.authenticate(self, host, Some(&control))?;
+                let _inner = target.authenticate(self, host, Some(&control), false)?;
                 return self.terminal(target.channel(true, None), None);
             }
             let cmd = if via {
@@ -436,7 +468,7 @@ impl Worker {
             };
             return self.terminal(cmd, None);
         }
-        if enabled == Capability::Shared {
+        if enabled.shared() {
             if let Relay::Resume(id) | Relay::End(id) = relay {
                 // A saved profile or a background discovery result may be stale.
                 // Recheck routing metadata on the actual authenticated connection.
@@ -458,16 +490,12 @@ impl Worker {
             }
             Relay::Resume(id) => (id, format!("resume {id}")),
             Relay::Auto(id) | Relay::Install(id) => {
-                if let Some(gateway) = jump {
+                if via {
                     let port = port(host);
                     let route = format!("{id} {} {port} {}", hostname(&host.host), host.user);
-                    control.prepare_jump(
-                        self,
-                        host,
-                        gateway,
-                        &route,
-                        enabled == Capability::Shared,
-                    )?;
+                    if prepare {
+                        control.prepare_jump(self, host, &route, enabled.shared())?;
+                    }
                     (id, format!("jump {route}"))
                 } else {
                     (id, format!("attach {id}"))
@@ -476,8 +504,8 @@ impl Worker {
             Relay::Off => unreachable!(),
         };
         self.terminal(
-            control.channel(true, Some(&format!("{command} {args}"))),
-            Some((id, (enabled == Capability::Shared).then_some(&control))),
+            control.channel(true, Some(&enabled.interactive_command(&args))),
+            Some((id, &control, enabled)),
         )
     }
 }
@@ -485,6 +513,56 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn viewport_is_only_enabled_for_new_interactive_channels() {
+        let previous = Capability::probe("RELAY_SHARED", false, true).unwrap();
+        assert_eq!(previous, Capability::Shared);
+        assert!(previous.shared());
+        assert_eq!(
+            Capability::probe("RELAY_SHARED", true, true).unwrap(),
+            Capability::Absent
+        );
+        let current = Capability::probe("RELAY_READY", false, true).unwrap();
+        assert!(current.shared());
+        for verb in ["attach", "resume", "jump"] {
+            let args = format!("{verb} {}", session_id());
+            let old = format!(r#"exec "$HOME/.local/bin/relay-server" {args}"#);
+            assert_eq!(previous.interactive_command(&args), old);
+            assert_eq!(
+                current.interactive_command(&args),
+                format!("PAWSSH_VIEWPORT=1 {old}")
+            );
+        }
+        assert!(LIST.starts_with("exec "));
+    }
+    #[test]
+    fn only_new_persistent_jumps_use_the_saved_target_password() {
+        let mut host = SshHost {
+            host: "box".into(),
+            user: "dev".into(),
+            credential: session_id(),
+            ..Default::default()
+        };
+        let auto = Relay::Auto(session_id());
+        assert!(new_password_jump(&host, true, &auto));
+        assert!(new_password_jump(
+            &host,
+            true,
+            &Relay::Install(session_id())
+        ));
+        assert!(!new_password_jump(&host, false, &auto));
+        assert!(!new_password_jump(&host, true, &Relay::Off));
+        assert!(!new_password_jump(
+            &host,
+            true,
+            &Relay::Resume(session_id())
+        ));
+        assert!(!new_password_jump(&host, true, &Relay::End(session_id())));
+        host.credential = format!("{}:{}", session_id(), "b".repeat(64));
+        assert!(new_password_jump(&host, true, &auto));
+        host.credential.clear();
+        assert!(!new_password_jump(&host, true, &auto));
+    }
     #[test]
     fn relay_argument_validation() {
         let id = session_id();

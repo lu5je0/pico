@@ -47,7 +47,10 @@ final class RelayInstaller {
         return abi==null?null:new RelayInstaller(ctx.getApplicationContext(),abi);
     }
 
-    enum State { READY, LEGACY, DIRECT_ONLY, UNAVAILABLE }
+    enum State {
+        READY, SHARED, LEGACY, DIRECT_ONLY, UNAVAILABLE;
+        boolean shared(){return this==READY||this==SHARED;}
+    }
 
     State probe(Ssh.Remote channel) throws Exception {
         byte[] binary=asset("relay-server-"+arch);
@@ -55,6 +58,7 @@ final class RelayInstaller {
         String status=channel.exec("sh -s",probe.getBytes(StandardCharsets.UTF_8));
         return switch(status){
             case "RELAY_READY" -> State.READY;
+            case "RELAY_SHARED" -> State.SHARED;
             case "RELAY_LEGACY" -> State.LEGACY;
             case "RELAY_DIRECT" -> State.DIRECT_ONLY;
             case "RELAY_INSTALL" -> State.UNAVAILABLE;

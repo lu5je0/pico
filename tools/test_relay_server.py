@@ -113,7 +113,7 @@ class RelayTests(unittest.TestCase):
         self.p.wait(timeout=4)
 
     def test_host_isolation(self):
-        self.assertEqual(self.command('version').stdout, b'relay-server 1.3.0\n')
+        self.assertEqual(self.command('version').stdout, b'relay-server 1.3.2\n')
         help_text=self.command('--help')
         self.assertEqual(help_text.returncode,0)
         for token in (b'list',b'--json',b'stop --all',b'resume',b'jump ID HOST PORT USER'):
@@ -195,7 +195,8 @@ class RelayTests(unittest.TestCase):
             self.assertNotIn(b'ONLY-IN-SCREEN',self.command('list','--json').stdout)
             item=self.metadata()[SESSION]
             self.assertEqual((item['pid'],item['host'],item['user'],item['port']),(pid,'','',0))
-            self.assertEqual((item['clients'],item['rows'],item['cols']),(2,29,95))
+            self.assertEqual((item['clients'],item['rows'],item['cols']),(2,24,80))
+            self.assertNotIn(b'777;PawSSH;',screen)
             for active,tag,rows,cols in ((a,'first',24,80),(b,'second',29,95)):
                 active.send(f'echo {tag}-$x-$$'.encode())
                 expected=f'{tag}-kept-{pid}'.encode()
@@ -221,6 +222,79 @@ class RelayTests(unittest.TestCase):
         finally:
             a.detach()
             if b: b.detach()
+
+    def test_last_input_switches_grid_before_pty_write(self):
+        self.start()
+        self.assertEqual(self.command('resize-status').returncode,0)
+        (self.base/'read-size.py').write_text("""import os,tty,fcntl,termios,struct
+tty.setraw(0)
+os.write(1,b'GRID-READER')
+while True:
+    key=os.read(0,1)
+    if not key: break
+    ws=fcntl.ioctl(0,termios.TIOCGWINSZ,bytes(8))
+    size=' '.join(str(n) for n in struct.unpack('HHHH',ws))
+    os.write(1,b'KEY-'+key+b':'+size.encode()+b'!')
+""")
+        env={**self.env,'PAWSSH_VIEWPORT':'1'}
+        def size(cols,rows,owner):
+            return f'\x1b]777;PawSSH;size;{cols};{rows};{owner}\x07'.encode()
+        def geometry():
+            info=self.metadata()[SESSION]
+            return info['cols'],info['rows']
+        a=Terminal(env)
+        b=c=None
+        try:
+            self.assertTrue(a.until(b'READY> ').startswith(size(80,24,1)))
+            a.set_size((26,88,880,520))
+            a.until(size(88,26,1))
+            a.send(b'python3 -I read-size.py')
+            a.until(b'GRID-READER')
+            b=Terminal(env,op='resume',geometry=(14,40,400,280))
+            initial=b.until(b'\x1b[?25h')
+            self.assertTrue(initial.startswith(size(88,26,0)))
+            self.assertIn(b'GRID-READER',initial)
+            self.assertEqual(geometry(),(88,26))
+            # A passive peer's window events must only update its cached size.
+            b.set_size((18,49,490,360))
+            time.sleep(.06)
+            self.assertEqual(geometry(),(88,26))
+            os.write(a.master,b'a')
+            for viewer in (a,b):
+                self.assertNotIn(b'777;PawSSH;',viewer.until(b'KEY-a:26 88 880 520!'))
+            os.write(b.master,b'b')
+            for viewer,owner in ((a,0),(b,1)):
+                self.assertTrue(viewer.until(b'KEY-b:18 49 490 360!').startswith(size(49,18,owner)))
+            self.assertEqual(geometry(),(49,18))
+            # A third, newer observer must not outrank the previous writer.
+            c=Terminal(env,op='resume',geometry=(28,90,900,560))
+            self.assertTrue(c.until(b'\x1b[?25h').startswith(size(49,18,0)))
+            a.set_size((28,90,900,560))
+            time.sleep(.06)
+            self.assertEqual(geometry(),(49,18))
+            b.set_size((19,51,510,380))
+            for viewer,owner in ((a,0),(b,1),(c,0)):
+                viewer.until(size(51,19,owner))
+            b.detach()
+            b=None
+            for viewer,owner in ((a,1),(c,0)):
+                viewer.until(size(90,28,owner))
+            self.assertEqual(geometry(),(90,28))
+            # Different owners with an identical grid still require role events.
+            os.write(c.master,b'c')
+            for viewer,owner in ((a,0),(c,1)):
+                self.assertTrue(viewer.until(b'KEY-c:28 90 900 560!').startswith(size(90,28,owner)))
+            a.detach()
+            a=None
+            c.detach()
+            c=None
+            wait_for(lambda:self.metadata()[SESSION]['clients']==0)
+            a=Terminal(env,op='resume',geometry=(21,63,630,420))
+            self.assertTrue(a.until(b'\x1b[?25h').startswith(size(63,21,1)))
+            self.assertEqual(geometry(),(63,21))
+        finally:
+            for viewer in (a,b,c):
+                if viewer: viewer.detach()
 
     def test_simultaneous_input(self):
         self.start()
@@ -266,7 +340,7 @@ os.write(1,b'\\r\\nSTREAM-FINISHED\\r\\n')
             with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as stalled:
                 stalled.settimeout(4)
                 stalled.connect(str(self.sock))
-                stalled.sendall(b'R'+SESSION.encode()+struct.pack('HHHH',24,80,960,480))
+                stalled.sendall(b'R'+SESSION.encode()+struct.pack('HHHH',18,62,550,440)+b'\x01')
                 self.assertEqual(stalled.recv(1),b'K')
                 fast.send(b'python3 -I stream.py')
                 output=fast.until(b'STREAM-FINISHED',timeout=12)
@@ -278,7 +352,7 @@ os.write(1,b'\\r\\nSTREAM-FINISHED\\r\\n')
                     self.assertTrue(part)
                     backlog.extend(part)
                     self.assertLess(len(backlog),2*1024*1024)
-                self.assertIn(b'\x18\x1bc',backlog)
+                self.assertIn(b'\x1b]777;PawSSH;size;80;24;0\x07\x18\x1bc',backlog)
                 stalled.sendall(b'Decho AFTER-RESYNC\r')
                 fast.until(b'AFTER-RESYNC')
         finally:
@@ -502,9 +576,10 @@ while input()!='exit':
         self.env.update(PATH=str(self.base)+':'+self.env['PATH'], SSH_AUTH_SOCK='unused')
         self.start()
         target=('[2001:db8::5]','2222','foo_bar-1.test')
-        term=Terminal(self.env,op='jump',args=target)
+        term=Terminal({**self.env,'PAWSSH_VIEWPORT':'1'},op='jump',args=target)
         try:
             out=term.until(b'Password: ')
+            self.assertTrue(out.startswith(b'\x1b]777;PawSSH;size;80;24;1\x07'))
             self.assertIn(b'ARGV=-tt|-oStrictHostKeyChecking=ask|-oForwardAgent=no|'
                           b'-oClearAllForwardings=yes|-oServerAliveInterval=30|-p|2222|-l|'
                           b'foo_bar-1.test|--|2001:db8::5',out)
@@ -765,6 +840,60 @@ os.read(0, 1)
                 self.assertNotIn(token, text)
         finally:
             term.detach()
+
+    def test_replay_current_input_modes_and_disable_transitions(self):
+        self.start()
+        self.assertEqual(self.command("modes-status").returncode,0)
+        # Mirror a browser using SGR pixels, its grid fallback and a return to
+        # the shell. The source is idle during every join, without repainting.
+        stages=[
+            (b'\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?1016h'
+             b'\x1b[?1004h\x1b[?1h\x1b[?2004h\x1b[?2048h'
+             b'\x1b[?1016$p\x1b[16t\x1b[6n\x1b]52;c;cHJpdmF0ZQ==\x07',
+             [1049,1,1003,1004,1006,1016,2004,2048]),
+            (b'\x1b[?1016l\x1b[?1006h\x1b[?1003l\x1b[?1002h',
+             [1049,1,1002,1004,1006,2004,2048]),
+            (b'\x1b[?1002l\x1b[?1006l\x1b[?1000h\x1b[?1005h',
+             [1049,1,1000,1004,1005,2004,2048]),
+            (b'\x1b[?1000l\x1b[?1005l\x1b[?1004l\x1b[?2048l\x1b[?2004l\x1b[?1l\x1b[?1049l',
+             []),
+            (b'\x1b[?1049h\x1b[?9h\x1b[?1015h',[1049,9,1015]),
+            (b'\x1bc',[]),
+        ]
+        data=[seq+b'\x1b[?25lSTAGE-'+str(i).encode()+b'!' for i,(seq,_) in enumerate(stages)]
+        (self.base/'modes.py').write_text(
+            'import os, tty\ntty.setraw(0)\nfor step in '+repr(data)+':\n'
+            '    os.write(1,step)\n    os.read(0,1)\n')
+        term=Terminal(self.env)
+        try:
+            term.until(b'READY> ')
+            term.send(b'python3 -I modes.py')
+            for index,(_,expected) in enumerate(stages):
+                marker=f'STAGE-{index}!'.encode()
+                term.until(marker)
+                if index==0:
+                    # A classic client receives mouse state, but cannot safely
+                    # suppress the automatic response to an in-band size report.
+                    plain=Terminal(self.env,op='resume')
+                    try:
+                        first=plain.until(b'\x1b[?25l')
+                        self.assertIn(b'\x1b[?1016h',first)
+                        self.assertNotIn(b'\x1b[?2048h',first)
+                    finally: plain.detach()
+                term.detach()
+                term=None
+                wait_for(lambda:self.metadata()[SESSION]['clients']==0)
+                term=Terminal({**self.env,'PAWSSH_VIEWPORT':'1'},op='resume')
+                frame=term.until(b'\x1b[?25l')
+                self.assertTrue(frame.startswith(b'\x1b]777;PawSSH;size;80;24;1\x07'))
+                self.assertIn(marker,frame)
+                modes=[int(v) for v in re.findall(rb'\x1b\[\?(\d+)h',frame)]
+                self.assertEqual(modes,expected)
+                for control in (b'\x1b[?1016$p',b'\x1b[16t',b'\x1b[6n',b'\x1b]52;',b'cHJpdmF0ZQ=='):
+                    self.assertNotIn(control,frame)
+                os.write(term.master,b'n')
+        finally:
+            if term: term.detach()
 
     def test_replay_cursor_after_edits_clear_and_screen_switch(self):
         # Each phase waits for a keystroke from the newly attached PTY.

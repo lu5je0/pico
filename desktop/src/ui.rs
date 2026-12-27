@@ -1,10 +1,20 @@
 use super::*;
+use crate::motion::{GAP, Label, MAX_WIDTH, PLUS_WIDTH};
 use gpui::{prelude::*, *};
+
+// The GPUI shader samples out to three standard deviations, not one CSS
+// blur radius. Keep the entire shadow, including its offset, inside the buffer.
+const KEY_SIGMA: f32 = 12.;
+const KEY_OFFSET: f32 = 12.;
+pub const SHADOW_MARGIN: f32 = KEY_OFFSET + 3. * KEY_SIGMA;
 
 pub struct Icons;
 impl AssetSource for Icons {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         let shape = match path {
+            "paw.svg" => {
+                "M3.1 11.4 3.9 4.2Q4 2.9 5.3 3.7L9 6Q12 5.2 15 6L18.7 3.7Q20 2.9 20.1 4.2L20.9 11.4C23.6 17.8 18 20.9 12 20.9S.4 17.8 3.1 11.4Z M7 10.8l2.5 2-2.5 2 M17 10.8l-2.5 2 2.5 2 M10.7 16.4h2.6"
+            }
             "settings.svg" => {
                 "M10 2h4l.8 2.7 2 .9 2.5-1.3 2.4 3-1.8 2.1.5 2.2 2.2 1.3-1 3.7-2.7.2-1.5 1.7.3 2.7-3.5 1.5-1.9-2.1h-2.1l-1.9 2-3.4-1.8.6-2.6-1.4-1.7-2.8-.4-.7-3.6 2.3-1.3.5-2.1-1.6-2.3 2.4-2.7 2.6 1.2 2-.9Z M15.7 12a3.7 3.7 0 1 1-7.4 0 3.7 3.7 0 0 1 7.4 0"
             }
@@ -12,6 +22,8 @@ impl AssetSource for Icons {
             "plus.svg" => "M5 12h14 M12 5v14",
             "close.svg" => "M5 5l14 14 M5 19L19 5",
             "down.svg" => "M5 9l7 6 7-6",
+            "minimize.svg" => "M5 9.2l7 5.6 7-5.6",
+            "maximize.svg" => "M5 14.8l7-5.6 7 5.6",
             "up.svg" => "M5 15l7-6 7 6",
             "server.svg" => {
                 "M4 3h16a1 1 0 0 1 1 1v6H3V4a1 1 0 0 1 1-1Z M3 14h18v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z M7 6.5h1 M7 17.5h1"
@@ -45,6 +57,7 @@ pub fn icon(name: &'static str, n: f32, color: u32) -> Svg {
 
 pub enum Drag {
     Tab {
+        origin: f32,
         pos: f32,
         start: usize,
         width: f32,
@@ -90,15 +103,15 @@ impl Desktop {
             .when(lit, |d| d.bg(rgb(0x525352)))
             .cursor_pointer()
             .hover(|d| d.bg(rgb(0x515250)))
-            .child(icon(name, n, if lit { 0xfff3d8 } else { 0xcacbcc }))
+            .child(icon(name, n, if lit { 0xffe0b8 } else { 0xe8c9a5 }))
     }
     fn bar(&mut self, width: f32, w: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let count = self.tabs.len();
-        let space = (width - 80. - 34. - 90.).max(70.);
-        let capacity = (((space + 4.67) / 74.67).floor() as usize)
+        let space = (width - 45. - PLUS_WIDTH - 98.).max(70.);
+        let capacity = (((space + GAP) / (70. + GAP)).floor() as usize)
             .max(1)
             .min(count);
-        let tw = ((space + 4.67) / capacity as f32 - 4.67).clamp(70., 233.33);
+        let tw = ((space + GAP) / capacity as f32 - GAP).clamp(70., MAX_WIDTH);
         if self.tab < self.tab_start {
             self.tab_start = self.tab
         }
@@ -130,155 +143,226 @@ impl Desktop {
                 }
             }))
             .child(
-                Self::tool("settings", 17., 32., self.overlay == Layer::Settings)
-                    .on_click(cx.listener(|s, _, w, cx| s.popup(Layer::Settings, w, cx))),
-            )
-            .child(
-                Self::tool("history", 18., 32., self.overlay == Layer::Sessions)
+                Self::tool("paw", 21., 35., self.overlay == Layer::Settings)
                     .relative()
-                    .when(self.has_sessions(), |item| {
-                        item.child(
+                    .when(self.has_sessions(), |d| {
+                        d.child(
                             div()
                                 .absolute()
-                                .top(px(4.))
-                                .right(px(3.))
+                                .top(px(3.))
+                                .right(px(2.))
                                 .size(px(6.))
                                 .rounded_full()
                                 .bg(rgb(0x9dd08e)),
                         )
                     })
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        s.popup(Layer::Sessions, w, cx);
-                        s.refresh_sessions(cx)
-                    })),
+                    .on_click(cx.listener(|s, _, w, cx| s.popup(Layer::Settings, w, cx))),
             )
-            .child(div().w(px(6.)).flex_shrink_0());
-        for i in self.tab_start..self.tab_start + capacity {
-            let tab = &self.tabs[i];
-            let active = i == self.tab;
-            let p = tab.active.read(cx);
-            let fg = if active { 0xf0f0f1 } else { 0xa9aaac };
-            let title = p.title();
-            let chip =
-                div()
-                    .id(("tab", i))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.))
-                    .w(px(tw))
-                    .h(px(28.))
-                    .mr(px(4.67))
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .bg(rgb(if active { 0x626366 } else { 0x48494c }))
-                    .text_color(rgb(fg))
-                    .when(!active, |d| d.hover(|d| d.bg(rgb(0x545558))))
+            .child(div().w(px(5.)).flex_shrink_0());
+        let labels = (self.tab_start..self.tab_start + capacity)
+            .map(|i| {
+                let tab = &self.tabs[i];
+                let p = tab.active.read(cx);
+                Label {
+                    index: i,
+                    key: tab.key,
+                    title: if p.previewing() {
+                        format!("{} · 预览", p.title())
+                    } else {
+                        p.title()
+                    },
+                    active: i == self.tab,
+                    dot: if p.exit.is_some() {
+                        Some(0xfe6142)
+                    } else if p.id.is_some() {
+                        Some(0x9dd08e)
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect();
+        let drag = match self.drag {
+            Some(Drag::Tab { origin, pos, .. })
+                if (f32::from(w.mouse_position().x) - pos).abs() >= 4. =>
+            {
+                Some((
+                    self.tabs[self.tab].key,
+                    (origin + f32::from(w.mouse_position().x) - pos)
+                        .clamp(0., (space - tw).max(0.)),
+                ))
+            }
+            _ => None,
+        };
+        let strip = self.motion.sample(
+            labels,
+            (width, w.scale_factor(), self.tab_start),
+            tw,
+            drag,
+            std::time::Instant::now(),
+        );
+        if strip.moving {
+            w.request_animation_frame();
+        }
+        let mut rail = div()
+            .relative()
+            .flex_1()
+            .h_full()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |e, w, _| {
+                if e.click_count == 2 {
+                    w.zoom_window()
+                } else {
+                    w.start_window_move()
+                }
+            })
+            .on_mouse_down(MouseButton::Right, |e, w, _| w.show_window_menu(e.position));
+        for tick in strip.chips {
+            let i = tick.label.index;
+            let key = tick.label.key;
+            let active = tick.label.active;
+            let title = tick.label.title;
+            let x = tick.x;
+            let chip = div()
+                .id(("tab", key))
+                .absolute()
+                .top(px(2.5))
+                .left(px(x))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .w(px(tick.width))
+                .h(px(28.))
+                .overflow_hidden()
+                .opacity(tick.opacity)
+                .bg(rgb(tick.bg))
+                .text_color(rgb(tick.fg))
+                .when(!tick.closing, |chip| {
+                    chip.on_hover(cx.listener(move |s, over: &bool, _, cx| {
+                        if *over {
+                            s.motion.hover = Some(key)
+                        } else if s.motion.hover == Some(key) {
+                            s.motion.hover = None
+                        }
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                             s.switch(i, w, cx);
                             s.drag = Some(Drag::Tab {
+                                origin: x,
                                 pos: f32::from(e.position.x),
                                 start: i,
-                                width: tw + 4.67,
+                                width: tw + GAP,
                             });
                             cx.stop_propagation()
                         }),
                     )
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(move |s, _, w, cx| s.close_tab(i, w, cx)),
+                        cx.listener(move |s, _, w, cx| {
+                            s.close_tab(i, w, cx);
+                            cx.stop_propagation()
+                        }),
                     )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |s, _, w, cx| {
                             s.switch(i, w, cx);
-                            s.popup(Layer::TabMenu, w, cx)
+                            s.popup(Layer::TabMenu, w, cx);
+                            cx.stop_propagation();
                         }),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w_full()
-                            .pl(px(9.))
-                            .pr(px(25.))
-                            .overflow_hidden()
-                            .when(p.id.is_some() || p.exit.is_some(), |d| {
-                                d.child(
-                                    div().size(px(6.)).mr(px(6.)).rounded_full().bg(rgb(
-                                        if p.exit.is_some() { 0xfe6142 } else { 0x9dd08e },
-                                    )),
-                                )
-                            })
-                            .child(div().truncate().child(title)),
-                    )
-                    .child(
-                        div()
-                            .id(("close", i))
-                            .absolute()
-                            .top(px(4.))
-                            .right(px(4.))
-                            .size(px(20.))
-                            .rounded(px(5.))
-                            .flex()
-                            .justify_center()
-                            .items_center()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(rgba(0xffffff22)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                cx.stop_propagation();
-                                s.close_tab(i, w, cx)
-                            }))
-                            .child(icon(
-                                "close",
-                                11.5,
-                                if active { 0xc2c2c3 } else { 0x909195 },
-                            )),
-                    );
-            bar = bar.child(chip);
-        }
-        bar = bar.child(
-            Self::tool("plus", 21., 32., matches!(self.overlay, Layer::Servers(_)))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|s, e: &MouseDownEvent, w, cx| {
-                        cx.stop_propagation();
-                        s.popup(Layer::Servers(f32::from(e.position.x) as i32), w, cx)
-                    }),
-                )
-                .on_click(
-                    cx.listener(|s, _, w, cx| s.local(s.active().read(cx).cwd(), None, w, cx)),
-                ),
-        );
-        bar = bar
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .on_mouse_down(MouseButton::Left, |e, w, _| {
-                        if e.click_count == 2 {
-                            w.zoom_window()
-                        } else {
-                            w.start_window_move()
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Right, |e, w, _| w.show_window_menu(e.position)),
-            )
-            .when(self.prefix, |d| {
-                d.child(
+                })
+                .child(
                     div()
-                        .px_2()
-                        .text_color(rgb(0xe8d4a4))
-                        .text_size(px(12.))
-                        .child("Ctrl+B"),
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
+                        .pl(px(9.))
+                        .pr(px(25.))
+                        .overflow_hidden()
+                        .when_some(tick.label.dot, |d, color| {
+                            d.child(div().size(px(6.)).mr(px(6.)).rounded_full().bg(rgb(color)))
+                        })
+                        .child(div().truncate().child(title)),
                 )
-            });
-        for (i, name) in ["down", "up", "close"].iter().enumerate() {
+                .child(
+                    div()
+                        .id(("close", key))
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(4.))
+                        .size(px(20.))
+                        .rounded_full()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .when(!tick.closing, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.bg(rgba(0xffffff32)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    cx.stop_propagation();
+                                    s.close_tab(i, w, cx)
+                                }))
+                        })
+                        .child(icon(
+                            "close",
+                            11.5,
+                            if active { 0xc2c2c3 } else { 0x909195 },
+                        )),
+                );
+            rail = rail.child(chip);
+        }
+        let add = div()
+            .id("plus")
+            .absolute()
+            .top(px(2.5))
+            .left(px(strip.plus))
+            .w(px(PLUS_WIDTH))
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .bg(rgba(0xffffff00 | (strip.tint * 31.) as u32))
+            .child(icon("plus", 20., 0xacadac))
+            .on_hover(cx.listener(|s, over: &bool, _, cx| {
+                s.motion.plus_hover = *over;
+                cx.notify()
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    s.popup(
+                        Layer::Servers(
+                            (f32::from(e.position.x)
+                                - f32::from(w.client_inset().unwrap_or(px(0.))))
+                                as i32,
+                        ),
+                        w,
+                        cx,
+                    )
+                }),
+            )
+            .on_click(cx.listener(|s, _, w, cx| s.local(s.active().read(cx).cwd(), None, w, cx)));
+        bar = bar.child(rail.child(add)).when(self.prefix, |d| {
+            d.child(
+                div()
+                    .px_2()
+                    .text_color(rgb(0xe8d4a4))
+                    .text_size(px(12.))
+                    .child("Ctrl+B"),
+            )
+        });
+        for (i, name) in ["minimize", "maximize", "close"].iter().enumerate() {
             bar = bar.child(
                 div()
                     .id(("win", i))
@@ -288,14 +372,25 @@ impl Desktop {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .rounded(px(5.))
-                    .hover(move |d| d.bg(if i == 2 { rgb(0xb44e43) } else { rgb(0x50514f) }))
+                    .group("window-control")
+                    .relative()
                     .on_click(cx.listener(move |_, _, w, _| match i {
                         0 => w.minimize_window(),
                         1 => w.zoom_window(),
                         _ => w.remove_window(),
                     }))
-                    .child(icon(name, if i == 2 { 15.5 } else { 17. }, 0xf8f8f8)),
+                    .child(icon(name, if i == 2 { 15.5 } else { 17. }, 0xf8f8f8))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.)
+                            .group_hover("window-control", |d| d.opacity(1.))
+                            .child(icon(name, if i == 2 { 16.5 } else { 18. }, 0xffffff)),
+                    ),
             );
         }
         bar
@@ -380,7 +475,6 @@ impl Desktop {
                     .size_full()
                     .flex()
                     .when(!axis, |d| d.flex_col())
-                    .bg(rgb(0x504945))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -393,7 +487,13 @@ impl Desktop {
                             })
                             .child(first),
                     )
-                    .child(div().flex_shrink_0().size(px(1.)))
+                    .child(div().flex_shrink_0().bg(rgb(0x504945)).map(|d| {
+                        if axis {
+                            d.w(px(1.)).h_full()
+                        } else {
+                            d.h(px(1.)).w_full()
+                        }
+                    }))
                     .child(div().flex_1().min_w_0().min_h_0().size_full().child(second))
                     .child(divider)
                     .into_any_element()
@@ -406,15 +506,17 @@ impl Desktop {
             return;
         }
         match &self.drag {
-            Some(Drag::Tab { pos, start, width }) => {
+            Some(Drag::Tab {
+                pos, start, width, ..
+            }) => {
                 let new = (*start as i32 + ((f32::from(e.position.x) - pos) / width).round() as i32)
                     .clamp(0, self.tabs.len() as i32 - 1) as usize;
                 if self.tab != new {
                     let t = self.tabs.remove(self.tab);
                     self.tabs.insert(new, t);
                     self.tab = new;
-                    cx.notify()
                 }
+                cx.notify()
             }
             Some(Drag::Divider {
                 path,
@@ -445,7 +547,11 @@ impl Render for Desktop {
             || matches!(w.window_decorations(),Decorations::Client{tiling,..} if tiling.top||tiling.bottom||tiling.left||tiling.right);
         let floating = !tiled && self.settings.border;
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let inset = if floating && wayland { 24. } else { 0. };
+        let inset = if floating && wayland {
+            SHADOW_MARGIN
+        } else {
+            0.
+        };
         let stroke = if floating { 1. } else { 0. };
         let radius: f32 = if floating { 10. } else { 0. };
         let width = (f32::from(sz.width) - 2. * (inset + stroke)).max(100.);
@@ -455,7 +561,7 @@ impl Render for Desktop {
             return div().id("desktop");
         }
         let title = self.active().read(cx).title();
-        w.set_window_title(&format!("{title} — PawSSH"));
+        w.set_window_title(&format!("{title} — pico"));
         let bar = self
             .bar(width, w, cx)
             .rounded_t(px((radius - 1.0_f32).max(0.)));
@@ -472,14 +578,14 @@ impl Render for Desktop {
                 d.shadow(vec![
                     BoxShadow {
                         color: rgba(0x0000003c).into(),
-                        offset: point(px(0.), px(10.)),
-                        blur_radius: px(24.),
+                        offset: point(px(0.), px(KEY_OFFSET)),
+                        blur_radius: px(KEY_SIGMA),
                         spread_radius: px(0.),
                     },
                     BoxShadow {
                         color: rgba(0x0000001f).into(),
                         offset: point(px(0.), px(0.)),
-                        blur_radius: px(14.),
+                        blur_radius: px(6.),
                         spread_radius: px(0.),
                     },
                 ])
@@ -510,7 +616,14 @@ impl Render for Desktop {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_move(cx.listener(Self::move_drag))
-            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, _| s.drag = None))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    if s.drag.take().is_some() {
+                        cx.notify()
+                    }
+                }),
+            )
             .on_mouse_down(MouseButton::Left, move |e, w, cx| {
                 if !tiled && let Some(side) = edge(e.position, sz, inset) {
                     w.start_window_resize(side);

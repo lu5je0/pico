@@ -1,5 +1,5 @@
 {
-  description = "PawSSH Desktop build environment";
+  description = "pico build environment";
   inputs.nixpkgs.url = "https://channels.nixos.org/nixos-26.11/nixexprs.tar.zst";
   outputs = { nixpkgs, ... }:
     let

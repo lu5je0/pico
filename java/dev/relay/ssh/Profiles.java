@@ -21,7 +21,16 @@ import javax.crypto.spec.GCMParameterSpec;
 final class Profiles {
     private static final String ALIAS = "dev.relay.ssh.credentials.1";
     private final SharedPreferences prefs;
-    Profiles(Context ctx) { prefs = ctx.getSharedPreferences("profiles", Context.MODE_PRIVATE); }
+    Profiles(Context ctx) {
+        prefs = ctx.getSharedPreferences("profiles", Context.MODE_PRIVATE);
+        // Drop obsolete per-route choices from 0.1.8 without touching pins or credentials.
+        SharedPreferences.Editor cleanup=null;
+        for(String key:prefs.getAll().keySet())if(key.startsWith("jumpConsent.")){
+            if(cleanup==null)cleanup=prefs.edit();
+            cleanup.remove(key);
+        }
+        if(cleanup!=null)cleanup.apply();
+    }
 
     synchronized JSONArray list() throws Exception {
         JSONArray all = new JSONArray(prefs.getString("list", "[]"));
@@ -81,8 +90,6 @@ final class Profiles {
         if(jump!=0)item.put("jumpPersistent",item.getBoolean("persistent"));
         if (index<all.length() && !scope(item).equals(scope(all.getJSONObject(index))))
             ed.remove(secret(item));
-        if(index<all.length()&&(!scope(item).equals(scope(all.getJSONObject(index)))
-                ||jump!=all.getJSONObject(index).optInt("jump")))ed.remove("jumpConsent."+id);
         all.put(index,item);
         if (!ed.putString("list", all.toString()).commit()) throw new IllegalStateException("无法保存");
         return id;
@@ -99,7 +106,7 @@ final class Profiles {
         if(index<0) return;
         String key = secret(all.getJSONObject(index));
         all.remove(index);
-        if(!prefs.edit().remove(key).remove("jumpConsent."+id).putString("list",all.toString()).commit())
+        if(!prefs.edit().remove(key).putString("list",all.toString()).commit())
             throw new IllegalStateException("未能删除服务器");
     }
 
@@ -108,18 +115,17 @@ final class Profiles {
         return new JSONArray().put(h.optInt("id")).put(h.optString("host")).put(h.optInt("port"))
                 .put(h.optString("user")).put(h.optString("auth")).toString();
     }
-    synchronized void forget(int id){ prefs.edit().remove("auth."+id).remove("jumpConsent."+id).apply(); }
+    synchronized void forget(int id){ prefs.edit().remove("auth."+id).apply(); }
 
-    // A grant is specific to this target profile and this verified gateway
-    // account. A changed endpoint, username or host pin cannot reuse it.
-    private static String consent(JSONObject target,JSONObject gateway,String pin){
-        return new JSONArray().put(scope(target)).put(scope(gateway)).put(pin).toString();
-    }
-    synchronized boolean allowed(JSONObject target,JSONObject gateway,String pin){
-        return consent(target,gateway,pin).equals(prefs.getString("jumpConsent."+target.optInt("id"),null));
-    }
-    synchronized void allow(JSONObject target,JSONObject gateway,String pin){
-        prefs.edit().putString("jumpConsent."+target.optInt("id"),consent(target,gateway,pin)).apply();
+    // Re-check both stored identities and the route immediately before decryption.
+    synchronized byte[] savedJumpPassword(JSONObject target,JSONObject gateway) throws Exception {
+        int jump=target.getInt("jump");
+        if(jump==0||jump!=gateway.getInt("id")||!"password".equals(target.getString("auth")))return null;
+        JSONObject current=get(target.getInt("id")),owner=get(jump);
+        if(!current.optBoolean("persistent",true)||current.optInt("jump")!=jump||owner.optInt("jump")!=0
+                ||!scope(current).equals(scope(target))||!scope(owner).equals(scope(gateway)))return null;
+        JSONObject saved=recall(current);
+        return saved==null?null:Ssh.passwordBytes(saved.optString("password",""));
     }
 
     private static synchronized SecretKey androidKey() throws Exception {

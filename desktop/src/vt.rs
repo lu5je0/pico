@@ -36,8 +36,16 @@ pub struct Cell {
     pub text: String,
     pub fg: u32,
     pub bg: u32,
-    /// Bold, italic, underline, strike, wide spacer (bits 0 through 4).
+    /// Bold, italic, underline, strike, spacer, wide lead (bits 0 through 5).
     pub flags: u8,
+}
+
+impl Cell {
+    /// A spacer can also be the last cell before a soft wrap. Only the
+    /// explicit wide lead flag proves a glyph occupies two columns.
+    pub(crate) fn glyph_width(&self) -> usize {
+        if self.flags & 32 != 0 { 2 } else { 1 }
+    }
 }
 
 impl Default for Cell {
@@ -57,9 +65,68 @@ pub struct Frame {
     pub rows: u16,
     /// Exactly rows * cols cells, in row-major order.
     pub cells: Vec<Cell>,
-    /// Viewport coordinates and shape (block = 0, beam = 1, underline = 2).
+    /// Glyph-leading viewport coordinates and shape (block = 0, beam = 1, underline = 2).
     pub cursor: Option<(u16, u16, u8)>,
+    pub pending_wrap: bool,
     pub images: Vec<Placement>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CursorKind {
+    Block,
+    Beam,
+    Underline,
+    Outline,
+    Preedit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CursorSpan {
+    pub x: usize,
+    pub y: usize,
+    pub cols: usize,
+    pub kind: CursorKind,
+}
+
+impl CursorSpan {
+    pub fn inverts(self, x: usize, y: usize) -> bool {
+        self.kind == CursorKind::Block && y == self.y && (self.x..self.x + self.cols).contains(&x)
+    }
+}
+
+impl Frame {
+    // The VT cursor can be left on the previous line while the next printable
+    // grapheme is already destined for column zero. At the bottom it scrolls.
+    pub fn ime_cell(&self) -> Option<(usize, usize)> {
+        let (x, y, _) = self.cursor?;
+        if self.pending_wrap {
+            Some((0, (y + 1).min(self.rows.saturating_sub(1)) as usize))
+        } else {
+            Some((x as usize, y as usize))
+        }
+    }
+
+    pub(crate) fn cursor_span(&self, focused: bool, composing: bool) -> Option<CursorSpan> {
+        let (x, y, shape) = self.cursor?;
+        let (x, y, cols) = (x as usize, y as usize, self.cols as usize);
+        if x >= cols || y >= self.rows as usize {
+            return None;
+        }
+        let width = self.cells.get(y * cols + x)?.glyph_width().min(cols - x);
+        let kind = match (focused, composing, shape) {
+            (false, _, _) => CursorKind::Outline,
+            (true, true, _) => CursorKind::Preedit,
+            (_, _, 1) => CursorKind::Beam,
+            (_, _, 2) => CursorKind::Underline,
+            _ => CursorKind::Block,
+        };
+        Some(CursorSpan {
+            x,
+            y,
+            cols: width,
+            kind,
+        })
+    }
 }
 
 // These layouts mirror desktop/native/vt.c. Only the bridge knows the
@@ -82,6 +149,7 @@ struct FrameInfo {
     x: u16,
     y: u16,
     shape: u8,
+    pending_wrap: bool,
 }
 
 #[derive(Default)]
@@ -181,7 +249,7 @@ unsafe extern "C" {
     fn paw_vt_new(cols: u16, rows: u16) -> *mut c_void;
     fn paw_vt_free(v: *mut c_void);
     fn paw_vt_write(v: *mut c_void, bytes: *const u8, n: usize, len: *mut usize) -> *const u8;
-    fn paw_vt_resize(v: *mut c_void, cols: u16, rows: u16, width: u16, height: u16);
+    fn paw_vt_resize(v: *mut c_void, cols: u16, rows: u16, width: u16, height: u16) -> bool;
     fn paw_vt_scroll(v: *mut c_void, lines: i32, bottom: bool);
     fn paw_vt_mode(v: *const c_void, number: u16) -> bool;
     fn paw_vt_title(v: *const c_void, len: *mut usize) -> *const u8;
@@ -242,7 +310,14 @@ impl Terminal {
         }
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) {
+    /// Retrieve replies generated outside write(), e.g. mode 2048 reports.
+    /// A zero-length write drains the bridge without feeding the VT parser.
+    pub fn drain_replies(&mut self) -> Vec<u8> {
+        self.write(&[])
+    }
+
+    /// Update the PTY geometry only on success, then forward drain_replies().
+    pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> bool {
         let (cols, rows) = dimensions(cols, rows);
         // SAFETY: The dimensions are valid and the terminal exclusively held.
         unsafe {
@@ -396,6 +471,7 @@ impl Terminal {
             rows: info.rows,
             cells,
             cursor,
+            pending_wrap: info.pending_wrap,
             images: if ptr.is_null() {
                 Vec::new()
             } else {
@@ -464,6 +540,71 @@ mod tests {
     }
 
     #[test]
+    fn wide_cursor_covers_both_cells_and_preserves_the_reported_position() {
+        let mut vt = Terminal::new(8, 3);
+        vt.write("A中文B\x1b[1;2H".as_bytes());
+        let expected = CursorSpan {
+            x: 1,
+            y: 0,
+            cols: 2,
+            kind: CursorKind::Block,
+        };
+        let head = vt.frame();
+        assert_eq!(head.cursor_span(true, false), Some(expected));
+        vt.write(b"\x1b[1;3H"); // Deliberately place the real cursor on the tail.
+        let tail = vt.frame();
+        assert_eq!(tail.cursor, Some((1, 0, 0)));
+        let span = tail.cursor_span(true, false).unwrap();
+        assert_eq!(span, expected);
+        assert!(span.inverts(1, 0) && span.inverts(2, 0));
+        assert!(!span.inverts(0, 0) && !span.inverts(3, 0) && !span.inverts(1, 1));
+        assert_eq!(vt.write(b"\x1b[6n"), b"\x1b[1;3R");
+        for (seq, kind) in [
+            (b"\x1b[6 q", CursorKind::Beam),
+            (b"\x1b[4 q", CursorKind::Underline),
+        ] {
+            vt.write(seq);
+            let f = vt.frame();
+            let c = f.cursor_span(true, false).unwrap();
+            assert_eq!(c, CursorSpan { kind, ..expected });
+            assert!(!c.inverts(1, 0));
+            let outline = f.cursor_span(false, false).unwrap();
+            assert_eq!(
+                outline,
+                CursorSpan {
+                    kind: CursorKind::Outline,
+                    ..expected
+                }
+            );
+            assert!(!outline.inverts(1, 0) && !outline.inverts(2, 0));
+        }
+        vt.write(b"\x1b[2 q");
+        let composing = vt.frame().cursor_span(true, true).unwrap();
+        assert_eq!(composing.kind, CursorKind::Preedit);
+        assert!(!composing.inverts(1, 0));
+        vt.write(b"\x1b[?25l");
+        assert!(vt.frame().cursor_span(false, false).is_none());
+    }
+
+    #[test]
+    fn wide_cursor_distinguishes_pending_wrap_and_soft_wrap_gap() {
+        let mut vt = Terminal::new(4, 3);
+        vt.write("ab界".as_bytes());
+        let c = vt.frame().cursor_span(true, false).unwrap();
+        assert_eq!((c.x, c.y, c.cols), (2, 0, 2));
+        vt.write("\x1bcabc界\x1b[1;3H".as_bytes());
+        let f = vt.frame();
+        assert_eq!(f.cells[3].flags & 16, 16);
+        assert_eq!(f.cursor_span(true, false).unwrap().cols, 1);
+        vt.write(b"\x1b[1;4H");
+        let gap = vt.frame().cursor_span(true, false).unwrap();
+        assert_eq!((gap.x, gap.y, gap.cols), (3, 0, 1));
+        vt.write(b"\x1b[2;2H");
+        let wrapped = vt.frame().cursor_span(true, false).unwrap();
+        assert_eq!((wrapped.x, wrapped.y, wrapped.cols), (0, 1, 2));
+    }
+
+    #[test]
     fn queries_title_modes_and_resize() {
         let mut vt = Terminal::new(80, 24);
         assert!(vt.title().is_empty());
@@ -528,6 +669,34 @@ mod tests {
         assert_eq!(next.cells[0], first.cells[0]);
         vt.resize(0, 0, 0, 0);
         assert_eq!(vt.frame().cells.len(), 1);
+    }
+
+    #[test]
+    fn ime_anchor_tracks_real_and_pending_wrap() {
+        let mut vt = Terminal::new(6, 3);
+        vt.write("1234中".as_bytes());
+        assert_eq!(vt.frame().ime_cell(), Some((0, 1)));
+        vt.write("文".as_bytes());
+        assert_eq!(vt.frame().ime_cell(), Some((2, 1)));
+        vt.write(b"\r\n");
+        assert_eq!(vt.frame().ime_cell(), Some((0, 2)));
+        vt.write(b"abcdef");
+        assert_eq!(vt.frame().ime_cell(), Some((0, 2)));
+    }
+    #[test]
+    fn mode_2048_reports_resize_without_waiting_for_pty_output() {
+        let mut vt = Terminal::new(80, 24);
+        assert_eq!(vt.write(b"\x1b[?2048h"), b"\x1b[48;24;80;384;640t");
+        assert!(vt.resize(90, 28, 9, 18));
+        assert_eq!(vt.drain_replies(), b"\x1b[48;28;90;504;810t");
+        assert!(vt.drain_replies().is_empty());
+        assert!(vt.resize(90, 28, 9, 18));
+        assert!(vt.drain_replies().is_empty());
+        assert!(vt.resize(90, 28, 11, 20));
+        assert_eq!(vt.drain_replies(), b"\x1b[48;28;90;560;990t");
+        vt.write(b"\x1b[?2048l");
+        assert!(vt.resize(80, 24, 8, 16));
+        assert!(vt.drain_replies().is_empty());
     }
 
     #[test]

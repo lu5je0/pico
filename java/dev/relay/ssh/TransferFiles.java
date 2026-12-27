@@ -60,7 +60,7 @@ final class TransferFiles {
             this.ssh=ssh;
             this.foreground=foreground;
         }
-        @Override public void send(byte[] bytes) { if(!closed)ssh.send(bytes); }
+        @Override public void send(byte[] bytes) { if(!closed&&!terminal.previewing())ssh.send(bytes); }
         @Override public void terminal(byte[] bytes) { if(!closed)terminal.feed(bytes); }
         void feed(byte[] bytes){if(!closed)protocol.feed(bytes);}
         boolean busy(){return protocol.busy();}
@@ -75,7 +75,7 @@ final class TransferFiles {
             uploading=filename==null;
             reported=0;
             ui.runOnUiThread(()->{
-                if(owner!=null||closed||!foreground.getAsBoolean()||!ui.hasWindowFocus()||ui.isFinishing()){
+                if(owner!=null||closed||terminal.previewing()||!foreground.getAsBoolean()||!ui.hasWindowFocus()||ui.isFinishing()){
                     answer.complete(null);return;
                 }
                 owner=this;

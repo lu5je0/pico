@@ -3,6 +3,7 @@ mod field;
 mod keys;
 mod layout;
 mod menus;
+mod motion;
 mod pane;
 mod transport;
 mod ui;
@@ -40,6 +41,7 @@ struct Desktop {
     errors: HashMap<String, String>,
     querying: usize,
     tab_start: usize,
+    motion: motion::Motion,
 }
 enum First {
     Local(Option<PathBuf>),
@@ -47,20 +49,25 @@ enum First {
     Pane(View),
 }
 fn open(first: First, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1113.), px(883.)), cx);
+    let margin = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        2. * ui::SHADOW_MARGIN
+    } else {
+        0.
+    };
+    let bounds = Bounds::centered(None, size(px(1113. + margin), px(883. + margin)), cx);
     let options = WindowOptions {
         titlebar: None,
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(480.), px(360.))),
         window_decorations: Some(WindowDecorations::Client),
         window_background: WindowBackgroundAppearance::Transparent,
-        app_id: Some("io.pawssh.Desktop".into()),
+        app_id: Some("io.pico.desktop".into()),
         ..Default::default()
     };
     if let Err(err) = cx.open_window(options, move |w, cx| {
         cx.new(|cx| Desktop::new(first, w, cx))
     }) {
-        eprintln!("无法打开 PawSSH 窗口 · {err:#}");
+        eprintln!("无法打开 pico 窗口 · {err:#}");
         if cx.windows().is_empty() {
             std::process::exit(1)
         }
@@ -99,6 +106,7 @@ impl Desktop {
             errors: HashMap::new(),
             querying: 0,
             tab_start: 0,
+            motion: motion::Motion::default(),
         };
         match first {
             First::Pane(p) => {
@@ -126,6 +134,36 @@ impl Desktop {
             s.message = message
         }
         s.refresh_sessions(cx);
+        // A stationary terminal might not emit output for hours. Invalidate
+        // its visible panes on compositor configure, including scale changes.
+        let mut last = (
+            w.viewport_size(),
+            w.scale_factor(),
+            w.is_maximized(),
+            w.is_fullscreen(),
+        );
+        cx.observe_window_bounds(w, move |s, w, cx| {
+            let bounds = (
+                w.viewport_size(),
+                w.scale_factor(),
+                w.is_maximized(),
+                w.is_fullscreen(),
+            );
+            if bounds == last {
+                return;
+            }
+            last = bounds;
+            if let Some(tab) = s.tabs.get(s.tab) {
+                for view in tab.root.leaves() {
+                    view.update(cx, |p, cx| p.invalidate_grid(cx));
+                }
+            }
+            cx.notify();
+            w.refresh();
+            // Repaint once after the compositor has committed the new surface.
+            w.on_next_frame(|w, _| w.refresh());
+        })
+        .detach();
         cx.observe_window_activation(w, |s, w, cx| {
             if !w.is_window_active() {
                 s.keys.reset();
@@ -155,47 +193,38 @@ impl Desktop {
                     s.keys.reset();
                     s.prefix = false;
                 }
-                Notice::Closed if p.read(cx).is_local() => {
-                    s.remove(p, w, cx);
-                    return;
-                }
                 Notice::Closed | Notice::Changed => {
                     let pane = p.read(cx);
-                    if let Target::Ssh {
-                        relay: Relay::End(token) | Relay::Resume(token),
-                        ..
-                    } = &pane.target
-                        && pane.exit.as_deref() == Some("远端会话已结束")
+                    if matches!(e, Notice::Closed)
+                        && (pane.is_local()
+                            || matches!(
+                                pane.exit.as_deref(),
+                                Some("远端会话已结束" | "SSH 会话已关闭")
+                            ))
                     {
-                        for rows in s.live.values_mut() {
-                            rows.retain(|r| r.id != *token);
-                        }
-                        let _ = s.settings.forget(token);
-                        if matches!(
-                            &pane.target,
+                        let session = pane.id.as_ref().or_else(|| match &pane.target {
                             Target::Ssh {
-                                relay: Relay::End(_),
+                                relay: Relay::End(id) | Relay::Resume(id),
                                 ..
-                            }
-                        ) {
-                            s.remove(p, w, cx);
-                            return;
-                        }
-                    }
-                    if let (Some(profile), Some(id), Target::Ssh { host, jump, .. }) =
-                        (&pane.profile, &pane.id, &pane.target)
-                    {
-                        let status = if pane.exit.as_deref() == Some("远端会话已结束") {
+                            } => Some(id),
+                            _ => None,
+                        });
+                        if let Some(id) = session {
                             for rows in s.live.values_mut() {
                                 rows.retain(|r| r.id != *id)
                             }
-                            s.settings.forget(id)
-                        } else {
-                            s.settings.remember(profile, host, jump, id)
-                        };
-                        if let Err(e) = status {
-                            eprintln!("保存会话失败 · {e}")
+                            if let Err(e) = s.settings.forget(id) {
+                                eprintln!("清除会话记录失败 · {e}")
+                            }
                         }
+                        s.remove(p, w, cx);
+                        return;
+                    }
+                    if let (Some(profile), Some(id), Target::Ssh { host, jump, .. }) =
+                        (&pane.profile, &pane.id, &pane.target)
+                        && let Err(e) = s.settings.remember(profile, host, jump, id)
+                    {
+                        eprintln!("保存会话失败 · {e}")
                     }
                 }
                 Notice::Found(rows) => {
@@ -591,12 +620,12 @@ fn main() {
         None => First::Local(std::env::current_dir().ok()),
         Some("--connect") => First::Ssh(args.next().expect("--connect 需要服务器名称")),
         Some("--version" | "-V") => {
-            println!("PawSSH Desktop {}", env!("CARGO_PKG_VERSION"));
+            println!("pico {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         Some("--help" | "-h") => {
             println!(
-                "pawssh [--connect NAME | --version]\n配置目录 {}",
+                "pico [--connect NAME | --version]\n配置目录 {}",
                 config::directory().display()
             );
             return;

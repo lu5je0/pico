@@ -76,7 +76,7 @@ impl Pty {
         };
         let target = target.clone();
         thread::Builder::new()
-            .name("pawssh-pty".into())
+            .name("pico-pty".into())
             .spawn(move || {
                 let result = match target {
                     Target::Local { cwd } => worker.local(cwd.as_deref()),
@@ -317,7 +317,7 @@ impl Worker {
             .local_pid
             .store(tty.process.0.id() as i32, Ordering::Release);
         let status = self
-            .interact(&mut tty, None)?
+            .interact(&mut tty, None, false)?
             .context("本地终端退出状态丢失")?;
         Ok(if status.success() {
             "本地会话已结束".into()
@@ -345,7 +345,9 @@ impl Worker {
         &mut self,
         tty: &mut Terminal,
         socket: Option<&Path>,
+        viewport: bool,
     ) -> Result<Option<ExitStatus>> {
+        let mut decoder = super::viewport::Decoder::default();
         let mut pending = VecDeque::<u8>::new();
         let mut buf = [0u8; 32768];
         loop {
@@ -365,7 +367,13 @@ impl Worker {
                     revents: 0,
                 },
             ];
-            let timeout = if socket.is_some() { 30 } else { 250 };
+            let timeout = if decoder.lone_escape() {
+                20
+            } else if socket.is_some() {
+                30
+            } else {
+                250
+            };
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
             if ready < 0 {
                 let e = io::Error::last_os_error();
@@ -373,6 +381,9 @@ impl Worker {
                     continue;
                 }
                 return Err(e.into());
+            }
+            if ready == 0 && decoder.lone_escape() {
+                decoder.flush(|event| self.emit(event))?;
             }
             if fds[1].revents != 0 {
                 let _ = self.wake.read(&mut buf);
@@ -403,7 +414,11 @@ impl Worker {
                 match tty.master.read(&mut buf) {
                     Ok(0) => {}
                     Ok(n) => {
-                        self.emit(Event::Data(buf[..n].to_vec()))?;
+                        if viewport {
+                            decoder.feed(&buf[..n], |event| self.emit(event))?;
+                        } else {
+                            self.emit(Event::Data(buf[..n].to_vec()))?;
+                        }
                         continue; // Drain any final output before reporting the exit.
                     }
                     Err(e)
@@ -419,6 +434,7 @@ impl Worker {
             }
             if ready == 0 || fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
                 if let Some(status) = tty.process.0.try_wait()? {
+                    decoder.flush(|event| self.emit(event))?;
                     return Ok(Some(status));
                 }
             }
@@ -430,7 +446,7 @@ impl Worker {
         let state = self.state.clone();
         let events = self.events.clone();
         let _ = thread::Builder::new()
-            .name("pawssh-sessions".into())
+            .name("pico-sessions".into())
             .spawn(move || {
                 if !state.closing.load(Ordering::Acquire) {
                     if let Ok(event) = request() {
@@ -474,7 +490,7 @@ pub(super) fn communicate(
         cmd.stdin(Stdio::piped());
     } else {
         use std::io::Seek;
-        let mut fd = file(unsafe { libc::memfd_create(c"pawssh".as_ptr(), libc::MFD_CLOEXEC) })?;
+        let mut fd = file(unsafe { libc::memfd_create(c"pico".as_ptr(), libc::MFD_CLOEXEC) })?;
         fd.write_all(input)?;
         fd.rewind()?;
         cmd.stdin(fd);

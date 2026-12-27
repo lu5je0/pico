@@ -233,7 +233,7 @@ final class UpdatePanel {
         if (!message.isEmpty()) note(message, YELLOW);
         if (connected) note("安装更新会断开正在使用的 SSH 连接，请先保存工作。", YELLOW);
         if (ready == null) {
-            note("下载并校验后由系统确认安装。首次安装需允许 PawSSH 安装应用。", DIM);
+            note("下载并校验后由系统确认安装。首次安装需允许 "+ui.getString(R.string.app_name)+" 安装应用。", DIM);
             action("下载并安装", this::download);
         } else action("安装更新", () -> requestInstall(true));
         retry();
@@ -335,7 +335,7 @@ final class UpdatePanel {
                         Uri.parse("package:" + ui.getPackageName())), INSTALL_PERMISSION);
             } catch (RuntimeException e) {
                 awaitingPermission = false;
-                available("请在系统设置中允许 PawSSH 安装未知来源应用，再点安装更新。");
+                available("请在系统设置中允许 "+ui.getString(R.string.app_name)+" 安装未知来源应用，再点安装更新。");
             }
         } else if (!recheck) {
             launchInstaller();

@@ -37,7 +37,7 @@ final class SessionDirectory implements AutoCloseable {
             state=installer==null?RelayInstaller.State.UNAVAILABLE:installer.probe(remote);
         }
         return switch(state){
-            case READY -> new Listing(RelaySessions.read(remote),null);
+            case READY,SHARED -> new Listing(RelaySessions.read(remote),null);
             case LEGACY,DIRECT_ONLY -> new Listing(null,"请更新服务以跨设备恢复");
             case UNAVAILABLE -> new Listing(null,"未检测到持久化服务");
         };

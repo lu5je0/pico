@@ -45,10 +45,11 @@ public final class Ssh implements AutoCloseable {
     public interface Listener {
         default String prepareRelay(Remote remote) throws Exception { return null; }
         default Host targetCredentials(Host endpoint) throws Exception { return endpoint; }
-        // Only a new, validated persistent jump can request an authorized secret.
+        // Only a new, validated persistent jump can request a target password.
         default byte[] jumpPassword() throws Exception { return null; }
         default void jumpPasswordFailed() {}
         default boolean resuming() { return false; }
+        default boolean viewport() { return false; }
         // Called before authentication. The owner must check its pin or request first-use approval.
         boolean verify(String host, int port, String algorithm, byte[] key);
         void connected();
@@ -167,7 +168,7 @@ public final class Ssh implements AutoCloseable {
                     if(secret!=null){
                         try{
                             if(closed.get())return;
-                            stage="跳板机密码授权";
+                            stage="跳板机密码转交";
                             execute(jumpCommand("prepare-jump",sessionId,endpoints[0]),secret,true);
                         }catch(InterruptedException interrupted){throw interrupted;}
                         catch(Exception unavailable){
@@ -195,7 +196,7 @@ public final class Ssh implements AutoCloseable {
                 exec.setPty(true);
                 exec.setPtyType("xterm-256color", initial[0], initial[1], initial[2], initial[3]);
                 exec.setEnv("COLORTERM", "truecolor");
-                exec.setCommand(attach);
+                exec.setCommand(listener.viewport()?"PAWSSH_VIEWPORT=1 "+attach:attach);
                 channel = exec;
             } else {
                 ChannelShell ordinary = (ChannelShell)destination.openChannel("shell");
@@ -245,6 +246,14 @@ public final class Ssh implements AutoCloseable {
     private static String relayCommand(String verb,String id){
         if (!id.matches("[a-f0-9]{32}")) throw new IllegalArgumentException("会话标识无效");
         return "exec \"$HOME/.local/bin/relay-server\" "+verb+" "+id;
+    }
+
+    static byte[] passwordBytes(String password){
+        if(password.isEmpty()||password.indexOf('\0')>=0||password.indexOf('\r')>=0||password.indexOf('\n')>=0)return null;
+        byte[] secret=password.getBytes(StandardCharsets.UTF_8);
+        if(secret.length<=4096)return secret;
+        Arrays.fill(secret,(byte)0);
+        return null;
     }
 
     private static String jumpCommand(String verb,String id,Host target){

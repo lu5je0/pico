@@ -36,25 +36,19 @@ fn endpoint(host: &SshHost) -> String {
     format!("{:x}", hash.finalize())
 }
 
-pub fn gateway_trusted(host: &SshHost, gateway: &SshHost) -> bool {
-    host.credential
-        .split_once(':')
-        .is_some_and(|(_, grant)| grant == endpoint(gateway))
-}
-
 fn reference(host: &SshHost, credential: &str) -> Result<String> {
-    let (id, grant) = credential.split_once(':').unwrap_or((credential, ""));
+    // Old references may contain a trailing gateway hash. Keep every byte of
+    // the original reference as part of the Secret Service key.
+    let (id, suffix) = credential.split_once(':').unwrap_or((credential, ""));
     ensure!(
         id.len() == 32
-            && (grant.is_empty() || grant.len() == 64)
+            && (credential.len() == 32 || suffix.len() == 64)
             && id
                 .bytes()
-                .chain(grant.bytes())
+                .chain(suffix.bytes())
                 .all(|b| b.is_ascii_hexdigit()),
         "密码引用无效"
     );
-    // Include the trust grant itself in the lookup key. Editing a grant in
-    // settings.json never grants access to a previously stored password.
     Ok(format!(
         "{:x}",
         Sha256::digest(format!("pawssh-v1:{}:{credential}", endpoint(host)))
@@ -65,7 +59,7 @@ fn keyring(owner: Option<&Worker>, action: &str, record: &str, input: &[u8]) -> 
     let mut cmd = Command::new(option_env!("PAWSSH_KEYRING").unwrap_or("secret-tool"));
     cmd.arg(action);
     if action == "store" {
-        cmd.arg("--label=PawSSH SSH password");
+        cmd.arg("--label=pico SSH password");
     }
     cmd.args(["application", "pawssh", "record", record]);
     linux::communicate(owner, cmd, input, Instant::now() + Duration::from_secs(15)).map_err(|_| {
@@ -84,19 +78,10 @@ fn check_password(bytes: &[u8]) -> Result<()> {
 }
 
 /// Only call after the user entered a password and explicitly chose to save it.
-/// trusted_gateway must be None unless that specific forwarding was approved.
-pub fn save_password(
-    host: &SshHost,
-    password: &str,
-    trusted_gateway: Option<&SshHost>,
-) -> Result<String> {
-    ssh::validate(host, trusted_gateway, &Relay::Off)?;
+pub fn save_password(host: &SshHost, password: &str) -> Result<String> {
+    ssh::validate(host, None, &Relay::Off)?;
     check_password(password.as_bytes())?;
-    let mut id = session_id();
-    if let Some(gateway) = trusted_gateway {
-        id.push(':');
-        id.push_str(&endpoint(gateway));
-    }
+    let id = session_id();
     keyring(None, "store", &reference(host, &id)?, password.as_bytes())?;
     Ok(id)
 }
@@ -149,18 +134,7 @@ pub(super) fn silent(host: &SshHost, deadline: Instant) -> Option<Password> {
         }
         retry.insert(key.clone(), now + Duration::from_secs(30));
     }
-    let mut cmd = Command::new(option_env!("PAWSSH_KEYRING").unwrap_or("secret-tool"));
-    cmd.env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C").args([
-        "search",
-        "application",
-        "pawssh",
-        "record",
-        &key,
-    ]);
-    let response = Password(
-        linux::communicate(None, cmd, &[], deadline.min(now + Duration::from_secs(2))).ok()?,
-    );
-    let secret = parse_search(&response.0)?;
+    let secret = unlocked(None, &key, deadline)?;
     RETRY
         .lock()
         .ok()?
@@ -168,12 +142,34 @@ pub(super) fn silent(host: &SshHost, deadline: Instant) -> Option<Password> {
     Some(secret)
 }
 
+pub(super) fn jump_password(worker: &Worker, host: &SshHost) -> Result<Password> {
+    let key = reference(host, &host.credential)?;
+    unlocked(Some(worker), &key, Instant::now() + Duration::from_secs(2)).context("目标密码不可用")
+}
+
+fn unlocked(owner: Option<&Worker>, key: &str, deadline: Instant) -> Option<Password> {
+    let mut cmd = Command::new(option_env!("PAWSSH_KEYRING").unwrap_or("secret-tool"));
+    cmd.env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C").args([
+        "search",
+        "application",
+        "pawssh",
+        "record",
+        key,
+    ]);
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+    let response = Password(linux::communicate(owner, cmd, &[], deadline).ok()?);
+    parse_search(&response.0)
+}
+
 fn parse_search(bytes: &[u8]) -> Option<Password> {
     let mut fields = bytes.split(|&b| b == b'\n');
     let header = fields.next()?;
     if !header.starts_with(b"[")
         || !header.ends_with(b"]")
-        || fields.next()? != b"label = PawSSH SSH password"
+        || !matches!(
+            fields.next()?,
+            b"label = pico SSH password" | b"label = PawSSH SSH password"
+        )
     {
         return None;
     }
@@ -323,22 +319,24 @@ mod tests {
         assert!(parse_search(b"").is_none());
     }
     #[test]
-    fn records_bind_both_endpoints() {
+    fn ordinary_and_legacy_references_still_bind_the_target() {
         let mut target = SshHost {
             host: "server".into(),
             user: "dev".into(),
             ..Default::default()
         };
-        let mut gateway = SshHost {
-            host: "gw".into(),
-            user: "user".into(),
-            ..Default::default()
-        };
-        target.credential = format!("{}:{}", session_id(), endpoint(&gateway));
+        target.credential = "a".repeat(32);
+        assert_eq!(
+            reference(&target, &target.credential).unwrap(),
+            "44110a0618f5ee7cf86852acc4f263af96e4f3acfdfaf0e8d214c9fda5f9df36"
+        );
+        target.credential.push(':');
+        target.credential.push_str(&"b".repeat(64));
         let key = reference(&target, &target.credential).unwrap();
-        assert!(gateway_trusted(&target, &gateway));
-        gateway.user = "other".into();
-        assert!(!gateway_trusted(&target, &gateway));
+        assert_eq!(
+            key,
+            "e34f314a9b7f7dadccbfd33d2945c00cbc061fa69268972a1cffc7722ce8ae7a"
+        );
         target.user = "root".into();
         assert_ne!(key, reference(&target, &target.credential).unwrap());
         for bad in [b"".as_slice(), b"a\0b", b"x\ny", b"\r", b"\xff"] {
