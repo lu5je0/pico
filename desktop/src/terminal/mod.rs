@@ -86,6 +86,7 @@ pub struct Pane {
     pub pt: f32,
     pub padding: f32,
     textures: render::Textures,
+    glyphs: render::GlyphCache,
     repaint: Repaint,
     transfer: Option<transfer::TransferCard>,
     last_title: String,
@@ -132,6 +133,7 @@ impl Pane {
         .detach();
         Self {
             textures: render::Textures::default(),
+            glyphs: Default::default(),
             repaint: Repaint::default(),
             transfer: None,
             last_title: String::new(),
@@ -259,6 +261,9 @@ impl Pane {
                                     cx.emit(Notice::Closed);
                                 }
                             }
+                        }
+                        if let Some(pty) = p.pty.as_ref() {
+                            pty.output_drained();
                         }
                         if painted || force {
                             let held = !force && p.vt.mode(2026);

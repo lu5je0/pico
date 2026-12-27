@@ -269,12 +269,16 @@ bool paw_vt_resize(PawVt *v, uint16_t cols, uint16_t rows, uint16_t width, uint1
     return true;
 }
 
-void paw_vt_scroll(PawVt *v, int32_t lines, bool bottom) {
+bool paw_vt_scroll(PawVt *v, int32_t lines, bool bottom) {
+    bool pinned = false;
+    if (bottom && ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE,
+                                       &pinned) == GHOSTTY_SUCCESS && pinned) return false;
     GhosttyTerminalScrollViewport op = {
         .tag = bottom ? GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM : GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
         .value = {.delta = -(intptr_t)lines}
     };
     ghostty_terminal_scroll_viewport(v->terminal, op);
+    return true;
 }
 
 static bool copy_text(GhosttyRenderStateRowCells cells, RenderCell *out) {

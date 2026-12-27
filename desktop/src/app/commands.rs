@@ -25,6 +25,7 @@ impl Desktop {
             return;
         }
         let v = self.active();
+        let had_prefix = self.prefix;
         let command = self.keys.press(key);
         self.prefix = false;
         if command.is_none()
@@ -113,7 +114,10 @@ impl Desktop {
                 if v.read(cx).exit.is_some() && key.key == "enter" {
                     v.update(cx, |p, cx| p.restart(cx))
                 } else {
-                    v.update(cx, |p, cx| p.send(&data, cx))
+                    v.update(cx, |p, cx| p.send(&data, cx));
+                    if !had_prefix {
+                        return;
+                    }
                 }
             }
         }

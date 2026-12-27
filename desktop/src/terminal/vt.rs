@@ -256,7 +256,7 @@ unsafe extern "C" {
     fn paw_vt_free(v: *mut c_void);
     fn paw_vt_write(v: *mut c_void, bytes: *const u8, n: usize, len: *mut usize) -> *const u8;
     fn paw_vt_resize(v: *mut c_void, cols: u16, rows: u16, width: u16, height: u16) -> bool;
-    fn paw_vt_scroll(v: *mut c_void, lines: i32, bottom: bool);
+    fn paw_vt_scroll(v: *mut c_void, lines: i32, bottom: bool) -> bool;
     fn paw_vt_mode(v: *const c_void, number: u16) -> bool;
     fn paw_vt_title(v: *const c_void, len: *mut usize) -> *const u8;
     fn paw_vt_frame(v: *mut c_void, info: *mut FrameInfo) -> *const RenderCell;
@@ -367,10 +367,12 @@ impl Terminal {
     /// Positive values reveal older lines, negative values scroll toward the bottom.
     pub fn scroll(&mut self, lines: i32) {
         // SAFETY: The bridge widens the delta to a 64-bit intptr_t before negation.
-        unsafe { paw_vt_scroll(self.native.as_ptr(), lines, false) }
+        unsafe {
+            paw_vt_scroll(self.native.as_ptr(), lines, false);
+        }
     }
 
-    pub fn bottom(&mut self) {
+    pub fn bottom(&mut self) -> bool {
         // SAFETY: The owned handle is live for the duration of the call.
         unsafe { paw_vt_scroll(self.native.as_ptr(), 0, true) }
     }
@@ -737,7 +739,8 @@ mod tests {
         assert_eq!(history.cursor, None);
         vt.scroll(-1);
         assert_eq!(vt.frame().cells[0].text, "2");
-        vt.bottom();
+        assert!(vt.bottom());
+        assert!(!vt.bottom());
         assert_eq!(vt.frame(), last);
         vt.write(b"\x1b[?1049hother");
         assert!(vt.mode(1049));

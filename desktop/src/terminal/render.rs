@@ -3,6 +3,103 @@ use super::geometry::{centered_origin, preview_scale};
 use super::*;
 use std::sync::Weak;
 
+// Cache only fully shaped, single-glyph cells. A terminal uses fixed cell
+// origins; its cursor, selection, and ANSI colors never affect layout.
+#[derive(Clone, Copy)]
+struct Glyph {
+    font: FontId,
+    id: GlyphId,
+    baseline: Pixels,
+}
+#[derive(Default)]
+pub(super) struct GlyphCache {
+    metrics: (f32, f32, f32),
+    ascii: Vec<Option<Glyph>>,
+    other: HashMap<(u8, char), Glyph>,
+}
+impl GlyphCache {
+    fn prepare(&mut self, fs: f32, ch: f32, scale: f32) {
+        if self.metrics != (fs, ch, scale) {
+            self.metrics = (fs, ch, scale);
+            self.ascii.clear();
+            self.ascii.resize(128 * 4, None);
+            self.other.clear();
+        }
+    }
+    fn paint(
+        &mut self,
+        text: &str,
+        style: u8,
+        font: &Font,
+        origin: Point<Pixels>,
+        color: Hsla,
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        let (fs, ch, _) = self.metrics;
+        let ascii = text.len() == 1;
+        let idx = style as usize * 128 + text.as_bytes()[0] as usize;
+        let single = if ascii {
+            None
+        } else {
+            text.chars().next().filter(|c| c.len_utf8() == text.len())
+        };
+        let cached = if ascii {
+            self.ascii[idx]
+        } else {
+            single.and_then(|c| self.other.get(&(style, c)).copied())
+        };
+        let glyph = if let Some(glyph) = cached {
+            glyph
+        } else {
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = w
+                .text_system()
+                .shape_line(text.to_owned().into(), px(fs), &[run], None);
+            let simple = line
+                .runs
+                .first()
+                .filter(|r| line.runs.len() == 1 && r.glyphs.len() == 1);
+            let Some(r) = simple.filter(|r| {
+                (ascii || single.is_some())
+                    && !r.glyphs[0].is_emoji
+                    && r.glyphs[0].position.x == px(0.)
+            }) else {
+                let _ = line.paint(origin, px(ch), w, cx);
+                return;
+            };
+            let glyph = Glyph {
+                font: r.font_id,
+                id: r.glyphs[0].id,
+                baseline: (px(ch) + line.ascent - line.descent) * 0.5,
+            };
+            if ascii {
+                self.ascii[idx] = Some(glyph)
+            } else if let Some(c) = single {
+                if self.other.len() >= 2048 {
+                    self.other.clear();
+                }
+                self.other.insert((style, c), glyph);
+            }
+            glyph
+        };
+        let _ = w.paint_glyph(
+            origin + point(px(0.), glyph.baseline),
+            glyph.font,
+            glyph.id,
+            px(fs),
+            color,
+        );
+    }
+}
+
 /// Retain exactly the distinct atlas entries painted by the previous snapshot.
 /// A moved placement shares its RenderImage and never needs a second upload.
 #[derive(Default)]
@@ -135,6 +232,20 @@ impl Pane {
             // TIOCSWINSZ before exec; never filter zsh's PROMPT_EOL_MARK.
             if self.initial_layout.replace(dims) != Some(dims) {
                 w.request_animation_frame();
+                // Occluded or initially unfocused windows may not receive
+                // another frame until the pointer enters the window.
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(40))
+                        .await;
+                    let _ = weak.update(cx, |p, cx| {
+                        if p.generation == 0 && p.initial_layout == Some(dims) && p.grid == dims {
+                            p.start(cx);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
                 return;
             }
             self.start(cx);
@@ -217,25 +328,27 @@ impl Pane {
             bi.style = FontStyle::Italic;
             let fonts = [base.clone(), bold, italic, bi];
             let cols = frame.cols as usize;
-            for (row, cells) in frame.cells.chunks(cols).enumerate() {
-                let mut x = 0;
-                while x < cols {
-                    let chosen = |idx: usize| {
-                        sel.as_ref()
-                            .is_some_and(|s| s.contains(&(row * cols + idx)))
-                    };
-                    let bg = |idx: usize| if chosen(idx) { 0x413e3d } else { cells[idx].bg };
-                    let color = bg(x);
-                    let mut end = x + 1;
-                    while end < cols && bg(end) == color {
-                        end += 1
+            w.paint_layer(area, |w| {
+                for (row, cells) in frame.cells.chunks(cols).enumerate() {
+                    let mut x = 0;
+                    while x < cols {
+                        let chosen = |idx: usize| {
+                            sel.as_ref()
+                                .is_some_and(|s| s.contains(&(row * cols + idx)))
+                        };
+                        let bg = |idx: usize| if chosen(idx) { 0x413e3d } else { cells[idx].bg };
+                        let color = bg(x);
+                        let mut end = x + 1;
+                        while end < cols && bg(end) == color {
+                            end += 1
+                        }
+                        if color != PAPER {
+                            w.paint_quad(fill(rect(x, row, end - x), rgb(color)))
+                        }
+                        x = end;
                     }
-                    if color != PAPER {
-                        w.paint_quad(fill(rect(x, row, end - x), rgb(color)))
-                    }
-                    x = end;
                 }
-            }
+            });
             images(w, -1073741824, -1);
             if let Some(span) = cursor {
                 let mut r = rect(span.x, span.y, span.cols);
@@ -270,99 +383,58 @@ impl Pane {
                     }
                 }
             }
+            self.glyphs.prepare(fs, ch, w.scale_factor());
+            // Same-order glyphs form a non-overlapping grid. Insert one scene
+            // layer per row instead of a bounds-tree entry per character.
             for (y, cells) in frame.cells.chunks(cols).enumerate() {
-                let mut x = 0;
-                while x < cols {
-                    let c = &cells[x];
-                    if c.flags & 16 != 0 || c.text.is_empty() {
-                        x += 1;
-                        continue;
-                    }
-                    let start = x;
-                    let style = |j: usize| {
-                        let cell = &cells[j];
-                        let fg = if cursor.is_some_and(|span| span.inverts(j, y)) {
-                            0x191919
-                        } else if sel.as_ref().is_some_and(|s| s.contains(&(y * cols + j))) {
-                            0xc1c1c1
-                        } else {
-                            cell.fg
-                        };
-                        (fg, cell.flags)
-                    };
-                    let (fg, flags) = style(x);
-                    x += 1;
-                    // Shape ASCII runs together. Wide glyphs always start on the VT cell boundary.
-                    if c.text.is_ascii() {
-                        while x < cols && cells[x].flags == flags && cells[x].text.is_ascii() {
-                            x += 1
-                        }
-                        while x > start + 1 && cells[x - 1].text.is_empty() {
-                            x -= 1
-                        }
-                    }
-                    let text = if x == start + 1 {
-                        c.text.clone()
+                let foreground = |x: usize| {
+                    if cursor.is_some_and(|span| span.inverts(x, y)) {
+                        0x191919
+                    } else if sel.as_ref().is_some_and(|s| s.contains(&(y * cols + x))) {
+                        0xc1c1c1
                     } else {
-                        let mut s = String::with_capacity(x - start);
-                        for z in &cells[start..x] {
-                            if z.text.is_empty() {
-                                s.push(' ')
-                            } else {
-                                s.push_str(&z.text)
-                            }
+                        cells[x].fg
+                    }
+                };
+                let mut decorated = false;
+                w.paint_layer(rect(0, y, cols), |w| {
+                    for (x, c) in cells.iter().enumerate() {
+                        if c.flags & 16 != 0 || c.text.is_empty() {
+                            continue;
                         }
-                        s
-                    };
-                    let ascii = text.is_ascii();
-                    let run = TextRun {
-                        len: text.len(),
-                        font: fonts[(flags & 3) as usize].clone(),
-                        color: rgb(if ascii { 0xffffff } else { fg }).into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let line = w
-                        .text_system()
-                        .shape_line(text.into(), px(fs), &[run], None);
-                    if ascii {
-                        // Layout does not depend on cursor/selection/ANSI colors.
-                        // Byte indices are cell offsets for this ASCII-only run.
-                        let baseline = (px(ch) + line.ascent - line.descent) * 0.5;
-                        for shaped in &line.runs {
-                            for glyph in &shaped.glyphs {
-                                let col = start + glyph.index;
-                                if col >= x || cells[col].text.is_empty() || cells[col].text == " "
-                                {
-                                    continue;
+                        decorated |= c.flags & 12 != 0;
+                        if c.text == " " {
+                            continue;
+                        }
+                        let style = c.flags & 3;
+                        let mut origin = pos(x, y);
+                        if c.text.is_ascii() {
+                            origin.x = px(snap(origin.x.into()));
+                        }
+                        self.glyphs.paint(
+                            &c.text,
+                            style,
+                            &fonts[style as usize],
+                            origin,
+                            rgb(foreground(x)).into(),
+                            w,
+                            cx,
+                        );
+                    }
+                });
+                if decorated {
+                    for (x, c) in cells.iter().enumerate() {
+                        if c.flags & 28 == 0 || c.flags & 16 != 0 || c.text.is_empty() {
+                            continue;
+                        }
+                        for (mask, offset) in [(4, ch - 2.), (8, ch * 0.54)] {
+                            if c.flags & mask != 0 {
+                                for col in x..(x + c.glyph_width()).min(cols) {
+                                    let mut r = rect(col, y, 1);
+                                    r.origin.y += px(offset);
+                                    r.size.height = px(1.);
+                                    w.paint_quad(fill(r, rgb(foreground(col))));
                                 }
-                                let mut origin = pos(col, y);
-                                origin.x = px(snap(origin.x.into()));
-                                origin.y += baseline;
-                                let _ = w.paint_glyph(
-                                    origin,
-                                    shaped.font_id,
-                                    glyph.id,
-                                    px(fs),
-                                    rgb(style(col).0).into(),
-                                );
-                            }
-                        }
-                    } else {
-                        let _ = line.paint(pos(start, y), px(ch), w, cx);
-                    }
-                    for offset in [
-                        if flags & 4 != 0 { ch - 2. } else { -1. },
-                        if flags & 8 != 0 { ch * 0.54 } else { -1. },
-                    ] {
-                        if offset >= 0. {
-                            let span = (x - start).max(c.glyph_width()).min(cols - start);
-                            for col in start..start + span {
-                                let mut r = rect(col, y, 1);
-                                r.origin.y += px(offset);
-                                r.size.height = px(1.);
-                                w.paint_quad(fill(r, rgb(style(col).0)));
                             }
                         }
                     }

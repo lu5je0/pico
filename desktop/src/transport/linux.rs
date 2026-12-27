@@ -48,6 +48,7 @@ enum Action {
 struct State {
     local_pid: AtomicI32,
     closing: AtomicBool,
+    output_paused: AtomicBool,
 }
 
 pub struct Pty {
@@ -101,6 +102,13 @@ impl Pty {
     fn wake(&self) {
         // EAGAIN means at least one previous wake is still pending.
         let _ = (&self.signal).write_all(&1u64.to_ne_bytes());
+    }
+
+    /// Wake a reader waiting for the renderer without a syscall on every frame.
+    pub fn output_drained(&self) {
+        if self.state.output_paused.swap(false, Ordering::AcqRel) {
+            self.wake()
+        }
     }
 
     pub fn write(&self, bytes: &[u8]) {
@@ -466,6 +474,7 @@ impl Worker {
         #[cfg(target_os = "linux")]
         let mut browser = super::browser::Browser::default();
         let mut filter = Filter::new(scope);
+        let mut deferred = VecDeque::new();
         let mut pending = VecDeque::<u8>::new();
         let mut buf = [0u8; 32768];
         loop {
@@ -474,13 +483,34 @@ impl Worker {
                 return Ok(None);
             }
             filter.tick(&mut pending);
-            for event in filter.drain() {
-                self.emit(event)?;
+            // Stop reading *output* if the UI falls behind, but keep servicing
+            // keystrokes and resizes (especially Ctrl+C). At most one PTY
+            // read can be deferred. Never reorder file/viewport events.
+            deferred.extend(filter.drain());
+            while let Some(event) = deferred.pop_front() {
+                match self.events.try_send(event) {
+                    Ok(()) => {}
+                    Err(async_channel::TrySendError::Closed(_)) => anyhow::bail!("会话已关闭"),
+                    Err(async_channel::TrySendError::Full(event)) => {
+                        deferred.push_front(event);
+                        self.state.output_paused.store(true, Ordering::Release);
+                        if self.events.is_full() {
+                            break;
+                        }
+                        self.state.output_paused.store(false, Ordering::Release);
+                    }
+                }
             }
+            let paused = !deferred.is_empty();
             let mut fds = [
                 libc::pollfd {
-                    fd: tty.master.as_raw_fd(),
-                    events: libc::POLLIN | if pending.is_empty() { 0 } else { libc::POLLOUT },
+                    fd: if paused && pending.is_empty() {
+                        -1
+                    } else {
+                        tty.master.as_raw_fd()
+                    },
+                    events: (if paused { 0 } else { libc::POLLIN })
+                        | if pending.is_empty() { 0 } else { libc::POLLOUT },
                     revents: 0,
                 },
                 libc::pollfd {
@@ -493,7 +523,9 @@ impl Worker {
             let browser_pending = browser.pending();
             #[cfg(target_os = "macos")]
             let browser_pending = false;
-            let timeout = if browser_pending || decoder.lone_escape() {
+            let timeout = if paused {
+                8 // Safety net for non-UI consumers which don't signal output_drained.
+            } else if browser_pending || decoder.lone_escape() {
                 20
             } else if socket.is_some() {
                 30
@@ -536,7 +568,9 @@ impl Worker {
                     }
                 }
             }
-            if fds[0].revents & libc::POLLOUT != 0 && !pending.is_empty() {
+            // A newly queued key can be written immediately: the master is
+            // nonblocking. POLLOUT handles partial writes on subsequent turns.
+            if !pending.is_empty() && (fds[1].revents != 0 || fds[0].revents & libc::POLLOUT != 0) {
                 match tty.master.write(pending.as_slices().0) {
                     Ok(n) => {
                         pending.drain(..n);
@@ -547,6 +581,12 @@ impl Worker {
                             || e.raw_os_error() == Some(libc::EIO) => {}
                     Err(e) => return Err(e.into()),
                 }
+            }
+            if paused {
+                if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                    pending.clear();
+                }
+                continue;
             }
             if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 match read_ready(&mut tty.master, &mut buf) {
@@ -782,6 +822,61 @@ mod tests {
             .stderr(slave);
         let mut child = Process::start(&mut cmd, true).unwrap();
         assert!(child.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn full_output_queue_does_not_block_input_or_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = dir.path().join("answer");
+        let (tx, rx) = mpsc::channel();
+        let (events, consumer) = async_channel::bounded(1);
+        events.try_send(Event::Data(b"first".to_vec())).unwrap();
+        let (signal, wake) = wake_pair().unwrap();
+        let state = Arc::new(State::default());
+        let pty = Pty {
+            actions: tx,
+            signal,
+            state: state.clone(),
+        };
+        let mut worker = Worker {
+            actions: rx,
+            wake,
+            state,
+            events,
+            size: size(80, 24, 800, 480),
+        };
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(dir.path()).args([
+            "-c",
+            "printf blocked; read input; echo $input > answer; stty size; printf end",
+        ]);
+        let mut tty = worker.start(cmd).unwrap();
+        let worker = thread::spawn(move || worker.interact(&mut tty, None, Scope::Local).unwrap());
+        let until = Instant::now() + Duration::from_secs(3);
+        while !pty.state.output_paused.load(Ordering::Acquire) {
+            assert!(Instant::now() < until, "PTY never paused");
+            thread::sleep(Duration::from_millis(1));
+        }
+        pty.resize(110, 32, 1100, 640);
+        pty.write(b"pass\n");
+        // No receive until the shell has consumed the input and exited.
+        while std::fs::read_to_string(&result).unwrap_or_default().trim() != "pass" {
+            assert!(Instant::now() < until, "key blocked by renderer");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut bytes = Vec::new();
+        while let Ok(e) = consumer.recv_blocking() {
+            if let Event::Data(chunk) = e {
+                bytes.extend(chunk);
+            }
+            pty.output_drained();
+        }
+        assert!(worker.join().unwrap().unwrap().success());
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.starts_with("firstblocked") && text.contains("32 110") && text.ends_with("end"),
+            "{text:?}"
+        );
     }
 
     #[test]

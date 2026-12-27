@@ -13,11 +13,15 @@ impl Pane {
             }
             return;
         }
-        self.vt.bottom();
-        self.selection = None;
-        self.frame = None;
+        let scrolled = self.vt.bottom();
+        if scrolled {
+            self.frame = None;
+        }
+        let selected = self.selection.take().is_some();
         self.raw(data);
-        cx.notify()
+        if scrolled || selected {
+            cx.notify()
+        }
     }
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -107,9 +111,11 @@ impl EntityInputHandler for Pane {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.preedit.clear();
+        if !self.preedit.is_empty() {
+            self.preedit.clear();
+            cx.notify();
+        }
         self.send(s.as_bytes(), cx);
-        cx.notify()
     }
     fn replace_and_mark_text_in_range(
         &mut self,
