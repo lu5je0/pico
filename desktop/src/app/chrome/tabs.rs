@@ -10,6 +10,8 @@ const H: f32 = if MAC { 24. } else { 28. };
 const MIN_TAB: f32 = if MAC { 60. } else { 70. };
 impl Desktop {
     fn menu_button(lit: bool) -> Stateful<Div> {
+        // Bare filenames can parse as URI authorities. Resolve the local asset explicitly.
+        let cat = ImageSource::Resource(Resource::Embedded("panel.svg".into()));
         div()
             .id("panel")
             .flex()
@@ -23,7 +25,7 @@ impl Desktop {
             .cursor_pointer()
             .hover(|d| d.bg(rgb(0x515250)))
             // GPUI's svg() tints a monochrome mask. Keep the launcher colors here.
-            .child(img("panel.svg").size(px(if MAC { 18. } else { 21. })))
+            .child(img(cat).size(px(if MAC { 18. } else { 21. })))
     }
     pub(super) fn bar(
         &mut self,
