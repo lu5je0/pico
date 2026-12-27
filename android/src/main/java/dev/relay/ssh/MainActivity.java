@@ -387,22 +387,30 @@ public final class MainActivity extends Ui {
         String subtitle=picking?"新建本机终端":active==0?"本机终端":"本机  ·  "+active+" 个标签页";
         add(title,text(subtitle,13,active>0?BLUE:DIM),-1,21);
         fill(line,title);
-        action(line,()->{
-            if(!picking){
-                Tab match=null;
-                for(Tab t:openTabs)if(t.local&&!t.closed){
-                    if(match==null||(!match.connected&&t.connected)||(t==currentTab&&t.connected))match=t;
-                }
-                if(match!=null){
-                    currentTab=match;terminal();
-                    if(match.ended)match.start();
-                    return;
-                }
-            }
-            openTermux();
-        });
-        add(line,icon("plus","新建 Termux 标签页",DIM,this::openTermux),45,-1);
+        action(line,()->{if(picking)openTermux();else connectTermux();});
+        add(line,icon("more","管理 Termux",DIM,this::termuxMenu),45,-1);
         add(rows,line,-1,78);
+    }
+    private void connectTermux(){
+        Tab match=null;
+        for(Tab t:openTabs)if(t.local&&!t.closed){
+            if(match==null||(!match.connected&&t.connected)||(t==currentTab&&t.connected))match=t;
+        }
+        if(match==null){openTermux();return;}
+        picking=false;
+        currentTab=match;terminal();
+        if(match.ended)match.start();
+    }
+    private void termuxMenu(){
+        sheet("Termux",false);
+        choice("term",YELLOW,"连接","本机终端",this::connectTermux);
+        choice("plus",GREEN,"在新标签页中连接",null,this::openTermux);
+        choice("key",BLUE,"使用说明",null,this::termuxHelp);
+    }
+    private void termuxHelp(){
+        new AlertDialog.Builder(this).setTitle("Termux 本机终端")
+                .setMessage("由 Termux 在后台运行。关闭此标签将结束 Shell。\n\n如果启动失败，请确认已授予 pico 命令权限，在 ~/.termux/termux.properties 中设置 allow-external-apps = true，并运行 termux-reload-settings。")
+                .setPositiveButton("知道了",null).show();
     }
     private void editMenu(JSONObject h){
         sheet(name(h),false);
@@ -1269,10 +1277,7 @@ public final class MainActivity extends Ui {
             else if(t.ended)removeTab(t);else confirm("关闭 "+t.label()+"？","此标签页对应的 SSH 连接将断开。","关闭",()->removeTab(t));
         });
         if(!t.local&&t.remoteJump==null&&fromOverflow&&(t.legacy||(!t.resumable&&!t.persistent)))installChoice(t.host);
-        if(t.local)choice("term",BLUE,"本机 · Termux",t.state()+"  ·  "+t.cols+" × "+t.rows,()->
-            new AlertDialog.Builder(this).setTitle("Termux 本机终端")
-                .setMessage("由 Termux 在后台运行。关闭此标签将结束 Shell。\n\n如果启动失败，请确认已授予 pico 命令权限，在 ~/.termux/termux.properties 中设置 allow-external-apps = true，并运行 termux-reload-settings。")
-                .setPositiveButton("知道了",null).show());
+        if(t.local)choice("term",BLUE,"本机 · Termux",t.state()+"  ·  "+t.cols+" × "+t.rows,this::termuxHelp);
         else choice("jump",GREEN,"连接详情",t.pathLabel()+" · "+t.state(),()->{
             sheet(t.label(),false);
             String target=t.remoteJump==null?userHost(t.host):t.remoteJump.selected.destination();
