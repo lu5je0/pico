@@ -77,7 +77,7 @@ final class GrammarModel {
         try{
             MessageDigest sha=MessageDigest.getInstance("SHA-256");
             try(FileOutputStream out=new FileOutputStream(part)){
-                job.fetch(NAME,new DigestOutputStream(out,sha),size,progress);
+                job.fetch("wanxiang-lts-zh-hans-"+code+".gram",new DigestOutputStream(out,sha),size,progress);
                 out.getFD().sync();
             }
             StringBuilder hex=new StringBuilder();

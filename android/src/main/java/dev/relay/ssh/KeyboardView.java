@@ -22,6 +22,8 @@ public final class KeyboardView extends FrameLayout {
     }
 
     private static final int CTRL = 1, ALT = 2, SHIFT = 4;
+    private static final int REPEAT_DELAY_MS = 500, REPEAT_INTERVAL_MS = 30;
+    private static final int MODIFIER_LOCK_MS = 470;
     private static final int GOLD = 0xfffcc73c, INK = 0xff252525, FG = 0xfff3e8d1;
     private static final int KEY = 0xff3b3a38, HINT = 0xffc9bda8;
     private static final String DIGITS = "1234567890", PUNCT = "!@#$%^&*()";
@@ -39,7 +41,7 @@ public final class KeyboardView extends FrameLayout {
     private int gapDp = AUTO_GAP;
     private int liftDp = DEFAULT_LIFT_DP;
     private float toolScale;
-    private boolean ime, symbols;
+    private boolean ime, symbols, composing;
     private Key[][] rows;
 
     KeyboardView(Ui context, KeyHaptics haptics, Listener listener) {
@@ -64,6 +66,7 @@ public final class KeyboardView extends FrameLayout {
         if (ime == enable) return;
         cancelPresses();
         ime = enable;
+        composing = false;
         candidates.collapse();
         candidates.setVisibility(ime ? VISIBLE : GONE);
         if (ime) Ui.enter(candidates, 10, 150);
@@ -72,7 +75,10 @@ public final class KeyboardView extends FrameLayout {
         requestLayout();
     }
 
-    void candidates(String text,String[] words){ candidates.update(text,words); }
+    void candidates(String text,String[] words){
+        composing = !text.isEmpty() || words.length != 0;
+        candidates.update(text,words);
+    }
     boolean collapseCandidates(){
         if(!candidates.expanded())return false;
         candidates.collapse();return true;
@@ -82,6 +88,7 @@ public final class KeyboardView extends FrameLayout {
         gap = Math.max(AUTO_GAP, Math.min(MAX_GAP_DP, gap));
         lift = Math.max(0, Math.min(MAX_LIFT_DP, lift));
         if (gapDp == gap && liftDp == lift) return;
+        cancelPresses();
         gapDp = gap;
         liftDp = lift;
         requestLayout();
@@ -121,7 +128,13 @@ public final class KeyboardView extends FrameLayout {
             this.label = label;
             this.hint = hint;
             mod = switch (name) { case "Ctrl" -> CTRL; case "Alt" -> ALT; case "Shift" -> SHIFT; default -> 0; };
-            repeat = name.startsWith("Arrow") || name.startsWith("Page") || name.equals("Backspace");
+            // Only text and individual terminal keys repeat. In particular, the
+            // IME's Confirm action must never turn into repeated shell submits.
+            repeat = name.length() == 1 || switch (name) {
+                case "Backspace", "Space", "Enter", "Esc", "Tab",
+                        "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown" -> true;
+                default -> false;
+            };
             shifted = switch (name) {
                 case "/" -> "?"; case "-" -> "_"; case "[" -> "{"; case "]" -> "}";
                 case "," -> "<"; case "." -> ">"; case ":" -> ";";
@@ -178,12 +191,12 @@ public final class KeyboardView extends FrameLayout {
                 {esc, ctrl, prefix, alt, left, fn("ArrowDown",""), fn("ArrowUp",""), right},
                 shortcuts,
                 symbols ? chars(DIGITS, PUNCT, false) : chars("qwertyuiop", DIGITS, false),
-                symbols ? chars("~`_+=|\\<>?", "", false) : chars("asdfghjkl", "-/:;()~'\"", false),
+                symbols ? chars("~`_+=|\\<>?", "", false) : chars("asdfghjkl", "_/:;()~'\"", false),
                 bottomLetters,
                 {fn("Symbols", symbols ? "ABC" : "123").style(108, 17),
-                 new Key(",",ime?"，":",",ime?"。":".").style(50, 23),
+                 (ime ? new Key(",", "，", "。") : new Key(".", ".", "中")).style(50, 23),
                  new Key("Space").style(212, 23),
-                 ime?fn("English","中/英").style(57,14):new Key(".", ".", "中").style(57, 23),
+                 ime ? fn("English","中/英").style(57,14) : new Key(",", ",", ".").style(57, 23),
                  ime?fn("Confirm","确定").style(115,17):new Key("Enter").style(115, 24)}
         };
         arrange(getWidth(), getHeight());
@@ -344,7 +357,8 @@ public final class KeyboardView extends FrameLayout {
         final float x, y;
         final int mods;
         final String alt;
-        boolean swiped, used;
+        final boolean repeat;
+        boolean swiped, used, sent, outside, sliding;
 
         Press(Key key, float x, float y) {
             this.key = key;
@@ -352,28 +366,40 @@ public final class KeyboardView extends FrameLayout {
             this.y = y;
             mods = modifiers();
             alt = key.corner((mods & SHIFT) != 0);
+            repeat = key.repeat && (mods & (CTRL | ALT)) == 0
+                    && !(ime && composing && key.name.equals("Space"));
         }
 
         @Override public void run() {
-            if (key.down != this) return;
+            if (key.down != this || outside || sliding || swiped) return;
+            if (!hasWindowFocus() || !isShown() || candidates.expanded()) {
+                cancelPresses();
+                return;
+            }
             if (key.mod != 0) {
                 used = true;
                 once &= ~key.mod;
                 locked ^= key.mod;
-                haptics.press(KeyboardView.this);
                 invalidate();
-            } else if (key.repeat) {
+            } else if (repeat) {
                 send();
-                if (key.down == this) postDelayed(this, 75);
+                // Schedule from the actual dispatch. A busy UI thread must not
+                // send a backlog of repeats when it becomes responsive again.
+                if (key.down == this) postDelayed(this, REPEAT_INTERVAL_MS);
             }
         }
 
         void move(float newX, float newY) {
+            outside = !key.hit.contains(newX, newY);
+            if (outside) removeCallbacks(this);
             if (alt.isEmpty()) return;
             float dy = y - newY;
             // Require a deliberate upward gesture. Pulling back before release cancels it.
             float threshold = Math.max(20 * density, key.rect.height() * .56f);
-            boolean up = dy >= threshold * (swiped ? .8f : 1f) && dy >= Math.abs(x - newX) * 1.25f;
+            sliding = dy >= threshold * .5f && dy >= Math.abs(x - newX);
+            if (sliding) removeCallbacks(this);
+            // Once the base character has fired, a later slide only stops it.
+            boolean up = !sent && dy >= threshold * (swiped ? .8f : 1f) && dy >= Math.abs(x - newX) * 1.25f;
             if (swiped != up) {
                 swiped = up;
                 invalidate();
@@ -381,6 +407,7 @@ public final class KeyboardView extends FrameLayout {
         }
 
         void send() {
+            sent = true;
             if (key.name.equals("Ctrl+B")) listener.key("Ctrl+B", false, false, false);
             else listener.key(swiped ? alt : key.name, (mods & CTRL) != 0, (mods & ALT) != 0,
                     !swiped && (mods & SHIFT) != 0);
@@ -388,20 +415,42 @@ public final class KeyboardView extends FrameLayout {
 
         void stop() {
             removeCallbacks(this);
-            key.down = null;
+            if (key.down == this) key.down = null;
+        }
+    }
+
+    // A second finger can land before the first lifts, even on the same key.
+    // Resolve pending taps in down order and repeat only the newest key.
+    private void rollover(Key next) {
+        if (next.name.equals("Symbols") || next.name.equals("English")) {
+            cancelPresses();
+            return;
+        }
+        for (int i = fingers.size() - 1; i >= 0; i--) {
+            Press prior = fingers.valueAt(i);
+            if (!prior.key.repeat) continue;
+            removeCallbacks(prior);
+            if (prior.outside || prior.sliding || prior.swiped) continue;
+            if (prior.key == next) {
+                prior.stop();
+                fingers.removeAt(i);
+            }
+            if (!prior.sent) prior.send();
         }
     }
 
     private void press(int id, float x, float y) {
         for (int row=ime?2:0;row<rows.length;row++) {
             for (Key key : rows[row]) {
-                if (!key.hit.contains(x, y) || key.down != null) continue;
+                if (!key.hit.contains(x, y)) continue;
+                if (key.mod == 0) rollover(key);
+                if (key.down != null) return;
                 Press p = new Press(key, x, y);
                 fingers.put(id, p);
                 key.down = p;
                 haptics.press(KeyboardView.this);
                 if (key.mod != 0) {
-                    postDelayed(p, 470);
+                    postDelayed(p, MODIFIER_LOCK_MS);
                 } else {
                     // Capture the chord before either finger lifts. A held modifier must not latch.
                     for (int i = 0; i < fingers.size(); i++) {
@@ -412,10 +461,9 @@ public final class KeyboardView extends FrameLayout {
                         }
                     }
                     once = 0;
-                    if (key.repeat) {
-                        postDelayed(p, 390);
-                        p.send();
-                    }
+                    if (p.repeat) postDelayed(p, REPEAT_DELAY_MS);
+                    // Swipe-capable keys wait for release or the first repeat.
+                    if (key.repeat && p.alt.isEmpty()) p.send();
                 }
                 invalidate();
                 return;
@@ -430,12 +478,16 @@ public final class KeyboardView extends FrameLayout {
         p.stop();
         fingers.remove(id);
         Key k = p.key;
+        if (p.sent || (p.outside && !p.swiped)) {
+            invalidate();
+            return;
+        }
         if (k.mod != 0) {
             if (!p.used) {
                 if ((locked & k.mod) != 0) locked &= ~k.mod;
                 else once ^= k.mod;
             }
-        } else if (!k.repeat) {
+        } else {
             switch (k.name) {
                 case "." -> {
                     if (p.swiped) listener.ime(true);
@@ -456,6 +508,7 @@ public final class KeyboardView extends FrameLayout {
 
     @Override public boolean onTouchEvent(MotionEvent event) {
         int index = event.getActionIndex();
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && fingers.size() != 0) cancelPresses();
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
                 press(event.getPointerId(index), event.getX(index), event.getY(index));
@@ -465,9 +518,18 @@ public final class KeyboardView extends FrameLayout {
                     if (p != null) p.move(event.getX(i), event.getY(i));
                 }
             }
-            case MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
-                release(event.getPointerId(index), event.getX(index), event.getY(index));
-            case MotionEvent.ACTION_CANCEL -> cancelPresses();
+            case MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                int id = event.getPointerId(index);
+                if (Build.VERSION.SDK_INT >= 33 && (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0) {
+                    Press p = fingers.get(id);
+                    if (p != null) {
+                        p.stop();
+                        fingers.remove(id);
+                        invalidate();
+                    }
+                } else release(id, event.getX(index), event.getY(index));
+            }
+            case MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> cancelPresses();
         }
         return true;
     }
@@ -482,6 +544,16 @@ public final class KeyboardView extends FrameLayout {
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (!hasFocus) cancelPresses();
+    }
+
+    @Override public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        if (!visible) cancelPresses();
+    }
+
+    @Override public void onCancelPendingInputEvents() {
+        cancelPresses();
+        super.onCancelPendingInputEvents();
     }
 
     @Override protected void onDetachedFromWindow() {

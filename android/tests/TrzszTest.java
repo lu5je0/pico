@@ -74,9 +74,92 @@ class TrzszTest {
         public void finished(boolean ok,String detail){check(!ok,"unexpected success");error=detail;done.countDown();}
         public void progress(String name,long current,long total){}
         void feed(String s){receiver.feed(s.getBytes(UTF_8));}
+        void awaitIdle()throws InterruptedException{
+            check(done.await(3,TimeUnit.SECONDS),"finish callback timed out");
+            long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
+            while(receiver.busy()&&System.nanoTime()<until)Thread.sleep(1);
+            check(!receiver.busy(),"session did not release input");
+        }
         void begin(String name)throws Exception{
             feed("::TRZSZ:TRANSFER:S:1.2.1:0000000401200:31\r\n#CFG:"+encoded("{\"protocol\":1}")+"\n#NUM:1\n#NAME:"+encoded(name)+"\n#SIZE:4\n");
         }
+    }
+    static void cancellationDuringRead() throws Exception {
+        CountDownLatch reading=new CountDownLatch(1),closing=new CountDownLatch(1),release=new CountDownLatch(1);
+        List<String> sent=new CopyOnWriteArrayList<>();
+        Probe p=new Probe(){
+            public void send(byte[] b){sent.add(new String(b,UTF_8));}
+            public Trzsz.Upload upload(){
+                return new Trzsz.Upload("item",4,new InputStream(){
+                    public int read()throws IOException{
+                        reading.countDown();
+                        await(closing);
+                        throw new IOException("provider cancelled");
+                    }
+                    public void close()throws IOException{
+                        closing.countDown();
+                        await(release);
+                    }
+                    void await(CountDownLatch latch)throws IOException{
+                        try{if(!latch.await(4,TimeUnit.SECONDS))throw new IOException("timed out");}
+                        catch(InterruptedException e){throw new InterruptedIOException();}
+                    }
+                });
+            }
+        };
+        String input="::TRZSZ:TRANSFER:R:1.2.1:0000000401200:31\r\n#CFG:"+encoded("{}")+
+                "\n#SUCC:1\n#SUCC:"+encoded("item")+"\n#SUCC:4\n";
+        String prompt="\033[32m终端\033[0m $ ";
+        ExecutorService reader=Executors.newSingleThreadExecutor();
+        try{
+            Future<?> read=reader.submit(()->p.feed(input+prompt));
+            check(reading.await(2,TimeUnit.SECONDS),"upload did not reach read");
+            p.receiver.cancel();
+            check(closing.await(2,TimeUnit.SECONDS),"blocked read prevented close");
+            read.get(2,TimeUnit.SECONDS);
+            check(p.receiver.busy(),"released input before pending cancellation reply");
+            String tail="ready\n::TRZSZ:TRANSFER:S:1.2.1:0000000401201:31\r\n$ ";
+            reader.submit(()->p.feed(tail)).get(2,TimeUnit.SECONDS);
+            check(p.display.toString(UTF_8).equals(prompt+tail),"cleanup consumed terminal data");
+            check(sent.size()==4,"second transfer entered during close");
+            release.countDown();
+            p.awaitIdle();
+            check(sent.size()==5&&sent.get(4).startsWith("#fail:"),"missing or duplicate final reply");
+        }finally{
+            release.countDown();p.receiver.close();reader.shutdownNow();
+        }
+        System.out.println("PASS blocked provider, atomic cancellation, prompt and following data");
+    }
+    static void ownership() throws Exception {
+        AtomicInteger replies=new AtomicInteger();
+        Probe p=new Probe(){
+            public void send(byte[] bytes){replies.incrementAndGet();}
+        };
+        String marker="::TRZSZ:TRANSFER:S:1.2.1:0000000401255:31\r\n";
+        p.feed("::TRZSZ:TRANS");
+        p.receiver.setOwner(false);
+        p.feed(marker);
+        check(!p.receiver.busy()&&p.display.toString(UTF_8).equals(marker)&&replies.get()==0,
+                "a passive viewer handled a marker");
+        p.receiver.setOwner(true);
+        p.feed("FER:S:1.2.1:0000000401200:31\r\n");
+        check(!p.receiver.busy(),"old probe survived handoff");
+        p.begin("file");
+        check(p.picks==1&&p.receiver.busy(),"owner cannot transfer");
+        p.feed("#DATA:partial");
+        int sent=replies.get();
+        p.receiver.setOwner(false);
+        p.awaitIdle();
+        p.feed("viewer$ ");
+        check(p.error.isEmpty()&&replies.get()==sent&&p.display.toString(UTF_8).endsWith("viewer$ "),
+                "lost ownership sent a final reply or swallowed output");
+        p.receiver.setOwner(true);
+        p.feed(marker);
+        check(p.receiver.busy()&&replies.get()==sent+1,"regaining ownership did not re-enable markers");
+        p.feed("#EXIT:"+encoded("Stopped")+"\n");
+        check(!p.receiver.busy(),"regained session failed to finish");
+        p.receiver.close();
+        System.out.println("PASS passive viewer, handoff, prompt and regain");
     }
     static void negative()throws Exception{
         Probe plain=new Probe();
@@ -105,12 +188,15 @@ class TrzszTest {
         huge.feed("#DATA:"+encoded("short".repeat(10000))+"\n");
         check(huge.error!=null&&!huge.receiver.busy(),"accepted excessive bytes");
         Probe cancel=new Probe();cancel.begin("file");cancel.receiver.cancel();
-        check(cancel.done.await(3,TimeUnit.SECONDS)&&!cancel.receiver.busy()&&cancel.error.contains("取消"),"cancel blocked");
+        cancel.awaitIdle();
+        check(cancel.error.contains("取消"),"cancel blocked");
         Probe close=new Probe();close.begin("file");close.receiver.close();
-        check(close.done.await(3,TimeUnit.SECONDS)&&!close.receiver.busy(),"close blocked");
+        close.awaitIdle();
         System.out.println("PASS console, path rejection, invalid digest, length overrun, cancel and close");
     }
     public static void main(String[] args)throws Exception{
+        cancellationDuringRead();
+        ownership();
         negative();
         Path d=Path.of(args[0]);
         for(boolean direction: new boolean[]{false,true}){

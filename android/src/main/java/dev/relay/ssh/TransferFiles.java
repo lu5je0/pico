@@ -63,6 +63,7 @@ final class TransferFiles {
         @Override public void send(byte[] bytes) { if(!closed&&!terminal.previewing())ssh.send(bytes); }
         @Override public void terminal(byte[] bytes) { if(!closed)terminal.feed(bytes); }
         void feed(byte[] bytes){if(!closed)protocol.feed(bytes);}
+        void setOwner(boolean active){if(!closed)protocol.setOwner(active);}
         boolean busy(){return protocol.busy();}
         void close(){
             closed=true;
@@ -182,7 +183,7 @@ final class TransferFiles {
             String notice=result;
             ui.runOnUiThread(()->{
                 if(owner==this)dismiss();
-                if(!closed&&!ui.isFinishing())ui.toast(notice);
+                if(!closed&&!ui.isFinishing()&&!notice.isEmpty())ui.toast(notice);
             });
         }
     }

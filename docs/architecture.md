@@ -14,19 +14,20 @@
 | 常驻进程、快照、共享输入、认证 | [server/src](../server/src/) | [server/tests](../server/tests/) |
 | 安装模板、能力探测、部署单元 | [server/assets/relay](../server/assets/relay/) | 安装测试与客户端兼容性 |
 | 版本说明、下载位置 | [releases/android](../releases/android/) | 发布脚本单测 |
+| 会话发现与恢复校验、视口、trzsz 协议 | [shared/pico-core](../shared/pico-core/) | Rust 单测、JNI 回环与双端联调 |
 | 跨端字体及其许可 | [shared/assets](../shared/assets/) | 成品资源校验 |
 
 ## 客户端边界
 
 桌面程序的 [main.rs](../desktop/src/main.rs) 负责命令行参数、密码助手和 GPUI 引导。窗口拥有标签和分屏树，每个终端面板独立拥有一个 VT、一条 PTY 连接和一份可绘制画面。窗口只处理菜单和会话动作。网络、凭据请求和子进程读写在后台执行，终端按收到的顺序消费事件。扩展到其他平台时，优先替换 [Unix 进程管理](../desktop/src/transport/linux.rs)、凭据后端和原生库构建目标，复用键位、分屏与终端几何计算。
 
-Android 是独立的 Gradle `:android` 模块。运行代码位于 `src/main`，主机回归测试位于 `android/tests`。Java 与 JNI、Rime 的边界及各自构建步骤见 [模块说明](../android/README.md)。桌面和手机只共享协议与不可变资源。两端配置、密钥和会话引用各自独立保存。
+Android 是独立的 Gradle `:android` 模块。运行代码位于 `src/main`，主机回归测试位于 `android/tests`。Java 与 JNI、Rime 的边界及各自构建步骤见 [模块说明](../android/README.md)。桌面直接依赖 [pico-core](../shared/pico-core/)，Android 通过 [C 适配层](../android/src/main/cpp/pico_core.c) 调用同一份 Rust 实现。共享代码解析持久化目录和视口消息、计算预览比例、处理 trzsz 协议。设备端负责连接、文件选择、窗口和输入。两端配置、密钥和会话引用各自独立保存。
 
 ## 尺寸、输入和重连
 
 1. 每台设备独立报告物理窗口能容纳的列数、行数和像素尺寸。托管端以最近输入者为准，在写入新输入前切换 PTY 尺寸。
 2. 新加入的设备用服务端网格显示快照和实时输出。预览缩放仅影响绘制与坐标换算。预览端不会自动回复终端查询，防止抢占输入权。
-3. 修改视口消息时，同时检查 [服务端协议](../server/README.md)、[Rust 流解析](../desktop/src/transport/viewport.rs) 和 [Android 流解析](../android/src/main/java/dev/relay/ssh/RelayViewport.java)。覆盖消息被分在不同数据包、非法尺寸、同尺寸切换操作方和旧服务回退。
+3. 修改视口消息时，同时检查 [服务端协议](../server/README.md)、[共享解析](../shared/pico-core/src/viewport.rs)、[桌面适配](../desktop/src/transport/viewport.rs) 和 [Android 流解析](../android/src/main/java/dev/relay/ssh/RelayViewport.java)。覆盖消息被分在不同数据包、非法尺寸、同尺寸切换操作方和旧服务回退。
 4. 一次性转交目标密码仅用于用户新建的持久化跳板会话。主机指纹验证和用户登录不依赖终端输出字符串。查找、预览或恢复时不应再次转交目标密码。
 
 ## 共享资源和发布
@@ -45,6 +46,7 @@ Android Gradle 将 `android/src/main/assets`、`shared/assets` 和 `server/asset
 (cd desktop && nix develop "path:$PWD/dev" -c cargo test --locked -j 2)
 python3 -B -m unittest discover -s tools -p 'test_*.py'
 bash tools/check-ssh-deps.sh
+cargo test --manifest-path shared/pico-core/Cargo.toml --locked --features ffi -j 2
 python3 -B tools/test-ssh.py
 python3 -B tools/test-recovery.py
 bash tools/trzsz-test.sh

@@ -4,7 +4,7 @@
 
 ## Android 构建与签名
 
-项目沿用读书应用的 Gradle Wrapper 和 Nix Android 工具链。仓库已包含 JNI 库，在项目根目录执行以下命令即可构建、验证签名并生成 `dist/pico-<版本>.apk`。为兼容已安装客户端，更新目录沿用内容相同的 `RelaySSH-<版本>.apk` 和原包名 `dev.relay.ssh`。
+仓库已包含 JNI 库，在项目根目录执行以下命令即可构建、验证签名并生成 `dist/pico-<版本>.apk`。为兼容已安装客户端，更新目录沿用内容相同的 `RelaySSH-<版本>.apk` 和原包名 `dev.relay.ssh`。
 
 ```sh
 nix develop ./tools/android -c bash tools/build.sh
@@ -16,21 +16,21 @@ nix develop ./tools/android -c bash tools/build.sh
 
 修改中文输入桥接后运行 `bash tools/build-rime-jni.sh`，重建依赖见 [Rime 引擎](../android/native/rime/README.md) 和 [万象拼音](../android/native/wanxiang/README.md)。服务端也链接 libghostty-vt。单独重建 Linux 静态库可运行 `bash third_party/ghostty/rebuild.sh --linux-only`，无需 Android NDK。修改 `server/src/relay-server.c` 后用 Zig 0.17.1 执行 `bash tools/build-server.sh`，更新 APK 内的两个静态 Linux 程序。
 
-## 发布静态更新
+## 发布到 GitHub Releases
 
 1. 递增 `android/build.gradle.kts` 中的 `versionCode` 和 `versionName`，在 `releases/android/notes/<versionName>.txt` 写中文更新说明。
 2. 运行上面的签名构建命令，同时生成 `dist/latest.json`。运行 `python3 -B -m unittest discover -s tools -p 'test_*.py'` 检查清单和发布逻辑。
-3. 确认 APK、说明和版本号无误。以下命令使用本机已登录的 `transfer`，将项目专属目录替换为本次发布的签名 APK 和清单，并回读校验。持有固定链接的人可以下载。构建命令本身不会上传。
+3. 用已登录的 `gh` 发布。确认 [repository.txt](../releases/android/repository.txt) 指向目标仓库，代码已经推送。发布脚本只上传签名 APK 和 `latest.json`，用 `android-v<versionName>` 作为标签。Android 的「检查更新」从最新正式版获取清单，按版本标签下载 APK。发布模型和桌面包时务必指定 `--latest=false`，保留这个入口。
 
 ```sh
 nix develop ./tools/android -c python3 -B tools/publish.py
 ```
 
-`releases/android/update-url.txt` 同时用于客户端和发布脚本。保持目录地址不变，已安装的客户端才能继续发现新版本。脚本拒绝降级或替换同个版本号下的 APK。
+首次发布 Android 版本时增加 `--create`。后续发布会校验已有版本，拒绝降级和同一版本的不同安装包。自行签名构建的用户应在构建前修改仓库名并独立发布，Android 无法跨签名覆盖安装。
 
-### 发布模型
+## 单独发布万象模型
 
-使用 JDK 和项目签名文件执行以下命令，替换文件路径、版本号及署名说明。脚本仅将模型、签名清单和署名说明上传至 `releases/android/model-url.txt` 对应的模型目录，回读校验大小和摘要。每次修改模型时递增 `--code`。不要将签名文件和模型放入 assets。
+用 JDK 和原项目签名生成模型清单。模型独立发布在 `wanxiang` 标签，首次使用 `--create`，后续省略该参数。发布时保留来源与署名说明，每次修改模型时递增 `--code`。不要把模型和签名文件放进 assets。
 
 ```sh
 python3 -B tools/publish_model.py --file /path/to/wanxiang-lts-zh-hans.gram --code 1 --version LTS-20261222 --notice /path/to/NOTICE.txt
@@ -38,7 +38,7 @@ python3 -B tools/publish_model.py --file /path/to/wanxiang-lts-zh-hans.gram --co
 
 ## 验证范围
 
-Android 16 模拟器已从带有更新入口的低版本测试构建，通过 transfer 和 Android 系统安装器升级到正式的 0.1.2，升级后保留原有的三条服务器配置。测试还覆盖了拒绝授权后重试、已是最新、清单格式错误、校验值不符、异包、异签和拒绝降级。正式版 0.1.1 中没有更新入口。
+Android 16 模拟器已从带有更新入口的低版本测试构建，通过 Android 系统安装器升级到正式的 0.1.2，升级后保留原有的三条服务器配置。测试还覆盖了拒绝授权后重试、已是最新、清单格式错误、校验值不符、异包、异签和拒绝降级。正式版 0.1.1 中没有更新入口。
 
 `bash tools/check-ssh-deps.sh` 校验 SSH 依赖。安装 Python 的 `asyncssh` 和 `bcrypt` 并准备 JDK 17 或更高版本后，运行 `python3 tools/test-ssh.py`。该测试用两个临时回环服务验证密码、带口令的 Ed25519 私钥、单跳、指纹不匹配拒绝、中文及控制键收发、PTY 调整和关闭，不访问个人服务器。
 

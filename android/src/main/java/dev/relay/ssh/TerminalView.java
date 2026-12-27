@@ -27,6 +27,7 @@ final class TerminalView extends View {
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG);
     private final Paint preeditInk=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG);
     private final Paint bg=new Paint();
+    private final Paint cellFill=new Paint();
     private final Typeface mono;
     private final ScaleGestureDetector scale;
     private final GestureDetector swipe;
@@ -41,6 +42,7 @@ final class TerminalView extends View {
     private boolean layoutDirty=true;
     private volatile boolean preview;
     private final int[] rowY=new int[MAX_ROWS+1];
+    private final int[] fillX=new int[RelayViewport.MAX_COLS+1],fillY=new int[MAX_ROWS+1];
     private int[] cells=new int[4+80*24*5];
     private final char[] glyph=new char[4];
     private int font=DEFAULT_SP;
@@ -51,6 +53,7 @@ final class TerminalView extends View {
 
     TerminalView(Context ctx,Typeface mono,Callbacks out){
         super(ctx);this.out=out;this.mono=mono;
+        cellFill.setAntiAlias(false);
         setBackgroundColor(Ui.BLACK);
         setFocusableInTouchMode(true);setFocusable(true);
         setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
@@ -198,8 +201,13 @@ final class TerminalView extends View {
         cellHeight=(float)height/rows;
         viewScale=RelayViewport.fit(contentWidth,contentHeight,virtualWidth,height);
         viewLeft=side+Math.max(0,(contentWidth-virtualWidth*viewScale)/2);
-        // Shared integer boundaries distribute residual pixels with no gap after the final row.
-        for(int i=0;i<=rows;i++)rowY[i]=contentTop+(i*height+rows/2)/rows;
+        // Snap each background boundary once *after* the preview transform.
+        // Neighbours share that pixel; text and images retain subpixel positions.
+        for(int i=0;i<=cols;i++)fillX[i]=Math.round(viewLeft+i*cellWidth*viewScale);
+        for(int i=0;i<=rows;i++){
+            rowY[i]=contentTop+(i*height+rows/2)/rows;
+            fillY[i]=contentTop+Math.round((rowY[i]-contentTop)*viewScale);
+        }
         if(cells.length<4+cols*rows*5)cells=new int[4+cols*rows*5];
     }
     boolean previewing(){return preview;}
@@ -278,6 +286,27 @@ final class TerminalView extends View {
         send(alt?"\033"+s:s);
     }
 
+    private void transformGrid(Canvas canvas){
+        canvas.translate(viewLeft,rowY[0]);
+        canvas.scale(viewScale,viewScale);
+        canvas.translate(-side,-rowY[0]);
+        canvas.clipRect(side,rowY[0],side+virtualWidth,rowY[rows]);
+    }
+    private void drawBackgrounds(Canvas canvas){
+        for(int y=0;y<rows;y++){
+            if(fillY[y]==fillY[y+1])continue;
+            int offset=4+y*cols*5+2;
+            for(int x=0;x<cols;){
+                int color=cells[offset+x*5],start=x++;
+                while(x<cols&&cells[offset+x*5]==color)x++;
+                // The default background must leave negative-z images visible.
+                if(color==Ui.BLACK||color==0||fillX[start]==fillX[x])continue;
+                cellFill.setColor(color);
+                canvas.drawRect(fillX[start],fillY[y],fillX[x],fillY[y+1],cellFill);
+            }
+        }
+    }
+
     @Override protected void onDraw(Canvas canvas){
         synchronized(vt){
             updateGrid();
@@ -287,19 +316,12 @@ final class TerminalView extends View {
         final int cx=cells[0],cy=cells[1],shape=cells[2];
         final int l=side;
         canvas.save();
-        canvas.translate(viewLeft,rowY[0]);
-        canvas.scale(viewScale,viewScale);
-        canvas.translate(-l,-rowY[0]);
-        canvas.clipRect(l,rowY[0],l+virtualWidth,rowY[rows]);
+        transformGrid(canvas);
         images.draw(canvas,0,l,rowY[0],cellWidth,cellHeight);
-        for(int y=0;y<rows;y++){
-            int top=rowY[y],bottom=rowY[y+1];
-            for(int x=0;x<cols;x++){
-                int i=4+(y*cols+x)*5, color=cells[i+2];
-                if(color==Ui.BLACK||color==0)continue;
-                bg.setColor(color);canvas.drawRect(l+x*cellWidth,top,l+(x+1)*cellWidth,bottom,bg);
-            }
-        }
+        canvas.restore();
+        drawBackgrounds(canvas);
+        canvas.save();
+        transformGrid(canvas);
         images.draw(canvas,1,l,rowY[0],cellWidth,cellHeight);
         for(int y=0;y<rows;y++){
             int top=rowY[y],bottom=rowY[y+1],base=baseline(y);

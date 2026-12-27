@@ -1,84 +1,61 @@
 package dev.relay.ssh;
 
-import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.function.Consumer;
 
-/** Decode only the opt-in Relay 1.3.1 viewport records, before VT or file
- * transfer parsing. Normal terminal, UTF-8 and image bytes stay byte-for-byte. */
+/** One SSH reader. The shared Rust scanner borrows each chunk only for a
+ * single step. The original byte array goes straight through on normal data. */
 final class RelayViewport {
+    static { System.loadLibrary("picocore"); }
+
     static final int MAX_COLS=512,MAX_ROWS=256;
-    private static final byte[] PREFIX="\033]777;PawSSH;size;".getBytes(StandardCharsets.US_ASCII);
-    private final byte[] pending=new byte[PREFIX.length+10]; // 512;256;1 BEL
+    private static final int PENDING=-1,RESIZE=-2;
+    private final byte[] prefix=new byte[32]; // longest incomplete record is 27 bytes
+    private final int[] info=new int[4]; // bytes consumed, columns, rows, owner
     private int used;
+
     interface Resize { void apply(int columns,int rows,boolean owner); }
     private final Consumer<byte[]> output;
     private final Resize resize;
 
     RelayViewport(Consumer<byte[]> output,Resize resize){this.output=output;this.resize=resize;}
 
-    static float fit(int width,int height,int virtualWidth,int virtualHeight){
-        return Math.min(1f,Math.min((float)width/virtualWidth,(float)height/virtualHeight));
-    }
+    static native float fit(int width,int height,int virtualWidth,int virtualHeight);
+    private static native int next(byte[] input,int pos,byte[] prefix,int used,int maxRows,int[] info);
 
-    // Called by a single SSH reader. No copies for ordinary chunks, including
-    // ANSI CSI, OSC hyperlinks and Kitty APC packets unrelated to our prefix.
     void feed(byte[] data){
         int pos=0;
         while(pos<data.length){
-            if(used==0){
-                int start=pos;
-                while(pos<data.length){
-                    if(data[pos]==27){
-                        int len=Math.min(PREFIX.length,data.length-pos);
-                        int i=1;
-                        while(i<len&&data[pos+i]==PREFIX[i])i++;
-                        if(i==len)break;
-                    }
-                    pos++;
-                }
-                if(pos>start)output.accept(pos-start==data.length?data:Arrays.copyOfRange(data,start,pos));
-                if(pos==data.length)return;
+            int n=next(data,pos,prefix,used,MAX_ROWS,info);
+            if(n==PENDING){
+                System.arraycopy(data,pos,prefix,used,data.length-pos);
+                used+=data.length-pos;
+                return;
             }
-            byte b=data[pos];
-            if(used<PREFIX.length?b!=PREFIX[used]:b!=7&&(b!=';'&&(b<'0'||b>'9'))){
-                flush(); // Retry at the same position in case b starts a new record.
+            if(n==RESIZE){
+                pos+=info[0];
+                used=0;
+                resize.apply(info[1],info[2],info[3]!=0);
                 continue;
             }
-            pending[used++]=b;
-            pos++;
-            if(b==7){
-                if(!decode())flush();
-                else used=0;
-            }else if(used==pending.length)flush();
-        }
-    }
-    private void flush(){
-        output.accept(Arrays.copyOf(pending,used));
-        used=0;
-    }
-    private boolean decode(){
-        int cols=0,value=0,digits=0;
-        for(int i=PREFIX.length;i<used-1;i++){
-            int c=pending[i];
-            if(c==';'){
-                if(value==0)return false;
-                if(cols==0){
-                    if(value>MAX_COLS)return false;
-                    cols=value;
-                    value=digits=0;
-                }else{
-                    if(value>MAX_ROWS||i+3!=used)return false;
-                    int flag=pending[i+1];
-                    if(flag!='0'&&flag!='1')return false;
-                    resize.apply(cols,value,flag=='1');
-                    return true;
-                }
+            if(n<0||n==0&&used==0)throw new IllegalStateException("无法解析终端尺寸");
+            byte[] bytes;
+            if(used==0){
+                bytes=n==data.length?data:Arrays.copyOfRange(data,pos,pos+n);
             }else{
-                if(++digits>3||digits==1&&c=='0')return false;
-                value=value*10+c-'0';
+                bytes=new byte[used+n];
+                System.arraycopy(prefix,0,bytes,0,used);
+                System.arraycopy(data,pos,bytes,used,n);
+                used=0;
             }
+            pos+=n;
+            output.accept(bytes);
         }
-        return false;
+    }
+    void flush(){
+        if(used==0)return;
+        byte[] bytes=Arrays.copyOf(prefix,used);
+        used=0;
+        output.accept(bytes);
     }
 }

@@ -14,8 +14,8 @@ import android.view.View;
 /** One precomputed strike per key-down, shared between the keyboard and its preview. */
 final class KeyHaptics {
     enum Feel {
-        LIGHT("轻盈", 7, 142),
-        CRISP("清脆", 9, 255),
+        LIGHT("轻盈", 6, 140),
+        CRISP("清脆", 7, 245),
         FIRM("扎实", 13, 255);
 
         final String label;
@@ -31,22 +31,30 @@ final class KeyHaptics {
     private final SharedPreferences settings;
     private final Runnable[] clicks = new Runnable[Feel.values().length];
     private Feel current = Feel.CRISP;
+    private MiKeyClick miClick;
+    private final String[] descriptions = new String[Feel.values().length];
 
     KeyHaptics(Context context, SharedPreferences settings) {
         this.settings = settings;
+        miClick = MiKeyClick.load(Build.MANUFACTURER, Build.BRAND);
         String saved = settings.getString(PREF, Feel.CRISP.name());
         for (Feel feel : Feel.values()) if (feel.name().equals(saved)) current = feel;
         if (Build.VERSION.SDK_INT >= 31) {
             VibratorManager manager = context.getSystemService(VibratorManager.class);
             if (manager != null && manager.getDefaultVibrator().hasVibrator()) {
-                configureManager(manager);
-                return;
+                try {
+                    configureManager(manager);
+                    return;
+                } catch (RuntimeException | LinkageError unsupported) {
+                    // An incomplete HAL may throw during capability discovery.
+                }
             }
         }
         Vibrator device = context.getSystemService(Vibrator.class);
         if (device == null || !device.hasVibrator()) return;
         for (Feel feel : Feel.values()) {
             VibrationEffect effect = fallback(device, feel);
+            descriptions[feel.ordinal()] = "短震 · " + feel.duration + " ms";
             clicks[feel.ordinal()] = () -> device.vibrate(effect);
         }
     }
@@ -64,11 +72,21 @@ final class KeyHaptics {
         boolean shortTick = duration[1] > 0 && duration[1] <= 18;
         for (Feel feel : Feel.values()) {
             VibrationEffect effect;
-            if (feel == Feel.LIGHT && shortTick) effect = primitive(tick, .55f);
-            else if (feel == Feel.CRISP && shortClick) effect = primitive(click, .85f);
-            else if (feel == Feel.CRISP && shortTick) effect = primitive(tick, 1f);
-            else if (feel == Feel.FIRM && shortClick) effect = primitive(click, 1f);
-            else effect = fallback(device, feel);
+            String path;
+            // TICK is designed for rapid, repeated input. Avoid a long click
+            // tail on every letter even if the device offers a CLICK primitive.
+            if (feel != Feel.FIRM && shortTick && duration[1] <= 12) {
+                effect = primitive(tick, feel == Feel.LIGHT ? .52f : .96f);
+                path = "系统 Tick · " + duration[1] + " ms";
+            } else if (shortClick && (feel == Feel.FIRM || duration[0] <= 12)) {
+                float scale = feel == Feel.LIGHT ? .4f : feel == Feel.CRISP ? .77f : 1f;
+                effect = primitive(click, scale);
+                path = "系统 Click · " + duration[0] + " ms";
+            } else {
+                effect = fallback(device, feel);
+                path = "短震 · " + feel.duration + " ms";
+            }
+            descriptions[feel.ordinal()] = path;
             CombinedVibration strike = CombinedVibration.createParallel(effect);
             clicks[feel.ordinal()] = () -> manager.vibrate(strike, attributes);
         }
@@ -93,13 +111,23 @@ final class KeyHaptics {
         settings.edit().putString(PREF, feel.name()).apply();
     }
 
+    String description() {
+        if (current == Feel.CRISP && miClick != null) return "小米 MiHaptic · 瞬时轻击";
+        int i = current.ordinal();
+        return clicks[i] != null ? descriptions[i] : "系统键盘反馈";
+    }
+
     void press(View key) {
+        if (current == Feel.CRISP && miClick != null) {
+            if (miClick.play()) return;
+            miClick = null;
+        }
         Runnable click = clicks[current.ordinal()];
         if (click != null) {
             try {
                 click.run();
                 return;
-            } catch (SecurityException | IllegalArgumentException ignored) {
+            } catch (RuntimeException | LinkageError ignored) {
                 // A vendor can reject an effect even when it reports hardware support.
                 clicks[current.ordinal()] = null;
             }

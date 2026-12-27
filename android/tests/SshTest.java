@@ -91,7 +91,8 @@ public final class SshTest implements Ssh.Listener {
         try (Ssh transport = new Ssh(this)) {
             transport.connect(target, jump, 83, 25);
             if (rejected != null) {
-                if (!ended.await(10, TimeUnit.SECONDS) || reason == null || !reason.contains(rejected) || connected.getCount() == 0) {
+                if (!ended.await(10, TimeUnit.SECONDS) || reason == null || !reason.contains(rejected)
+                        || connected.getCount() == 0 || transport.exitedNormally()) {
                     throw new AssertionError("expected rejection " + rejected + ", got " + reason);
                 }
                 checkRoute();
@@ -110,6 +111,17 @@ public final class SshTest implements Ssh.Listener {
                 throw new AssertionError("could not end gateway session");
         }
         if (!ended.await(4, TimeUnit.SECONDS)) throw new AssertionError("close did not complete");
+        checkRoute();
+    }
+
+    private void remoteExit(Ssh.Host target, Ssh.Host jump, String command, boolean normal) throws Exception {
+        try (Ssh transport = new Ssh(this)) {
+            transport.connect(target, jump, 83, 25);
+            expect("xterm-256color 83x25");
+            transport.send(command.getBytes(StandardCharsets.US_ASCII));
+            if (!ended.await(5, TimeUnit.SECONDS) || transport.exitedNormally() != normal)
+                throw new AssertionError(mode + " " + command + " unexpected end: " + reason);
+        }
         checkRoute();
     }
 
@@ -155,6 +167,16 @@ public final class SshTest implements Ssh.Listener {
         new SshTest(Map.of(port, host, bridge, host)).run(target, jump, "跳板机");
         new SshTest(Map.of(port, gateway, bridge, gateway)).run(target, jump, "目标服务器");
         new SshTest(Map.of(port, host)).run(new Ssh.Host("127.0.0.1", port, "test", "wrong", null, null), null, "认证失败");
+        new SshTest(Map.of(port, host)).remoteExit(password, null, "exit-0", true);
+        new SshTest(Map.of(port, host)).remoteExit(password, null, "eof-then-exit", true);
+        new SshTest(Map.of(port, host)).remoteExit(password, null, "exit-7", false);
+        new SshTest(Map.of(port, host)).remoteExit(password, null, "drop-transport", false);
+        new SshTest(Map.of(port, host, bridge, gateway)).remoteExit(target, jump, "exit-0", true);
+        for (String command : new String[]{"exit-0", "exit-3", "exit-4", "drop-transport"}) {
+            new SshTest(Map.of(bridge, gateway), Mode.JUMP, null)
+                    .remoteExit(target, jump, command, command.equals("exit-0"));
+        }
+        System.out.println("Normal exit OK: direct, forwarded, persistent, delayed status and interrupted sessions");
         System.out.println("SSH loopback OK: Ed25519, password, jump, PTY, resize, I/O, rejection and close");
     }
 }

@@ -582,7 +582,9 @@ public final class MainActivity extends Ui {
                 final TransferFiles.Port port=files.new Port(name(host),display,ssh,
                         ()->live(ssh)&&currentTab==Tab.this&&page.equals("term"));
                 final RelayViewport viewport=new RelayViewport(port::feed,(c,r,owner)->{
-                    if(live(ssh))display.remoteSize(c,r,owner);
+                    if(!live(ssh))return;
+                    display.remoteSize(c,r,owner);
+                    port.setOwner(owner);
                 });
                 NativePrompts.Auth target,proxy;
                 volatile byte[] verifiedGatewayKey;
@@ -742,6 +744,7 @@ public final class MainActivity extends Ui {
                     if(viewport())viewport.feed(data);else port.feed(data);
                 }
                 public void ended(String cause){
+                    if(live(ssh))viewport.flush();
                     port.close();
                     proxy=null;target=null;
                     runOnUiThread(()->{
@@ -752,6 +755,12 @@ public final class MainActivity extends Ui {
                                 .setTitle("已更新文件，旧服务仍在运行")
                                 .setMessage("原有会话已保留。请先保存工作，在服务所在主机用 relay-server list 检查会话，结束全部会话后再点一次「安装持久化服务」。只断开连接仍会保留会话。")
                                 .setPositiveButton("知道了",null).show();
+                            return;
+                        }
+                        if(connected&&ssh.exitedNormally()){
+                            if(persistent)directory.invalidate(firstHop);
+                            // The shell already ended. Never send an extra relay "end".
+                            removeTab(Tab.this,true);
                             return;
                         }
                         boolean attached=connected&&persistent;
@@ -873,14 +882,35 @@ public final class MainActivity extends Ui {
         Tab t=new Tab(h);openTabs.add(t);currentTab=t;terminal();t.start(request);
     }
     private void removeTab(Tab tab){removeTab(tab,false);}
-    private void removeTab(Tab tab,boolean pendingUpdate){
+    private void removeTab(Tab tab,boolean automatic){
         int index=openTabs.indexOf(tab);
         if(index<0)return;
+        boolean selected=currentTab==tab;
         openTabs.remove(index).close();
-        if(currentTab==tab)currentTab=openTabs.isEmpty()?null:openTabs.get(Math.max(0,index-1));
+        if(selected){
+            currentTab=openTabs.isEmpty()?null:openTabs.get(Math.max(0,index-1));
+            // Closing another shell must not reconnect a suspended session.
+            if(automatic&&currentTab!=null&&currentTab.suspended)
+                for(Tab other:openTabs)if(!other.suspended){currentTab=other;break;}
+        }
         rememberTabs();syncService();
-        if(pendingUpdate&&(!page.equals("term")||currentTab==null||currentTab.suspended))home(false);
-        else terminal();
+        if(automatic&&!page.equals("term")){
+            // A background exit must not steal focus from the server editor.
+            if(currentTab==null&&picking&&page.equals("home"))home(false);
+            else{
+                if(currentTab==null)picking=false;
+                status();drawRecovery();
+            }
+        }else if(automatic&&(currentTab==null||currentTab.suspended))home(false);
+        else if(automatic&&!selected&&tab.title!=null&&tab.title.getParent() instanceof FrameLayout holder
+                &&holder.getParent() instanceof LinearLayout strip){
+            // Keep the visible terminal, keyboard and IME composition intact.
+            int slot=strip.indexOfChild(holder);
+            strip.removeViews(Math.max(0,slot-1),2); // chip plus one adjacent gap
+            tab.title=null;
+            if(arrangeTabs!=null)arrangeTabs.run();
+            drawRecovery();
+        }else terminal();
     }
     private void closeTab(Tab tab){
         if(tab.ending)return;
@@ -1173,7 +1203,9 @@ public final class MainActivity extends Ui {
         LinearLayout options=row();
         KeyHaptics.Feel[] feels=KeyHaptics.Feel.values();
         TextView[] buttons=new TextView[feels.length];
+        TextView hapticPath=text("",13,DIM);
         Runnable highlight=()->{
+            hapticPath.setText(haptics.description());
             for(KeyHaptics.Feel feel:feels){
                 boolean on=haptics.current()==feel;
                 TextView item=buttons[feel.ordinal()];
@@ -1196,7 +1228,9 @@ public final class MainActivity extends Ui {
         }
         highlight.run();
         add(sheetBody,options,-1,46);
-        gap(sheetBody,16);
+        gap(sheetBody,4);
+        add(sheetBody,hapticPath,-1,26);
+        gap(sheetBody,8);
         add(sheetBody,text("试敲区 · 不会向服务器发送内容",13,DIM),-1,26);
         LinearLayout keys=row();
         for(char letter:"ASDFJKL".toCharArray()){
@@ -1205,7 +1239,7 @@ public final class MainActivity extends Ui {
             key.setGravity(Gravity.CENTER);
             key.setBackground(rounded(0xff3b3a38,7));
             key.setContentDescription("试敲 "+letter);
-            action(key,()->haptics.press(key));
+            action(key,()->{haptics.press(key);hapticPath.setText(haptics.description());});
             key.setOnTouchListener((v,event)->{
                 switch(event.getActionMasked()){
                     case MotionEvent.ACTION_DOWN -> { v.setPressed(true); v.performClick(); }
@@ -1218,7 +1252,7 @@ public final class MainActivity extends Ui {
         add(sheetBody,keys,-1,48);
         gap(sheetBody,22);line(sheetBody,0);gap(sheetBody,14);
         add(sheetBody,heading("快捷操作",15),-1,30);
-        TextView tips=text("上滑字母输入数字或符号。上滑空格右侧的句点键使用万象拼音，点「中/英」切回。空格或确定选首项。\n点按修饰键组合下一键，长按锁定。^B 发送 Ctrl+B。\n双指缩放终端，长按选取可见文字。",14,FG);
+        TextView tips=text("上滑字母输入数字或符号。A 上滑输入 _。上滑空格左侧的句点键使用万象拼音，点「中/英」切回。空格或确定选首项。\n按住字母、符号、空格或方向键可连续输入，松手即停。点按修饰键组合下一键，长按锁定。^B 发送 Ctrl+B。\n双指缩放终端，长按选取可见文字。",14,FG);
         tips.setLineSpacing(dp(4),1f);
         add(sheetBody,tips,-1,-2);
         gap(sheetBody,12);

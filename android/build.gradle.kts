@@ -6,7 +6,9 @@ plugins {
 
 val releaseFiles = rootProject.file("releases/android")
 val signingDirectory = rootProject.file(".signing")
-val downloadUrl = Regex("https://[a-zA-Z0-9.-]+(:[0-9]+)?/d/[A-Za-z0-9_-]+/")
+val repository = releaseFiles.resolve("repository.txt").readText().trim()
+require(repository.matches(Regex("[A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*")))
+val releases = "https://github.com/$repository/releases"
 
 android {
     namespace = "dev.relay.ssh"
@@ -16,15 +18,10 @@ android {
         applicationId = "dev.relay.ssh"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.1.11"
-        val updates = releaseFiles.resolve("update-url.txt").readText().trim()
-        require(downloadUrl.matches(updates))
-        buildConfigField("String", "UPDATE_BASE", "\"${updates}\"")
-        val models = releaseFiles.resolve("model-url.txt").readText().trim()
-        require(models != updates && models.substringBefore("/d/") == updates.substringBefore("/d/") &&
-                downloadUrl.matches(models))
-        buildConfigField("String", "MODEL_BASE", "\"${models}\"")
+        versionCode = 13
+        versionName = "0.1.12"
+        buildConfigField("String", "UPDATE_BASE", "\"$releases/latest/download/\"")
+        buildConfigField("String", "MODEL_BASE", "\"$releases/download/wanxiang/\"")
     }
     androidResources.noCompress += "zip"
     buildFeatures.buildConfig = true

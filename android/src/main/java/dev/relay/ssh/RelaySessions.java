@@ -2,15 +2,19 @@ package dev.relay.ssh;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-import org.json.JSONTokener;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.Locale;
 
 /** A listing belongs to one authenticated first-hop account. Never construct
  * a login endpoint from remote metadata, even when joining an unsaved route. */
 final class RelaySessions {
+    static { System.loadLibrary("picocore"); }
+
+    private static native String parseListing(String json);
+    private static native boolean matchesTarget(String row, boolean via, String host, String user, int port);
+    private static native boolean sameJump(String selected, String fresh);
+
     static String endpoint(JSONObject host){
         return new JSONArray().put(host.optString("user")).put(host.optString("host").toLowerCase(Locale.ROOT))
                 .put(host.optInt("port")).toString();
@@ -24,29 +28,30 @@ final class RelaySessions {
         final String id,host,user;
         final int pid,port,clients,rows,cols;
         final long activity;
+        private final String wire;
+
+        // Only the canonical output of parseListing is used for display.
+        // The immutable wire row is rechecked by the native matcher on resume.
         Entry(JSONObject item) throws Exception {
-            id=string(item,"id");
-            host=string(item,"host");
-            user=string(item,"user");
-            port=(int)number(item,"port",0,65535);
-            clients=(int)number(item,"clients",0,16);
-            rows=(int)number(item,"rows",1,65535);
-            cols=(int)number(item,"cols",1,65535);
-            activity=number(item,"last_activity",1,Long.MAX_VALUE);
-            pid=(int)number(item,"pid",1,Integer.MAX_VALUE);
-            if(!id.matches("[a-f0-9]{32}"))throw invalid();
-            if(port==0){
-                if(!host.isEmpty()||!user.isEmpty())throw invalid();
-            }else if(!host.matches("[A-Za-z0-9._:][A-Za-z0-9._:-]{0,254}")
-                    ||!user.matches("[A-Za-z0-9._][A-Za-z0-9._-]{0,254}"))throw invalid();
+            wire=item.toString();
+            id=item.getString("id");
+            host=item.getString("host");
+            user=item.getString("user");
+            port=item.getInt("port");
+            clients=item.getInt("clients");
+            rows=item.getInt("rows");
+            cols=item.getInt("cols");
+            activity=item.getLong("last_activity");
+            pid=item.getInt("pid");
         }
 
         boolean matches(JSONObject target,JSONObject owner){
             if(owner.optInt("jump")!=0)return false;
             int jump=target.optInt("jump");
-            if(jump==0)return port==0&&endpoint(target).equals(endpoint(owner));
-            return jump==owner.optInt("id")&&port!=0&&port==target.optInt("port")
-                    &&host.equalsIgnoreCase(target.optString("host"))&&user.equals(target.optString("user"));
+            if(jump==0)return endpoint(target).equals(endpoint(owner))
+                    &&matchesTarget(wire,false,"","",0);
+            return jump==owner.optInt("id")&&matchesTarget(wire,true,
+                    target.optString("host"),target.optString("user"),target.optInt("port"));
         }
 
         String destination(){
@@ -72,39 +77,16 @@ final class RelaySessions {
         }
 
         boolean matches(JSONObject first,Entry fresh){
-            return owns(first)&&fresh!=null&&selected.id.equals(fresh.id)&&selected.pid==fresh.pid
-                    &&selected.port==fresh.port&&selected.user.equals(fresh.user)&&selected.host.equals(fresh.host);
+            return owns(first)&&fresh!=null&&sameJump(selected.wire,fresh.wire);
         }
-    }
-
-    private static IOException invalid(){return new IOException("无法识别远端会话列表");}
-    private static String string(JSONObject item,String key) throws Exception {
-        if(item.get(key) instanceof String value)return value;
-        throw invalid();
-    }
-    private static long number(JSONObject item,String key,long min,long max) throws Exception {
-        Object raw=item.get(key);
-        if(!(raw instanceof Integer)&&!(raw instanceof Long))throw invalid();
-        long value=((Number)raw).longValue();
-        if(value<min||value>max)throw invalid();
-        return value;
     }
 
     final ArrayList<Entry> items=new ArrayList<>();
     RelaySessions(String json) throws Exception {
-        if(json.length()>65536)throw invalid();
-        JSONTokener tokens=new JSONTokener(json);
-        JSONObject root=new JSONObject(tokens);
-        if(tokens.nextClean()!=0)throw invalid();
-        number(root,"version",1,1);
-        JSONArray list=root.getJSONArray("sessions");
-        if(list.length()>24)throw invalid();
-        HashSet<String> ids=new HashSet<>();
-        for(int i=0;i<list.length();i++){
-            Entry entry=new Entry(list.getJSONObject(i));
-            if(!ids.add(entry.id))throw invalid();
-            items.add(entry);
-        }
+        String canonical=parseListing(json);
+        if(canonical==null)throw new IOException("无法识别远端会话列表");
+        JSONArray list=new JSONArray(canonical);
+        for(int i=0;i<list.length();i++)items.add(new Entry(list.getJSONObject(i)));
         items.sort((a,b)->Long.compare(b.activity,a.activity));
     }
     static RelaySessions read(Ssh.Remote remote) throws Exception {

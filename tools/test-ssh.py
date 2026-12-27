@@ -59,6 +59,13 @@ class Echo(asyncssh.SSHServerSession):
     def data_received(self, data, _datatype):
         if self.command == 'sh -s':
             self.probe += data
+        elif data == 'eof-then-exit':
+            self.channel.write_eof()
+            asyncio.get_running_loop().call_later(0.05, self.channel.exit, 0)
+        elif data == 'drop-transport':
+            self.channel.get_connection().abort()
+        elif data in ('exit-0', 'exit-3', 'exit-4', 'exit-7'):
+            self.channel.exit(int(data[-1]))
         else:
             self.channel.write('echo:' + data)
 

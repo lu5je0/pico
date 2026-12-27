@@ -2,6 +2,8 @@
 
 pico 是一款原生 SSH 客户端。电脑和手机能同时加入一个远端 Shell，共享输入和画面。输入命令时，远端自动采用当前设备的终端尺寸，另一台设备等比预览。
 
+[下载 Android、Linux 和 macOS 安装包](https://github.com/lu5je0/pico/releases) · [版本更新与验证](docs/releasing.md)
+
 ## 开始使用
 
 | 平台 | 入口 | 说明 |

@@ -97,7 +97,7 @@ async def run(out, cp):
     async with await asyncssh.create_server(lambda: Server(events), '127.0.0.1', 0,
             config=None, encoding=None, line_editor=False, server_host_keys=[key]) as listener:
         proc = await asyncio.create_subprocess_exec(
-            'java', '-cp', out + os.pathsep + cp, 'dev.relay.ssh.RecoveryTest',
+            'java', f'-Djava.library.path={ROOT}/build/host', '-cp', out + os.pathsep + cp, 'dev.relay.ssh.RecoveryTest',
             str(listener.get_port()), base64.b64encode(key.public_data).decode(), cwd=ROOT)
         if await asyncio.wait_for(proc.wait(), 60):
             raise SystemExit(1)
@@ -114,6 +114,7 @@ async def run(out, cp):
 
 
 if __name__ == '__main__':
+    subprocess.run(['bash', ROOT.parent / 'tools/build-core.sh', '--host'], check=True)
     cache = Path(os.environ.get('GRADLE_USER_HOME', Path.home()/'.gradle'))
     jar = os.environ.get('JSON_JAR') or next(
         (cache/'caches/modules-2/files-2.1/org.json/json').glob('*/*/json-[0-9]*.jar'))

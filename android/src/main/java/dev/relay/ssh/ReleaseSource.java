@@ -20,7 +20,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.SocketTimeoutException;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -146,26 +145,15 @@ final class ReleaseSource {
         if (cancelled || Thread.currentThread().isInterrupted()) throw new Failure("已取消更新");
     }
 
-    private HttpsURLConnection open(String filename) throws Failure {
-        try {
-            URI directory = new URI(baseUrl);
-            if (!"https".equals(directory.getScheme()) || directory.getHost() == null ||
-                    directory.getUserInfo() != null || directory.getQuery() != null ||
-                    directory.getFragment() != null || !directory.getRawPath().endsWith("/"))
-                throw new Failure("更新地址无效");
-            HttpsURLConnection c = (HttpsURLConnection) directory.resolve(filename).toURL().openConnection();
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(30000);
-            c.setInstanceFollowRedirects(false);
-            c.setUseCaches(false);
-            c.setRequestProperty("Cache-Control", "no-cache, no-store");
-            c.setRequestProperty("Accept-Encoding", "identity");
-            return c;
-        } catch (Failure e) {
-            throw e;
-        } catch (URISyntaxException | IOException e) {
-            throw new Failure("无法打开更新地址", e);
-        }
+    private HttpsURLConnection open(URI address) throws IOException {
+        HttpsURLConnection c = (HttpsURLConnection) address.toURL().openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(30000);
+        c.setInstanceFollowRedirects(false);
+        c.setUseCaches(false);
+        c.setRequestProperty("Cache-Control", "no-cache, no-store");
+        c.setRequestProperty("Accept-Encoding", "identity");
+        return c;
     }
 
     void fetch(String filename, OutputStream out, long expected, IntConsumer percent) throws IOException {
@@ -173,11 +161,20 @@ final class ReleaseSource {
         boolean manifest = expected == 0;
         long limit = manifest ? MAX_MANIFEST : expected;
         long deadline = SystemClock.elapsedRealtime() + (manifest ? 45000 : expected > MAX_APK ? 2700000 : 600000);
-        HttpsURLConnection connection = open(filename);
-        active = connection;
+        HttpsURLConnection connection = null;
         try {
-            ensureActive();
-            int status = connection.getResponseCode();
+            URI uri = GitHubAssets.asset(baseUrl, filename);
+            int status;
+            for (int hop = 0; ; hop++) {
+                ensureActive();
+                active = connection = open(uri);
+                ensureActive();
+                status = connection.getResponseCode();
+                if (!GitHubAssets.redirect(status)) break;
+                uri = GitHubAssets.follow(uri, connection.getHeaderField("Location"), hop);
+                connection.disconnect();
+                active = connection = null;
+            }
             if (status != 200) throw new Failure("获取更新失败（HTTP " + status + "）");
             long length = connection.getContentLengthLong();
             if (length > limit || !manifest && length >= 0 && length != expected)
@@ -214,7 +211,7 @@ final class ReleaseSource {
             throw new Failure("无法获取更新，请检查网络后重试", e);
         } finally {
             active = null;
-            connection.disconnect();
+            if (connection != null) connection.disconnect();
         }
     }
 

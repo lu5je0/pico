@@ -96,6 +96,9 @@ public final class Ssh implements AutoCloseable {
     public enum RelayResult { DISCONNECTED, FINISHED, REJECTED }
     private volatile RelayResult relayResult = RelayResult.DISCONNECTED;
     public RelayResult relayResult() { return relayResult; }
+    private volatile boolean exitedNormally;
+    /** True only for a confirmed zero exit of the interactive SSH channel. */
+    public boolean exitedNormally() { return exitedNormally; }
     private volatile int[] size;
 
     public Ssh(Listener listener) {
@@ -145,6 +148,7 @@ public final class Ssh implements AutoCloseable {
     private void run(Host[] endpoints) {
         String stage = endpoints[1] == null ? "目标服务器" : "跳板机";
         String reason = "连接已关闭";
+        boolean cleanExit = false;
         ScheduledFuture<?> keepalive = null;
         try {
             boolean via = endpoints[1] != null;
@@ -217,9 +221,14 @@ public final class Ssh implements AutoCloseable {
             while (!closed.get() && (n = input.read(bytes)) >= 0) {
                 if (n != 0) listener.data(Arrays.copyOf(bytes, n));
             }
-            if (!closed.get() && sessionId != null) {
+            if (!closed.get()) {
+                // EOF by itself is ambiguous: it can also mean transport loss.
                 int rc = exitStatus(channel);
-                switch (rc) {
+                cleanExit = rc == 0;
+                if (sessionId == null) {
+                    if (rc < 0) reason = "服务器连接已断开";
+                    else if (rc != 0) reason = "终端异常退出 · " + rc;
+                } else switch (rc) {
                     case 0, 4 -> {
                         relayResult = RelayResult.FINISHED;
                         reason = "远端会话已结束";
@@ -230,11 +239,12 @@ public final class Ssh implements AutoCloseable {
                         reason = rc == 2 ? "会话已在其他连接中打开" : "无法接入远端会话";
                     }
                 }
-            } else if (!closed.get() && !destination.isConnected()) reason = "服务器连接已断开";
+            }
         } catch (Exception | LinkageError error) {
             if (!closed.get()) reason = stage + " · " + describe(error);
         } finally {
-            closed.set(true);
+            boolean aborted = closed.getAndSet(true);
+            exitedNormally = cleanExit && !aborted && failure == null;
             output = null;
             if (keepalive != null) keepalive.cancel(false);
             writer.shutdownNow();
