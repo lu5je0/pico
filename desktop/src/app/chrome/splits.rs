@@ -1,6 +1,14 @@
 //! Render the workspace tree and its draggable dividers.
 use super::*;
 
+pub(super) fn divider_cursor(vertical: bool) -> CursorStyle {
+    if vertical {
+        CursorStyle::ResizeLeftRight
+    } else {
+        CursorStyle::ResizeUpDown
+    }
+}
+
 impl Desktop {
     pub(super) fn paint_tree(
         &self,
@@ -51,17 +59,13 @@ impl Desktop {
                 let divider = div()
                     .id(("divider", right.leaves()[0].entity_id()))
                     .absolute()
+                    .occlude()
+                    .cursor(divider_cursor(axis))
                     .map(|d| {
                         if axis {
-                            d.left(px(a - 3.))
-                                .w(px(7.))
-                                .h_full()
-                                .cursor(CursorStyle::ResizeLeftRight)
+                            d.left(px(a - 3.)).top_0().w(px(7.)).h_full()
                         } else {
-                            d.top(px(a - 3.))
-                                .h(px(7.))
-                                .w_full()
-                                .cursor(CursorStyle::ResizeUpDown)
+                            d.top(px(a - 3.)).left_0().h(px(7.)).w_full()
                         }
                     })
                     .on_mouse_down(
@@ -75,6 +79,7 @@ impl Desktop {
                                 at: f32::from(if axis { e.position.x } else { e.position.y }),
                             });
                             cx.stop_propagation();
+                            cx.notify();
                         }),
                     );
                 div()

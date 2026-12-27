@@ -7,10 +7,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.HashMap;
 import java.util.Locale;
 
 /** Only the authenticated first hop can host the embedded program and user unit. */
 final class RelayInstaller {
+    // APK assets are immutable for the life of this process. Only cache the
+    // local probe text, never the remote service's state or response.
+    private static final HashMap<String,byte[]> probes=new HashMap<>();
     private final Context context;
     private final String arch;
 
@@ -52,10 +56,20 @@ final class RelayInstaller {
         boolean shared(){return this==READY||this==SHARED;}
     }
 
+    private byte[] probeScript() throws Exception {
+        synchronized(probes){
+            byte[] text=probes.get(arch);
+            if(text==null){
+                String digest=hex(asset("relay-server-"+arch));
+                text=script("probe.sh").replace("__RELAY_SHA256__",digest).getBytes(StandardCharsets.UTF_8);
+                probes.put(arch,text);
+            }
+            return text;
+        }
+    }
+
     State probe(Ssh.Remote channel) throws Exception {
-        byte[] binary=asset("relay-server-"+arch);
-        String probe=script("probe.sh").replace("__RELAY_SHA256__",hex(binary));
-        String status=channel.exec("sh -s",probe.getBytes(StandardCharsets.UTF_8));
+        String status=channel.exec("sh -s",probeScript());
         return switch(status){
             case "RELAY_READY" -> State.READY;
             case "RELAY_SHARED" -> State.SHARED;

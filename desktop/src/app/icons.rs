@@ -6,7 +6,11 @@ pub struct Icons;
 impl AssetSource for Icons {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         let shape = match path {
-            "panel.svg" => return Ok(Some(Cow::Borrowed(include_bytes!("../../assets/panel.svg")))),
+            "panel.svg" => {
+                return Ok(Some(Cow::Borrowed(include_bytes!(
+                    "../../assets/panel.svg"
+                ))));
+            }
             "settings.svg" => {
                 "M10 2h4l.8 2.7 2 .9 2.5-1.3 2.4 3-1.8 2.1.5 2.2 2.2 1.3-1 3.7-2.7.2-1.5 1.7.3 2.7-3.5 1.5-1.9-2.1h-2.1l-1.9 2-3.4-1.8.6-2.6-1.4-1.7-2.8-.4-.7-3.6 2.3-1.3.5-2.1-1.6-2.3 2.4-2.7 2.6 1.2 2-.9Z M15.7 12a3.7 3.7 0 1 1-7.4 0 3.7 3.7 0 0 1 7.4 0"
             }

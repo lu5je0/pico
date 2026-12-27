@@ -13,6 +13,11 @@ impl Desktop {
     }
     pub(super) fn on_key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if key.key == "escape" && self.drag.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.overlay != Layer::None {
             if self.menu_key(key, w, cx) {
                 cx.stop_propagation()

@@ -7,6 +7,7 @@ mod layout;
 mod menus;
 mod motion;
 mod sessions;
+mod tab_drop;
 mod workspace;
 
 use crate::{
@@ -45,14 +46,24 @@ struct Desktop {
     errors: HashMap<String, String>,
     querying: usize,
     tab_start: usize,
+    rail: tab_drop::Rail,
     motion: motion::Motion,
 }
 pub(crate) enum First {
     Local(Option<PathBuf>),
     Ssh(String),
     Pane(View),
+    Detached(Tab, f32),
 }
 pub(crate) fn open(first: First, cx: &mut App) {
+    if let Err(err) = create_window(first, cx) {
+        eprintln!("无法打开 pico 窗口 · {err:#}");
+        if cx.windows().is_empty() {
+            std::process::exit(1)
+        }
+    }
+}
+fn create_window(first: First, cx: &mut App) -> Result<WindowHandle<Desktop>> {
     let margin = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         2. * chrome::SHADOW_MARGIN
     } else {
@@ -60,7 +71,11 @@ pub(crate) fn open(first: First, cx: &mut App) {
     };
     let bounds = Bounds::centered(None, size(px(1113. + margin), px(883. + margin)), cx);
     let options = WindowOptions {
-        titlebar: None,
+        titlebar: cfg!(target_os = "macos").then(|| TitlebarOptions {
+            title: None,
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.), px(10.))),
+        }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(480.), px(360.))),
         window_decorations: Some(WindowDecorations::Client),
@@ -68,14 +83,9 @@ pub(crate) fn open(first: First, cx: &mut App) {
         app_id: Some("io.pico.desktop".into()),
         ..Default::default()
     };
-    if let Err(err) = cx.open_window(options, move |w, cx| {
+    cx.open_window(options, move |w, cx| {
         cx.new(|cx| Desktop::new(first, w, cx))
-    }) {
-        eprintln!("无法打开 pico 窗口 · {err:#}");
-        if cx.windows().is_empty() {
-            std::process::exit(1)
-        }
-    }
+    })
 }
 
 impl Desktop {
@@ -110,9 +120,14 @@ impl Desktop {
             errors: HashMap::new(),
             querying: 0,
             tab_start: 0,
+            rail: Default::default(),
             motion: motion::Motion::default(),
         };
         match first {
+            First::Detached(tab, pt) => {
+                s.pt = pt;
+                s.receive_tab(tab, 0, w, cx);
+            }
             First::Pane(p) => {
                 s.watch(&p, w, cx);
                 s.add_tab(p, w, cx)

@@ -9,7 +9,7 @@ import java.util.HashSet;
 import java.util.Locale;
 
 /** A listing belongs to one authenticated first-hop account. Never construct
- * a login endpoint from remote metadata: select only matching local profiles. */
+ * a login endpoint from remote metadata, even when joining an unsaved route. */
 final class RelaySessions {
     static String endpoint(JSONObject host){
         return new JSONArray().put(host.optString("user")).put(host.optString("host").toLowerCase(Locale.ROOT))
@@ -22,7 +22,7 @@ final class RelaySessions {
 
     static final class Entry {
         final String id,host,user;
-        final int port,clients,rows,cols;
+        final int pid,port,clients,rows,cols;
         final long activity;
         Entry(JSONObject item) throws Exception {
             id=string(item,"id");
@@ -33,7 +33,7 @@ final class RelaySessions {
             rows=(int)number(item,"rows",1,65535);
             cols=(int)number(item,"cols",1,65535);
             activity=number(item,"last_activity",1,Long.MAX_VALUE);
-            number(item,"pid",1,Integer.MAX_VALUE);
+            pid=(int)number(item,"pid",1,Integer.MAX_VALUE);
             if(!id.matches("[a-f0-9]{32}"))throw invalid();
             if(port==0){
                 if(!host.isEmpty()||!user.isEmpty())throw invalid();
@@ -47,6 +47,33 @@ final class RelaySessions {
             if(jump==0)return port==0&&endpoint(target).equals(endpoint(owner));
             return jump==owner.optInt("id")&&port!=0&&port==target.optInt("port")
                     &&host.equalsIgnoreCase(target.optString("host"))&&user.equals(target.optString("user"));
+        }
+
+        String destination(){
+            String address=host.indexOf(':')<0?host:"["+host+"]";
+            return user+"@"+address+(port==22?"":":"+port);
+        }
+    }
+
+    /** A jump not present in local profiles is resume-only on its original
+     * gateway. The PTY's dimensions, activity and viewer count can change. */
+    static final class RemoteJump {
+        final Entry selected;
+        private final String gateway;
+
+        RemoteJump(JSONObject first,Entry selected){
+            if(first.optInt("jump")!=0||selected.port==0)throw new IllegalArgumentException();
+            this.selected=selected;
+            gateway=endpoint(first);
+        }
+
+        boolean owns(JSONObject first){
+            return first.optInt("jump")==0&&gateway.equals(endpoint(first));
+        }
+
+        boolean matches(JSONObject first,Entry fresh){
+            return owns(first)&&fresh!=null&&selected.id.equals(fresh.id)&&selected.pid==fresh.pid
+                    &&selected.port==fresh.port&&selected.user.equals(fresh.user)&&selected.host.equals(fresh.host);
         }
     }
 

@@ -21,3 +21,6 @@ __pycache__/
 
 # Separately distributed grammar data
 *.gram
+
+# Fetched and verified by desktop/native/ghostty-macos.sh
+/third_party/ghostty/macos-universal/

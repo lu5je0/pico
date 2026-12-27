@@ -1,5 +1,5 @@
-//! PTY transport API. Configuration contains only opaque Secret Service references.
-//! Platform-specific process control is confined to the Linux backend.
+//! PTY transport API. Configuration contains only opaque OS credential references.
+//! Linux and macOS share the worker, OpenSSH and transfer protocol.
 use serde::{Deserialize, Serialize};
 use std::{io::Read, path::PathBuf};
 
@@ -69,11 +69,48 @@ pub enum Target {
 #[derive(Debug)]
 pub enum Event {
     Data(Vec<u8>),
-    Viewport { cols: u16, rows: u16, owner: bool },
+    #[cfg(target_os = "linux")]
+    Browser(BrowserFrame),
+    Transfer(Transfer),
+    Viewport {
+        cols: u16,
+        rows: u16,
+        owner: bool,
+    },
     Persistent(String),
     Sessions(Vec<RemoteSession>),
     Exit(String),
 }
+
+/// Dialog answers are tied to a single transaction, even after reconnects.
+#[derive(Clone, Debug)]
+pub enum Transfer {
+    Pick {
+        id: u64,
+        upload: bool,
+        name: String,
+        size: u64,
+    },
+    Progress {
+        id: u64,
+        upload: bool,
+        name: String,
+        done: u64,
+        total: u64,
+    },
+    Finished {
+        id: u64,
+        success: bool,
+        detail: String,
+    },
+}
+
+#[cfg(target_os = "linux")]
+mod browser;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod transfer;
+#[cfg(target_os = "linux")]
+pub use browser::BrowserFrame;
 
 pub fn session_id() -> String {
     let mut bytes = [0; 16];
@@ -83,19 +120,19 @@ pub fn session_id() -> String {
     format!("{:032x}", u128::from_ne_bytes(bytes))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod credentials;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use credentials::{askpass, clear_password, save_password};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod ssh;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod viewport;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use linux::Pty;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use ssh::discover;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use ssh::validate;

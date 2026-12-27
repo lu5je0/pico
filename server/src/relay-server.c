@@ -28,7 +28,7 @@ static void usage(FILE *out) {
           "       relay-server prepare-jump ID HOST PORT USER  (password via non-tty stdin)\n"
           "       relay-server jump ID HOST PORT USER  (start SSH on this gateway; resume with resume ID)\n"
           "       relay-server attach ID | resume ID | end ID | serve | version\n"
-          "       relay-server status | color-status | resize-status | modes-status\n"
+          "       relay-server status | color-status | resize-status | modes-status | frames-status\n"
           "ID is 32 lowercase hex digits. PREFIX is a unique 8-32 digit prefix.\n",out);
 }
 
@@ -42,7 +42,7 @@ int main(int argc,char **argv) {
         close(dir);
         return result;
     }
-    if (argc==2 && !strcmp(argv[1],"version")) { puts("relay-server 1.3.2"); return 0; }
+    if (argc==2 && !strcmp(argv[1],"version")) { puts("relay-server 1.3.3"); return 0; }
     if (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) { usage(stdout); return 0; }
     bool serving=argc==2 && !strcmp(argv[1],"serve");
     char op=0;
@@ -56,6 +56,7 @@ int main(int argc,char **argv) {
     if (argc==2 && !strcmp(argv[1],"color-status")) op='C';
     if (argc==2 && !strcmp(argv[1],"resize-status")) op='Y';
     if (argc==2 && !strcmp(argv[1],"modes-status")) op='M';
+    if (argc==2 && !strcmp(argv[1],"frames-status")) op='F';
     if (argc==2 && (!strcmp(argv[1],"list") || !strcmp(argv[1],"ls"))) op='I';
     if (argc==3) {
         if ((!strcmp(argv[1],"list") || !strcmp(argv[1],"ls")) && !strcmp(argv[2],"--json")) op='Q';

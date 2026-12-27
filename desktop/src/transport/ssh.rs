@@ -1,6 +1,7 @@
 //! OpenSSH owns passwords, passphrases, host-key verification and ~/.ssh/config.
 //! One foreground master authenticates the first hop on a real PTY. Its private
 //! socket is never shared with another tab. Only that connection sees Relay RPCs.
+use super::transfer::Scope;
 use super::{
     Event, Relay, SshHost, credentials,
     linux::{self, Terminal, Worker},
@@ -21,6 +22,13 @@ use std::{
 #[path = "discovery.rs"]
 mod discovery;
 pub use discovery::discover;
+
+// Finder launches apps outside the user's login shell. Use the same system
+// OpenSSH for the master, gateway proxy and mux channels on macOS.
+#[cfg(target_os = "macos")]
+const OPENSSH: &str = "/usr/bin/ssh";
+#[cfg(target_os = "linux")]
+const OPENSSH: &str = "ssh";
 
 const PROBE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -145,7 +153,7 @@ pub(crate) fn validate(host: &SshHost, jump: Option<&SshHost>, relay: &Relay) ->
 }
 
 fn openssh(endpoint: &SshHost) -> Command {
-    let mut cmd = Command::new("ssh");
+    let mut cmd = Command::new(OPENSSH);
     cmd.env("SSH_ASKPASS_REQUIRE", "never").args([
         "-o",
         "ServerAliveInterval=20",
@@ -189,7 +197,7 @@ fn proxy(cmd: &mut Command, gateway: Option<&Control>) {
         // The proxy command contains only a generated hex path and OpenSSH's own
         // placeholders. User-supplied paths and credentials never enter shell text.
         cmd.arg("-o").arg(format!(
-            "ProxyCommand=ssh -F /dev/null -S {} -o ProxyCommand=false -o BatchMode=yes -W '[%h]:%p' -- pawssh",
+            "ProxyCommand={OPENSSH} -F /dev/null -S {} -o ProxyCommand=false -o BatchMode=yes -W '[%h]:%p' -- pawssh",
             control.socket.display()
         ));
     }
@@ -299,7 +307,7 @@ impl Control {
             Login::Interactive
         };
         let mut tty = worker.start(self.master(host, login, via))?;
-        if let Some(status) = worker.interact(&mut tty, Some(&self.socket), false)? {
+        if let Some(status) = worker.interact(&mut tty, Some(&self.socket), Scope::Raw)? {
             bail!("{}", exit_reason(status, false));
         }
         Ok(tty)
@@ -328,7 +336,7 @@ impl Control {
     }
 
     fn channel(&self, tty: bool, command: Option<&str>) -> Command {
-        let mut cmd = Command::new("ssh");
+        let mut cmd = Command::new(OPENSSH);
         // Never let a failed mux request open a second network connection.
         // All host configuration was already applied by the master.
         cmd.args(["-F", "/dev/null", "-S"]).arg(&self.socket).args([
@@ -437,9 +445,13 @@ impl Worker {
                 discovery::after_attach(self, control);
             }
         }
-        let viewport = session.is_some_and(|(_, _, cap)| cap == Capability::Viewport);
+        let scope = match session {
+            Some((_, _, Capability::Viewport)) => Scope::Viewport,
+            Some((_, _, Capability::Shared)) => Scope::Shared,
+            _ => Scope::Remote,
+        };
         let status = self
-            .interact(&mut tty, None, viewport)?
+            .interact(&mut tty, None, scope)?
             .context("SSH 退出状态丢失")?;
         Ok(exit_reason(status, session.is_some()))
     }

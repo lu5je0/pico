@@ -1,0 +1,227 @@
+//! Moving a tab transfers its existing pane entities, including split ratios,
+//! terminal state and PTYs. Only the destination installs new window observers.
+use super::*;
+use std::time::Duration;
+
+#[derive(Default, Copy, Clone)]
+pub(super) struct Rail {
+    inset: f32,
+    width: f32,
+    step: f32,
+    start: usize,
+    capacity: usize,
+}
+
+impl Rail {
+    pub fn update(
+        &mut self,
+        viewport: Size<Pixels>,
+        width: f32,
+        step: f32,
+        start: usize,
+        capacity: usize,
+    ) {
+        *self = Self {
+            inset: (f32::from(viewport.width) - width) / 2.,
+            width,
+            step,
+            start,
+            capacity,
+        };
+    }
+
+    // Allow small deviations at the strip's edges while dragging horizontally.
+    pub fn inside(&self, p: Point<Pixels>) -> bool {
+        let x = f32::from(p.x) - self.inset;
+        let y = f32::from(p.y) - self.inset;
+        (-7. ..=40.).contains(&y) && (-7. ..=self.width + 7.).contains(&x)
+    }
+
+    fn slot(&self, p: Point<Pixels>, count: usize) -> usize {
+        if !self.inside(p) || self.step <= 0. {
+            return count;
+        }
+        let x = f32::from(p.x) - self.inset - super::chrome::RAIL_LEFT;
+        let offset = ((x / self.step).round() as usize).min(self.capacity);
+        (self.start + offset).min(count)
+    }
+}
+
+impl Desktop {
+    pub(super) fn receive_tab(
+        &mut self,
+        tab: Tab,
+        index: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for view in tab.root.leaves() {
+            self.watch(&view, w, cx);
+            view.update(cx, |p, cx| {
+                p.pt = self.pt;
+                p.padding = self.settings.padding;
+                cx.notify()
+            });
+        }
+        self.tabs.insert(index, tab);
+        self.switch(index, w, cx);
+    }
+
+    pub(super) fn drop_tab(
+        &mut self,
+        key: usize,
+        pos: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = w.window_handle().downcast::<Self>() else {
+            return;
+        };
+        let hit = Pointer::at_release(w, pos);
+        // A Wayland pointer remains grabbed by the source through button-up.
+        // Wait for the compositor's leave/enter pair, without blocking input.
+        let wait = if matches!(hit, Pointer::Compositor) {
+            42
+        } else {
+            0
+        };
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(wait))
+                .await;
+            let _ = cx.update(|cx| {
+                let destination = cx
+                    .windows()
+                    .into_iter()
+                    .filter_map(|h| h.downcast::<Desktop>())
+                    .filter(|h| *h != source)
+                    .find_map(|h| {
+                        h.update(cx, |_, w, _| hit.over(w))
+                            .ok()
+                            .flatten()
+                            .map(|p| (h, p))
+                    });
+                let _ = source.update(cx, |s, w, cx| {
+                    let Some(i) = s.tabs.iter().position(|t| t.key == key) else {
+                        return;
+                    };
+                    let tab = s.tabs[i].clone();
+                    let moved = if let Some((handle, position)) = destination {
+                        handle.update(cx, |other, target, cx| {
+                            let index = position
+                                .map_or(other.tabs.len(), |p| other.rail.slot(p, other.tabs.len()));
+                            other.receive_tab(tab, index, target, cx);
+                            target.activate_window();
+                        })
+                    } else if s.tabs.len() > 1 {
+                        create_window(First::Detached(tab, s.pt), cx).map(|_| ())
+                    } else {
+                        return;
+                    };
+                    // Never destroy the source or the shell on a failed handoff.
+                    match moved {
+                        Ok(()) => s.close_tab(i, w, cx),
+                        Err(err) => eprintln!("无法移动标签页 · {err:#}"),
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+enum Pointer {
+    Compositor,
+    Screen(Point<Pixels>),
+    #[cfg(target_os = "linux")]
+    X11(Vec<(Bounds<Pixels>, Point<Pixels>)>),
+}
+
+impl Pointer {
+    fn at_release(w: &Window, pos: Point<Pixels>) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_SOCKET").is_some()
+            {
+                return Self::Compositor;
+            }
+            if let Some(path) = x11_pointer(w.scale_factor()) {
+                return Self::X11(path);
+            }
+        }
+        Self::Screen(w.bounds().origin + pos)
+    }
+
+    // Wayland has no global window origins. Enter gives us the target but
+    // GPUI only updates its local mouse position on the next motion event.
+    fn over(&self, w: &Window) -> Option<Option<Point<Pixels>>> {
+        match self {
+            Pointer::Compositor => w.is_window_hovered().then_some(None),
+            Pointer::Screen(p) => w.bounds().contains(p).then(|| Some(*p - w.bounds().origin)),
+            #[cfg(target_os = "linux")]
+            Pointer::X11(path) => {
+                let b = w.bounds();
+                path.iter()
+                    .find(|(r, _)| {
+                        (r.origin.x - b.origin.x).abs() < px(1.)
+                            && (r.origin.y - b.origin.y).abs() < px(1.)
+                            && (r.size.width - b.size.width).abs() < px(1.)
+                            && (r.size.height - b.size.height).abs() < px(1.)
+                    })
+                    .map(|(_, p)| Some(*p))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_pointer(scale: f32) -> Option<Vec<(Bounds<Pixels>, Point<Pixels>)>> {
+    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
+    // GPUI 0.2.2's X11 raw handle is unimplemented. Use only the topmost
+    // child chain so an obscured window doesn't receive the tab.
+    let (connection, screen) = x11rb::connect(None).ok()?;
+    let mut current = connection.setup().roots[screen].root;
+    let mut path = Vec::new();
+    for _ in 0..12 {
+        let p = connection.query_pointer(current).ok()?.reply().ok()?;
+        if current != connection.setup().roots[screen].root {
+            let g = connection.get_geometry(current).ok()?.reply().ok()?;
+            let logical = |v: f32| px(v / scale);
+            let local = point(logical(p.win_x as f32), logical(p.win_y as f32));
+            let root = point(logical(p.root_x as f32), logical(p.root_y as f32));
+            path.push((
+                Bounds::new(
+                    root - local,
+                    size(logical(g.width as f32), logical(g.height as f32)),
+                ),
+                local,
+            ));
+        }
+        if p.child == 0 {
+            break;
+        }
+        current = p.child;
+    }
+    Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rail;
+    use gpui::{point, px, size};
+    #[test]
+    fn strip_drop_respects_shadows_and_hidden_tabs() {
+        let mut rail = Rail::default();
+        let left = super::super::chrome::RAIL_LEFT;
+        rail.update(size(px(900.), px(700.)), 802., 100., 3, 6);
+        assert!(rail.inside(point(px(97.), px(67.))));
+        assert!(!rail.inside(point(px(120.), px(25.))));
+        assert!(!rail.inside(point(px(120.), px(112.))));
+        assert_eq!(rail.slot(point(px(left + 52.), px(67.)), 12), 3);
+        assert_eq!(rail.slot(point(px(left + 113.), px(67.)), 12), 4);
+        assert_eq!(rail.slot(point(px(821.), px(67.)), 12), 9);
+        assert_eq!(rail.slot(point(px(370.), px(300.)), 12), 12);
+    }
+}

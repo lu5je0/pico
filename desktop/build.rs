@@ -5,22 +5,28 @@ fn main() {
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let abi = env::var("CARGO_CFG_TARGET_ENV").unwrap();
     assert!(
-        os == "linux" && abi == "gnu" && matches!(arch.as_str(), "x86_64" | "aarch64"),
-        "The bundled desktop libghostty targets glibc Linux x86_64 and aarch64"
+        ((os == "linux" && abi == "gnu") || os == "macos")
+            && matches!(arch.as_str(), "x86_64" | "aarch64"),
+        "The bundled desktop libghostty targets glibc Linux and macOS on x86_64 and aarch64"
     );
 
     let desktop = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let ghostty = desktop.join("../third_party/ghostty");
     let include = ghostty.join("include");
-    let lib = ghostty.join(format!("{arch}-linux-gnu"));
+    let lib = if os == "macos" {
+        ghostty.join("macos-universal")
+    } else {
+        ghostty.join(format!("{arch}-linux-gnu"))
+    };
     let archive = lib.join("libghostty-vt.a");
     assert!(
         archive.is_file(),
-        "Missing {}. Run bash desktop/native/rebuild-ghostty.sh at the repository root",
+        "Missing {}. Run bash desktop/native/rebuild-ghostty.sh at the repository root (macOS: bash desktop/native/ghostty-macos.sh)",
         archive.display()
     );
 
     println!("cargo:rerun-if-changed=native/vt.c");
+    println!("cargo:rerun-if-changed=native/browser.inc");
     println!("cargo:rerun-if-changed={}", include.display());
     println!("cargo:rerun-if-changed={}", archive.display());
     // GPUI dlopens the Vulkan loader. A NixOS build has no /usr/lib

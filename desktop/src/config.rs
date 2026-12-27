@@ -53,45 +53,35 @@ pub struct Handle {
     pub gateway: Option<SshHost>,
 }
 
-pub fn directory() -> PathBuf {
-    if let Some(s) = env::var_os("PICO_CONFIG_DIR")
-        .or_else(|| env::var_os("PAWSSH_CONFIG_DIR"))
-        .filter(|s| !s.is_empty())
-    {
-        return s.into();
-    }
-    home().join(".dotfiles/pico")
-}
-fn home() -> PathBuf {
-    PathBuf::from(env::var_os("HOME").expect("需要 HOME 或 PICO_CONFIG_DIR"))
-}
-fn state_path() -> PathBuf {
-    if let Some(s) = env::var_os("PICO_CONFIG_DIR")
-        .or_else(|| env::var_os("PAWSSH_CONFIG_DIR"))
-        .filter(|s| !s.is_empty())
-    {
-        return PathBuf::from(s).join("sessions.json");
-    }
-    env::var_os("XDG_STATE_HOME")
+// Desktop preferences are portable. Server addresses and keyring references
+// stay in the private data directory; reconnect handles are disposable state.
+fn xdg_base(value: Option<std::ffi::OsString>, fallback: &str) -> PathBuf {
+    value
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home().join(".local/state"))
-        .join("pico/sessions.json")
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var_os("HOME").expect("需要 HOME 或 XDG 目录")).join(fallback)
+        })
+        .join("pico")
 }
-fn protect_local_file(dir: &Path) -> Result<()> {
-    use std::io::ErrorKind;
-    fs::create_dir_all(dir)?;
-    let ignore = dir.join(".gitignore");
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(ignore)
+fn root_for(key: &str, fallback: &str) -> PathBuf {
+    // A single isolated root is useful for UI tests and portable launches.
+    if let Some(path) = env::var_os("PICO_CONFIG_DIR")
+        .or_else(|| env::var_os("PAWSSH_CONFIG_DIR"))
+        .filter(|v| !v.is_empty())
     {
-        Ok(mut f) => f.write_all(b"/servers.local.json\n/.*.tmp\n")?,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
+        return path.into();
     }
-    Ok(())
+    xdg_base(env::var_os(key), fallback)
+}
+pub fn directory() -> PathBuf {
+    root_for("XDG_CONFIG_HOME", ".config")
+}
+pub fn servers_path() -> PathBuf {
+    root_for("XDG_DATA_HOME", ".local/share").join("servers.json")
+}
+pub fn state_path() -> PathBuf {
+    root_for("XDG_STATE_HOME", ".local/state").join("sessions.json")
 }
 
 fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -147,7 +137,7 @@ impl Settings {
         let path = directory().join("settings.json");
         let mut cfg: Self = serde_json::from_str(&read_or(&path, "{}")?)
             .with_context(|| format!("读取 {} 失败", path.display()))?;
-        let hosts = directory().join("servers.local.json");
+        let hosts = servers_path();
         if hosts.try_exists()? {
             cfg.servers = serde_json::from_str(&fs::read_to_string(&hosts)?)
                 .with_context(|| format!("读取 {} 失败", hosts.display()))?;
@@ -201,7 +191,6 @@ impl Settings {
     pub fn save(&self) -> Result<()> {
         self.check()?;
         let dir = directory();
-        protect_local_file(&dir)?;
         let mut general = serde_json::to_value(self)?;
         general.as_object_mut().unwrap().remove("servers");
         let settings = serde_json::to_vec_pretty(&general)?;
@@ -210,7 +199,7 @@ impl Settings {
         if fs::read(&path).ok().as_ref() != Some(&settings) {
             atomic(&path, &settings)?;
         }
-        atomic(&dir.join("servers.local.json"), &hosts)
+        atomic(&servers_path(), &hosts)
     }
     pub fn target(&self, p: &Profile, policy: Relay) -> Result<Target> {
         let jump = match p.jump.as_ref() {
@@ -283,6 +272,21 @@ mod tests {
             jump: via.map(str::to_owned),
             persistent: false,
         }
+    }
+    #[test]
+    fn xdg_directories_are_distinct_and_absolute() {
+        assert_eq!(
+            xdg_base(Some("/custom".into()), ".config"),
+            PathBuf::from("/custom/pico")
+        );
+        assert_eq!(
+            xdg_base(Some("relative".into()), ".config"),
+            xdg_base(None, ".config")
+        );
+        assert_ne!(
+            xdg_base(None, ".local/share"),
+            xdg_base(None, ".local/state")
+        );
     }
     #[test]
     fn routing() {

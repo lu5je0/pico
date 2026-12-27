@@ -40,6 +40,8 @@ int main(int argc, char **argv) {
         return access("v130", F_OK) == 0 || getenv("RESIZE_FAIL") != NULL;
     if (argc == 2 && !strcmp(argv[1], "modes-status"))
         return access("v131", F_OK) == 0 || getenv("MODES_FAIL") != NULL;
+    if (argc == 2 && !strcmp(argv[1], "frames-status"))
+        return access("v132", F_OK) == 0;
     if (argc == 3 && !strcmp(argv[1], "list") && !strcmp(argv[2], "--json")) {
         if (access("legacy", F_OK) == 0 || access("v121", F_OK) == 0 ||
             getenv("JSON_FAIL") || getenv("COLOR_FAIL"))
@@ -100,7 +102,7 @@ case "$1" in
         # A new client opening the same directory must be blocked here.
         if (exec 8<"$HOME/.local/bin"; flock -n 8); then exit 86; fi
         test -z "$RESTART_FAIL" || exit 87
-        if test -z "$RESTART_STALE"; then rm -f "$HOME/legacy" "$HOME/v121" "$HOME/v130" "$HOME/v131"; fi ;;
+        if test -z "$RESTART_STALE"; then rm -f "$HOME/legacy" "$HOME/v121" "$HOME/v130" "$HOME/v131" "$HOME/v132"; fi ;;
     *) exit 83 ;;
 esac
 """)
@@ -142,6 +144,8 @@ esac
         self.assertEqual(probe(current, MODES_FAIL="1"), "RELAY_READY")
         self.assertEqual(probe(current, STATUS_FAIL="1"), "RELAY_INSTALL")
         for old, state in (
+            ("de4e8b92cb38ed313c4f08cdbf4fc9f81bf5b72144ef4a6941de74636d848ad0", "RELAY_READY"),
+            ("a02d0fe9d680a142fc38fb7920231b84682e190686ee3f914f49a18f82ff524b", "RELAY_READY"),
             ("e0b225a97d32ebd27ece5a8d949f112106e8338a8a78d35c6db9b6218a2c6cc0", "RELAY_READY"),
             ("8d08131f4400be0f30841d0c837681b9c8e163301faf3dc0c3c482fd01513710", "RELAY_READY"),
             ("9b71a88fd0465fd6619938ba697d91b02c6d29445197a28e15332e7141a0378b", "RELAY_SHARED"),
@@ -270,6 +274,19 @@ esac
         self.install(program=upgrade)
         self.assertEqual(self.calls.read_text().splitlines().count("restart "+NAME),2)
         self.assertFalse((self.home / "v131").exists())
+
+    def test_132_daemon_keeps_live_tabs_until_image_frame_upgrade_is_safe(self):
+        self.install()
+        (self.home / "v132").touch()
+        upgraded = self.binary + b"1.3.3"
+        for state in ("attached", "detached"):
+            self.install(program=upgraded, pending=True,
+                         LISTING=f"ID\tPID\tSTATE\tROWS\tCOLS\nbadc0ffe\t52\t{state}\t30\t80\n")
+        self.assertNotIn("restart ", self.calls.read_text())
+        self.install(program=upgraded)
+        self.install(program=upgraded)
+        self.assertFalse((self.home / "v132").exists())
+        self.assertEqual(self.calls.read_text().splitlines().count("restart "+NAME),1)
 
     def test_no_restart_without_positive_idle_check(self):
         self.install()

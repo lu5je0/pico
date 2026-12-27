@@ -1,4 +1,5 @@
 //! Window frame, resize hit areas and drag gestures.
+mod resize;
 mod splits;
 mod tabs;
 
@@ -6,11 +7,13 @@ use super::*;
 
 // The GPUI shader samples out to three standard deviations, not one CSS
 // blur radius. Keep the entire shadow, including its offset, inside the buffer.
+pub(super) const RAIL_LEFT: f32 = if cfg!(target_os = "macos") { 123. } else { 45. };
 const KEY_SIGMA: f32 = 12.;
 const KEY_OFFSET: f32 = 12.;
 pub const SHADOW_MARGIN: f32 = KEY_OFFSET + 3. * KEY_SIGMA;
 pub enum Drag {
     Tab {
+        key: usize,
         origin: f32,
         pos: f32,
         start: usize,
@@ -24,34 +27,78 @@ pub enum Drag {
         at: f32,
     },
 }
-fn edge(pt: Point<Pixels>, sz: Size<Pixels>, margin: f32) -> Option<ResizeEdge> {
-    let range = px(margin + 2.);
-    let left = pt.x < range;
-    let top = pt.y < range;
-    let right = pt.x > sz.width - range;
-    let bottom = pt.y > sz.height - range;
-    match (left, right, top, bottom) {
-        (true, _, true, _) => Some(ResizeEdge::TopLeft),
-        (_, true, true, _) => Some(ResizeEdge::TopRight),
-        (true, _, _, true) => Some(ResizeEdge::BottomLeft),
-        (_, true, _, true) => Some(ResizeEdge::BottomRight),
-        (true, ..) => Some(ResizeEdge::Left),
-        (_, true, ..) => Some(ResizeEdge::Right),
-        (_, _, true, _) => Some(ResizeEdge::Top),
-        (_, _, _, true) => Some(ResizeEdge::Bottom),
-        _ => None,
-    }
-}
 impl Desktop {
+    fn drag_layer(&self, w: &Window, cx: &mut Context<Self>) -> Div {
+        let pos = w.mouse_position();
+        let sz = w.viewport_size();
+        let detached = !self.rail.inside(pos);
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .cursor(CursorStyle::ClosedHand)
+            .on_mouse_move(cx.listener(Self::move_drag))
+            .when(detached, |layer| {
+                layer.child(
+                    div()
+                        .absolute()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .left(px((f32::from(pos.x) - 86.)
+                            .clamp(2., (f32::from(sz.width) - 180.).max(2.))))
+                        .top(px((f32::from(pos.y) - 16.)
+                            .clamp(2., (f32::from(sz.height) - 36.).max(2.))))
+                        .h(px(32.))
+                        .w(px(176.))
+                        .px_3()
+                        .rounded(px(7.))
+                        .bg(rgb(0x515254))
+                        .border_1()
+                        .border_color(rgb(0x848586))
+                        .text_color(rgb(0xeeeeee))
+                        .text_size(px(14.))
+                        .child("↗")
+                        .child(div().truncate().child(self.active().read(cx).title())),
+                )
+            })
+    }
+    fn finish_drag(&mut self, e: &MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else { return };
+        if let Drag::Tab { key, .. } = drag {
+            self.motion.hover = None;
+            if !self.rail.inside(e.position) {
+                self.drop_tab(key, e.position, w, cx);
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn move_drag(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !e.dragging() {
-            self.drag = None;
+            if self.drag.take().is_some() {
+                cx.notify();
+            }
             return;
         }
         match &self.drag {
             Some(Drag::Tab {
-                pos, start, width, ..
+                key,
+                pos,
+                start,
+                width,
+                ..
             }) => {
+                if self.tabs.get(self.tab).map(|t| t.key) != Some(*key) {
+                    self.drag = None;
+                    cx.notify();
+                    return;
+                }
+                if !self.rail.inside(e.position) {
+                    cx.notify();
+                    return;
+                }
                 let new = (*start as i32 + ((f32::from(e.position.x) - pos) / width).round() as i32)
                     .clamp(0, self.tabs.len() as i32 - 1) as usize;
                 if self.tab != new {
@@ -88,7 +135,7 @@ impl Render for Desktop {
         let tiled = w.is_maximized()
             || w.is_fullscreen()
             || matches!(w.window_decorations(),Decorations::Client{tiling,..} if tiling.top||tiling.bottom||tiling.left||tiling.right);
-        let floating = !tiled && self.settings.border;
+        let floating = !cfg!(target_os = "macos") && !tiled && self.settings.border;
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
         let inset = if floating && wayland {
             SHADOW_MARGIN
@@ -159,20 +206,28 @@ impl Render for Desktop {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_move(cx.listener(Self::move_drag))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    if s.drag.take().is_some() {
-                        cx.notify()
-                    }
-                }),
-            )
-            .on_mouse_down(MouseButton::Left, move |e, w, cx| {
-                if !tiled && let Some(side) = edge(e.position, sz, inset) {
-                    w.start_window_resize(side);
-                    cx.stop_propagation()
-                }
-            })
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_drag))
+            // Occluding handles and the temporary drag layer exclude this
+            // root from the hover set. Catch releases there as well.
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_drag))
             .child(surface)
+            .when(
+                !cfg!(target_os = "macos") && !tiled && self.drag.is_none(),
+                |d| d.children(resize::handles(sz, inset)),
+            )
+            .map(|d| match self.drag {
+                // Keep the cursor stable even if a fast drag outruns layout
+                // or crosses another divider. Don't send motion to a PTY.
+                Some(Drag::Tab { .. }) => d.child(self.drag_layer(w, cx)),
+                Some(Drag::Divider { vertical, .. }) => d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .cursor(splits::divider_cursor(vertical))
+                        .on_mouse_move(cx.listener(Self::move_drag)),
+                ),
+                _ => d,
+            })
     }
 }

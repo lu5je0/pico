@@ -4,6 +4,7 @@ mod geometry;
 mod input;
 mod mouse;
 mod render;
+mod transfer;
 mod vt;
 
 use crate::{
@@ -11,10 +12,63 @@ use crate::{
     transport::{Event, Pty, Relay, RemoteSession, Target},
 };
 use gpui::{prelude::*, *};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use vt::{CursorKind, Frame, Terminal};
 
 pub const PAPER: u32 = 0x252525;
+
+// An incomplete synchronized update must not stall a broken terminal forever.
+const HOLD_LIMIT: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct Repaint {
+    requested: bool,
+    deadline: Option<Instant>,
+    timer_running: bool,
+    timed_out: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Presentation {
+    Ready,
+    Waiting,
+    StartTimer,
+}
+
+impl Repaint {
+    fn output(&mut self, held: bool, completed: bool, now: Instant) -> Presentation {
+        // A read may contain the end of one frame and the start of the next.
+        // A completed epoch still needs a paint even when the mode stayed set.
+        if !held || completed {
+            self.deadline = None;
+            self.timed_out = false;
+            return Presentation::Ready;
+        }
+        if self.timed_out {
+            return Presentation::Ready;
+        }
+        self.deadline.get_or_insert(now + HOLD_LIMIT);
+        if std::mem::replace(&mut self.timer_running, true) {
+            Presentation::Waiting
+        } else {
+            Presentation::StartTimer
+        }
+    }
+
+    fn request(&mut self) -> bool {
+        !std::mem::replace(&mut self.requested, true)
+    }
+
+    fn begin_paint(&mut self) {
+        self.requested = false;
+    }
+}
+
 pub enum Notice {
     Focus,
     Changed,
@@ -30,7 +84,10 @@ pub struct Pane {
     pub exit: Option<String>,
     pub pt: f32,
     pub padding: f32,
-    textures: HashMap<(u32, u64), Arc<RenderImage>>,
+    textures: render::Textures,
+    repaint: Repaint,
+    transfer: Option<transfer::TransferCard>,
+    last_title: String,
     vt: Terminal,
     pty: Option<Pty>,
     focus: FocusHandle,
@@ -69,13 +126,14 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.on_release(|p, cx| {
-            for (_, texture) in p.textures.drain() {
-                cx.drop_image(texture, None)
-            }
+            p.textures.release(cx);
         })
         .detach();
         Self {
-            textures: HashMap::new(),
+            textures: render::Textures::default(),
+            repaint: Repaint::default(),
+            transfer: None,
+            last_title: String::new(),
             target,
             profile,
             label,
@@ -105,6 +163,9 @@ impl Pane {
     }
     fn start(&mut self, cx: &mut Context<Self>) {
         self.viewport = None;
+        self.repaint = Repaint::default();
+        self.last_title.clear();
+        self.transfer = None;
         self.generation += 1;
         let generation = self.generation;
         let (tx, rx) = async_channel::bounded(32);
@@ -136,27 +197,36 @@ impl Pane {
         }
         cx.spawn(async move |this, cx| {
             while let Ok(first) = rx.recv().await {
-                let mut batch = vec![first];
-                while batch.len() < 16 {
-                    match rx.try_recv() {
-                        Ok(x) => batch.push(x),
-                        Err(_) => break,
-                    }
-                }
                 if this
                     .update(cx, |p, cx| {
                         if p.generation != generation {
                             return false;
                         }
-                        let title = p.vt.title();
-                        for event in batch {
+                        let epoch = p.vt.sync_epoch();
+                        let mut painted = false;
+                        let mut force = false;
+                        // Drain one bounded burst in wire order without staging a
+                        // second Vec. Keep the main thread available for input.
+                        let until = Instant::now() + Duration::from_millis(3);
+                        let remaining = std::iter::from_fn(|| {
+                            if Instant::now() >= until {
+                                None
+                            } else {
+                                rx.try_recv().ok()
+                            }
+                        });
+                        for event in std::iter::once(first).chain(remaining).take(32) {
                             match event {
                                 Event::Data(data) => {
                                     let reply = p.vt.write(&data);
                                     if !reply.is_empty() && !p.previewing() {
                                         p.raw(&reply);
                                     }
-                                    p.frame = None;
+                                    painted = true;
+                                }
+                                #[cfg(target_os = "linux")]
+                                Event::Browser(image) => {
+                                    painted |= p.is_local() && p.vt.browser_frame(&image);
                                 }
                                 Event::Viewport { cols, rows, owner } => {
                                     // Apply before the following snapshot bytes, even in a hidden tab.
@@ -167,29 +237,37 @@ impl Pane {
                                         if owner && !reply.is_empty() {
                                             p.raw(&reply)
                                         }
-                                        p.frame = None;
+                                        force = true;
                                         p.selection = None;
                                         if changed {
                                             cx.emit(Notice::Changed);
                                         }
                                     }
                                 }
+                                Event::Transfer(event) => p.transfer_event(event, cx),
                                 Event::Persistent(id) => {
                                     p.id = Some(id);
                                     cx.emit(Notice::Changed);
                                 }
                                 Event::Sessions(list) => cx.emit(Notice::Found(list)),
                                 Event::Exit(msg) => {
+                                    p.transfer = None;
+                                    force = true;
                                     p.pty = None;
                                     p.exit = Some(msg);
                                     cx.emit(Notice::Closed);
                                 }
                             }
                         }
-                        if p.profile.is_none() && p.vt.title() != title {
-                            cx.emit(Notice::Changed);
+                        if painted || force {
+                            let held = !force && p.vt.mode(2026);
+                            let complete = epoch != p.vt.sync_epoch();
+                            match p.repaint.output(held, complete, Instant::now()) {
+                                Presentation::Ready => p.publish(cx),
+                                Presentation::StartTimer => p.watch_hold(cx),
+                                Presentation::Waiting => {}
+                            }
                         }
-                        cx.notify();
                         true
                     })
                     .ok()
@@ -198,12 +276,69 @@ impl Pane {
                     break;
                 }
                 if !rx.is_empty() {
-                    Timer::after(Duration::from_millis(1)).await;
+                    // Yield once to the foreground executor without imposing
+                    // a millisecond of latency on every queued image burst.
+                    let mut yielded = false;
+                    std::future::poll_fn(|task| {
+                        if std::mem::replace(&mut yielded, true) {
+                            std::task::Poll::Ready(())
+                        } else {
+                            task.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
                 }
             }
         })
         .detach();
     }
+    fn publish(&mut self, cx: &mut Context<Self>) {
+        // Snapshot lazily, once at the next actual paint. A subsequent PTY
+        // update can replace this frame without another GPUI notification.
+        self.frame = None;
+        if self.profile.is_none() {
+            let title = self.vt.title();
+            if title != self.last_title {
+                self.last_title = title;
+                cx.emit(Notice::Changed);
+            }
+        }
+        if self.repaint.request() {
+            cx.notify();
+        }
+    }
+
+    fn watch_hold(&self, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let mut delay = HOLD_LIMIT;
+            loop {
+                Timer::after(delay).await;
+                // One watchdog follows consecutive frames. A completed frame
+                // needs neither an extra wakeup nor a second redraw.
+                let next = this.update(cx, |p, cx| {
+                    if generation != p.generation {
+                        return None;
+                    }
+                    if let Some(deadline) = p.repaint.deadline.take() {
+                        if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                            p.repaint.deadline = Some(deadline);
+                            return Some(remaining);
+                        }
+                        p.repaint.timed_out = true;
+                        p.publish(cx);
+                    }
+                    p.repaint.timer_running = false;
+                    None
+                });
+                let Ok(Some(remaining)) = next else { break };
+                delay = remaining;
+            }
+        })
+        .detach();
+    }
+
     fn end_request(&self) -> bool {
         matches!(
             self.target,
@@ -242,7 +377,7 @@ impl Pane {
         if self.profile.is_some() {
             return self.label.clone();
         }
-        let title = self.vt.title();
+        let title = &self.last_title;
         if !title.trim().is_empty() {
             return title
                 .chars()
@@ -273,5 +408,27 @@ impl Pane {
         self.viewport
             .map(|(c, r, _)| (c, r))
             .unwrap_or((self.grid.0, self.grid.1))
+    }
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn coalesces_output_without_losing_following_frames() {
+        let mut gate = Repaint::default();
+        let now = Instant::now();
+        assert_eq!(gate.output(true, false, now), Presentation::StartTimer);
+        for _ in 0..38 {
+            assert_eq!(gate.output(true, false, now), Presentation::Waiting);
+        }
+        assert_eq!(gate.output(true, true, now), Presentation::Ready);
+        assert!(gate.request());
+        assert_eq!(gate.output(false, true, now), Presentation::Ready);
+        assert!(!gate.request());
+        gate.begin_paint();
+        assert!(gate.request());
+        assert_eq!(gate.output(true, false, now), Presentation::Waiting);
+        assert_eq!(gate.deadline, Some(now + HOLD_LIMIT));
     }
 }

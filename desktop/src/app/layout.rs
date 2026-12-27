@@ -109,6 +109,7 @@ impl Node {
     }
 }
 
+#[derive(Clone)]
 pub struct Tab {
     pub key: usize,
     pub root: Node,

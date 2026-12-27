@@ -2,7 +2,7 @@
  * byte, a 32-byte lowercase hex session id for A/R/E/J, and native winsize for A/R/J/W.
  * R resumes an existing session only. A creates a session if absent.
  * J appends a fixed-size destination and only creates new SSH sessions.
- * Y probes resize notifications, M probes input mode restoration.
+ * Y probes resize notifications, M input modes, F control-frame boundaries.
  * A/R/J accept an optional trailing byte 1
  * for per-client viewport OSC. Classic clients receive the original stream.
  * After 'K' the server sends terminal output; client packets are D+bytes or W.
@@ -84,7 +84,7 @@ static void stop_session(int p,const char *prefix,size_t len) {
 
 static void request(int p,const char *buf,ssize_t n) {
     if (buf[0]=='U') { askpass_request(p,buf+1,n-1); return; }
-    if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V' || buf[0]=='Y' || buf[0]=='M')) {
+    if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V' || buf[0]=='Y' || buf[0]=='M' || buf[0]=='F')) {
         reply(p,'K'); return;
     }
     if (n==1 && buf[0]=='I') { list_sessions(p,false); return; }

@@ -1,26 +1,32 @@
-//! Passwords are opt-in. Only opaque references are serialized. Secret Service
-//! and SSH receive password bytes on private pipes, never command lines or env.
+//! Passwords are opt-in. Only opaque references are serialized. Use the system
+//! credential store and a private askpass socket, never command lines or env.
+#[cfg(target_os = "linux")]
+use super::linux;
 use super::{
     Relay, SshHost,
-    linux::{self, Terminal, Worker},
+    linux::{Terminal, Worker},
     session_id, ssh,
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    env, fs,
+    env,
     io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::net::{UnixListener, UnixStream},
-    },
+    os::unix::net::{UnixListener, UnixStream},
     path::Path,
     process::Command,
     sync::{LazyLock, Mutex},
     thread,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+use std::{fs, os::fd::AsRawFd};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::{keyring, peer, unlocked, verify_parent};
 
 const ASKPASS_SOCKET: &str = "PAWSSH_ASKPASS_SOCKET_V1";
 
@@ -38,7 +44,7 @@ fn endpoint(host: &SshHost) -> String {
 
 fn reference(host: &SshHost, credential: &str) -> Result<String> {
     // Old references may contain a trailing gateway hash. Keep every byte of
-    // the original reference as part of the Secret Service key.
+    // the original reference as part of the keyring key.
     let (id, suffix) = credential.split_once(':').unwrap_or((credential, ""));
     ensure!(
         id.len() == 32
@@ -55,6 +61,7 @@ fn reference(host: &SshHost, credential: &str) -> Result<String> {
     ))
 }
 
+#[cfg(target_os = "linux")]
 fn keyring(owner: Option<&Worker>, action: &str, record: &str, input: &[u8]) -> Result<Vec<u8>> {
     let mut cmd = Command::new(option_env!("PAWSSH_KEYRING").unwrap_or("secret-tool"));
     cmd.arg(action);
@@ -118,8 +125,7 @@ pub(super) fn lookup(worker: &Worker, host: &SshHost) -> Result<Password> {
     Ok(value)
 }
 
-// Only "search" without --unlock is safe for a background probe. "lookup"
-// may display a keyring-unlock dialog, so reserve it for interactive logins.
+// Background probes never ask the user to unlock a keychain.
 // A rejected password must not be retried on every automatic refresh.
 static RETRY: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
 
@@ -147,6 +153,7 @@ pub(super) fn jump_password(worker: &Worker, host: &SshHost) -> Result<Password>
     unlocked(Some(worker), &key, Instant::now() + Duration::from_secs(2)).context("目标密码不可用")
 }
 
+#[cfg(target_os = "linux")]
 fn unlocked(owner: Option<&Worker>, key: &str, deadline: Instant) -> Option<Password> {
     let mut cmd = Command::new(option_env!("PAWSSH_KEYRING").unwrap_or("secret-tool"));
     cmd.env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C").args([
@@ -161,6 +168,7 @@ fn unlocked(owner: Option<&Worker>, key: &str, deadline: Instant) -> Option<Pass
     parse_search(&response.0)
 }
 
+#[cfg(target_os = "linux")]
 fn parse_search(bytes: &[u8]) -> Option<Password> {
     let mut fields = bytes.split(|&b| b == b'\n');
     let header = fields.next()?;
@@ -184,6 +192,7 @@ pub(super) fn authenticated(host: &SshHost) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn peer(socket: &UnixStream) -> Result<u32> {
     let mut creds = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -208,6 +217,20 @@ fn peer(socket: &UnixStream) -> Result<u32> {
         "认证助手身份不符"
     );
     Ok(credentials.pid as u32)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_parent(pid: u32, ssh_pid: u32) -> Result<()> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    ensure!(
+        status
+            .lines()
+            .find_map(|s| s.strip_prefix("PPid:"))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            == Some(ssh_pid),
+        "认证助手并非由本次 SSH 启动"
+    );
+    Ok(())
 }
 
 /// Called by main() before GPUI initialization. This helper never interprets
@@ -268,16 +291,7 @@ impl Askpass {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        let pid = peer(&stream)?;
-        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
-        ensure!(
-            status
-                .lines()
-                .find_map(|s| s.strip_prefix("PPid:"))
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                == Some(ssh_pid),
-            "认证助手并非由本次 SSH 启动"
-        );
+        verify_parent(peer(&stream)?, ssh_pid)?;
         // Nested ProxyJump clients cannot request the outer password.
         let secret = self.once.take().context("重复的密码请求")?;
         stream.set_write_timeout(Some(Duration::from_millis(250)))?;
@@ -308,6 +322,7 @@ pub(super) fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     #[test]
     fn silent_keyring_read_only_uses_unlocked_values() {
         let unlocked = "[/1]\nlabel = PawSSH SSH password\nsecret =   空 格  \ncreated = date\n";

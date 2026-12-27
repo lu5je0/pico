@@ -8,6 +8,7 @@ if [ -x "$bin" ] && [ -f "$bin" ] && [ ! -L "$bin" ]; then
     # daemon may still be hosting sessions after the binary is replaced.
     case "${digest%% *}" in
         __RELAY_SHA256__) ready=RELAY_READY ;;
+        de4e8b92cb38ed313c4f08cdbf4fc9f81bf5b72144ef4a6941de74636d848ad0|a02d0fe9d680a142fc38fb7920231b84682e190686ee3f914f49a18f82ff524b) ready=RELAY_READY ;;
         e0b225a97d32ebd27ece5a8d949f112106e8338a8a78d35c6db9b6218a2c6cc0|8d08131f4400be0f30841d0c837681b9c8e163301faf3dc0c3c482fd01513710) ready=RELAY_READY ;;
         9b71a88fd0465fd6619938ba697d91b02c6d29445197a28e15332e7141a0378b|709e1e903ce384bd788b71a94141840c9ea717700d07885ca539f49e5ca0dcda) ready=RELAY_SHARED ;;
         9f021ddce0afe51c24350e16e4ffef4aa32f58d495b057e9aeacd5ffcce5c93b|dcce417936acdad0e84548d82084771f462e48e83209da5f0f1bd190f30c74be) ready=RELAY_LEGACY ;;

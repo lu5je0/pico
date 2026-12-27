@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=pico
+GenericName=SSH Terminal
+GenericName[zh_CN]=SSH 终端
+Comment=Open a local shell or SSH session
+Comment[zh_CN]=打开本地终端或 SSH 会话
+Exec=pico
+Icon=io.pico.desktop
+StartupWMClass=io.pico.desktop
+Keywords=shell;ssh;terminal;
+Categories=System;TerminalEmulator;
+Terminal=false

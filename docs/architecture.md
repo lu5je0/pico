@@ -18,7 +18,7 @@
 
 ## 客户端边界
 
-桌面程序的 [main.rs](../desktop/src/main.rs) 负责命令行参数、密码助手和 GPUI 引导。窗口拥有标签和分屏树，每个终端面板独立拥有一个 VT、一条 PTY 连接和一份可绘制画面。窗口只处理菜单和会话动作。网络、凭据请求和子进程读写在后台执行，终端按收到的顺序消费事件。扩展到其他平台时，优先替换 [Linux 进程管理](../desktop/src/transport/linux.rs)、凭据后端和原生库构建目标，复用键位、分屏与终端几何计算。
+桌面程序的 [main.rs](../desktop/src/main.rs) 负责命令行参数、密码助手和 GPUI 引导。窗口拥有标签和分屏树，每个终端面板独立拥有一个 VT、一条 PTY 连接和一份可绘制画面。窗口只处理菜单和会话动作。网络、凭据请求和子进程读写在后台执行，终端按收到的顺序消费事件。扩展到其他平台时，优先替换 [Unix 进程管理](../desktop/src/transport/linux.rs)、凭据后端和原生库构建目标，复用键位、分屏与终端几何计算。
 
 Android 是独立的 Gradle `:android` 模块。运行代码位于 `src/main`，主机回归测试位于 `android/tests`。Java 与 JNI、Rime 的边界及各自构建步骤见 [模块说明](../android/README.md)。桌面和手机只共享协议与不可变资源。两端配置、密钥和会话引用各自独立保存。
 
@@ -31,7 +31,7 @@ Android 是独立的 Gradle `:android` 模块。运行代码位于 `src/main`，
 
 ## 共享资源和发布
 
-[third_party/ghostty](../third_party/ghostty/) 保存同一版本的头文件、许可、重建脚本和静态库。Android 用 ABI 命名的归档，Linux 服务端用 musl 归档，桌面用 GNU 归档。切换依赖时请分别检查三个目标的 ABI。
+[third_party/ghostty](../third_party/ghostty/) 保存同一版本的头文件、许可、重建脚本和静态库。Android 用 ABI 命名的归档，Linux 服务端用 musl 归档，Linux 桌面用 GNU 归档。macOS 从校验过的官方 XCFramework 提取静态库。切换依赖时请分别检查各目标的 ABI。
 
 Android Gradle 将 `android/src/main/assets`、`shared/assets` 和 `server/assets` 合并为一个 assets 根。桌面编译时直接嵌入同一份字体、服务端程序、探测模板及安装单元。修改服务端后先重建并检查两个架构，再编译两端。
 

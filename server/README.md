@@ -1,4 +1,4 @@
-# Relay Server 1.3.2
+# Relay Server 1.3.3
 
 Relay Server 在 Linux 主机上为每个持久会话保留一个伪终端（PTY）和子进程。手机、电脑使用同一台托管主机上的同一 Linux 账号登录 SSH 后，可以查找并加入同一会话。服务本身只监听用户私有的 Unix 套接字，无需开放新的网络端口。
 
@@ -24,10 +24,11 @@ systemctl --user status relay-ssh.service
 "$HOME/.local/bin/relay-server" status
 "$HOME/.local/bin/relay-server" resize-status
 "$HOME/.local/bin/relay-server" modes-status
+"$HOME/.local/bin/relay-server" frames-status
 "$HOME/.local/bin/relay-server" list --json
 ```
 
-`status`、`resize-status` 和 `modes-status` 成功时退出码均为 0，无须解析输出。1.3.0 及以上版本在没有会话时，`list --json` 也应返回 `{"version":1,"sessions":[]}`。如需排查启动问题，运行 `journalctl --user -u relay-ssh.service`。
+`status`、`resize-status`、`modes-status` 和 `frames-status` 成功时退出码均为 0，无须解析输出。1.3.0 及以上版本在没有会话时，`list --json` 也应返回 `{"version":1,"sessions":[]}`。如需排查启动问题，运行 `journalctl --user -u relay-ssh.service`。
 
 | 用途 | 路径 |
 | --- | --- |
@@ -39,7 +40,7 @@ systemctl --user status relay-ssh.service
 
 ## 探测与升级
 
-`version` 只显示磁盘上客户端程序的版本。用户服务仍可能运行着较早的程序。客户端使用 [probe.sh](assets/relay/probe.sh) 校验磁盘文件的 SHA-256，并通过套接字检查运行中的服务。`list --json` 检查共享能力，`resize-status` 确认后台支持按输入端切换尺寸，`modes-status` 确认后台支持恢复鼠标等输入模式。1.3.1 仍可使用共享和视口通知。要启用 1.3.2 的模式恢复，需在旧会话结束后执行安装，使运行中的后台也完成升级。
+`version` 只显示磁盘上客户端程序的版本。用户服务仍可能运行着较早的程序。客户端使用 [probe.sh](assets/relay/probe.sh) 校验磁盘文件的 SHA-256，并通过套接字检查运行中的服务。`list --json` 检查共享能力，`resize-status` 确认后台支持按输入端切换尺寸，`modes-status` 确认后台支持恢复鼠标等输入模式。从 1.3.3 开始，`frames-status` 确认后台能识别跨多次 PTY 读取的控制序列边界。1.3.1 和 1.3.2 仍可使用共享和视口通知。要启用图片分包修复，需在旧会话结束后执行安装，使运行中的后台也完成升级。
 
 | 结果 | 客户端可据此判断 |
 | --- | --- |
@@ -94,6 +95,8 @@ systemctl --user status relay-ssh.service
 
 1.3.2 从 libghostty 的当前状态恢复已经开启的鼠标跟踪及坐标格式、应用方向键（1）、焦点报告（1004）和括号粘贴（2004）。在启用像素鼠标模式的程序中，重新接入后仍会使用 SGR 像素坐标（1016）。如果程序已切回 SGR 字符坐标（1006）或关闭跟踪，重连时会遵循新的状态。服务只生成允许的模式序列，不转发历史查询。带内尺寸报告（2048）启用时会立即产生一次回复，因此只向启用视口通知的客户端恢复该模式，预览端应抑制自动回复。
 
+1.3.3 在完整控制序列之间发送视口通知。Neovim 侧栏等程序通过 Kitty 图形协议分包发送图片时，正常接收端会继续收到完整的数据流。若新设备加入、断线重连或慢端重新同步时恰逢图片包传输，缺少包头的接收端会跳过这段残缺的数据，从下一个完整序列继续显示。重新打开图片预览可以触发完整重绘。
+
 回放只保留约 32 KiB 的近期内容及当前行，单行上限为 4096 字节。超过 512 列或 256 行、格式化失败等情况会退回有限的文本和样式回放，光标及全屏布局可能不完整。图片、文件传输进度、完整滚动历史和未列出的终端模式没有恢复保证。早期版本已经丢弃的颜色和光标状态无法追溯恢复。
 
 ## 命令行
@@ -114,6 +117,7 @@ systemctl --user status relay-ssh.service
 | `relay-server status`、`color-status`、`version` | 分别查看服务是否可达、是否支持彩色回放、磁盘上的程序版本 |
 | `relay-server resize-status` | 以退出码 0 确认后台支持 1.3.1 的尺寸策略和视口通知 |
 | `relay-server modes-status` | 以退出码 0 确认后台支持 1.3.2 的鼠标和键盘输入模式恢复 |
+| `relay-server frames-status` | 以退出码 0 确认后台支持 1.3.3 的图片分包边界处理 |
 | `relay-server serve` | 前台运行守护进程，通常由 systemd 用户服务负责 |
 | `relay-server --help` | 查看参数摘要 |
 
@@ -151,6 +155,6 @@ python3 -I server/tests/test_relay_installation.py
 
 需要保留试编译结果时，用 `bash tools/build-server.sh --output DIR` 指定其他输出目录。无参数运行 `bash tools/build-server.sh` 会更新 `server/assets/relay/relay-server-x86_64` 和 `server/assets/relay/relay-server-aarch64`，用于下一次打包。更新发布程序时应同步检查旧版本摘要和能力探测的兼容性。
 
-原有的 `tools/test_relay_server.py` 和 `tools/test_relay_install.py` 继续作为兼容入口，支持直接运行和 `unittest discover -s tools`。终端测试运行本机架构的程序，使用独立的临时用户目录、运行目录、Unix 套接字和真实 PTY。它覆盖共享输入、三端尺寸切换、预览通知、慢端同步、重连时切换及关闭鼠标模式、跳板参数、元数据、权限和退出行为。安装测试只调用临时模拟的 `systemctl`，不触碰本机用户服务。
+原有的 `tools/test_relay_server.py` 和 `tools/test_relay_install.py` 继续作为兼容入口，支持直接运行和 `unittest discover -s tools`。终端测试运行本机架构的程序，使用独立的临时用户目录、运行目录、Unix 套接字和真实 PTY。它覆盖共享输入、三端尺寸切换、预览通知、慢端同步、Kitty 图形分包和超长控制串、重连时切换及关闭鼠标模式、跳板参数、元数据、权限和退出行为。安装测试只调用临时模拟的 `systemctl`，不触碰本机用户服务。
 
 真实 OpenSSH 回环测试需要 `ssh` 和安装了 `asyncssh` 的 Python 环境。用该环境的 Python 执行同一条终端测试命令即可。测试只在本机回环地址启动临时 SSH 端点，使用临时主机密钥和随机测试密码，核对拒绝指纹、首次确认、密码错误和重连回放。不具备依赖时该项会显示跳过。

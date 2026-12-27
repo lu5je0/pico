@@ -15,6 +15,8 @@ public final class RecoveryTest implements Ssh.Listener {
     private final byte[] pin;
     private final String mode;
     private final CountDownLatch done=new CountDownLatch(1);
+    private JSONObject first;
+    private RelaySessions.RemoteJump remoteJump;
     private byte[] supplied;
     private boolean connected,failed,requested,received,ordinary;
     private final ArrayList<String> preview=new ArrayList<>();
@@ -30,7 +32,10 @@ public final class RecoveryTest implements Ssh.Listener {
     @Override public boolean viewport(){return mode.startsWith("view-");}
     @Override public String prepareRelay(Ssh.Remote remote) throws Exception {
         if(mode.equals("ordinary"))return null;
-        if(resuming())require(RelaySessions.read(remote).find(ID)!=null);
+        if(resuming()){
+            RelaySessions.Entry fresh=RelaySessions.read(remote).find(ID);
+            require(remoteJump==null?fresh!=null:remoteJump.matches(first,fresh));
+        }
         return ID;
     }
     @Override public Ssh.Host targetCredentials(Ssh.Host endpoint){
@@ -64,6 +69,24 @@ public final class RecoveryTest implements Ssh.Listener {
         RelaySessions.Entry direct=result.find("b".repeat(32));
         require(direct.clients==0&&direct.matches(gate,gate)&&!direct.matches(target,gate));
         require(!direct.matches(profile(20,"gateway","other",22,0),gate));
+        // A remote jump can only resume its original PTY on the same first
+        // hop, even if another host returned a matching session identifier.
+        RelaySessions.RemoteJump jump=new RelaySessions.RemoteJump(gate,box);
+        require(jump.matches(gate,box)&&!jump.matches(gate,null)&&!jump.matches(gate,direct));
+        require(!jump.matches(target,box)&&!jump.matches(profile(10,"other","me",22,0),box));
+        require(!jump.matches(profile(10,"gateway","me",23,0),box));
+        require(!jump.matches(profile(10,"gateway","other",22,0),box));
+        try{new RelaySessions.RemoteJump(gate,direct);throw new AssertionError();}
+        catch(IllegalArgumentException expected){}
+        JSONObject updated=new JSONObject().put("id",ID).put("pid",box.pid).put("host",box.host)
+                .put("user",box.user).put("port",box.port).put("clients",0)
+                .put("rows",38).put("cols",125).put("last_activity",100);
+        require(jump.matches(gate,new RelaySessions.Entry(updated)));
+        for(Object[] field:new Object[][]{{"pid",box.pid+1},{"id","a".repeat(31)+"b"},
+                {"host","localhost"},{"user","other"},{"port",22}}){
+            JSONObject changed=new JSONObject(updated.toString()).put((String)field[0],field[1]);
+            require(!jump.matches(gate,new RelaySessions.Entry(changed)));
+        }
         for(String bad:new String[]{"{\"version\":2,\"sessions\":[]}",
                 "{\"version\":1,\"sessions\":[{\"id\":\"bad\"}]}",
                 "{\"version\":1,\"sessions\":[]}trailing"}){
@@ -71,10 +94,16 @@ public final class RecoveryTest implements Ssh.Listener {
             catch(Exception expected){}
         }
     }
-    private void run(Ssh.Host gateway) throws Exception {
+    private void run(Ssh.Host gateway,RelaySessions listing) throws Exception {
         Ssh.Host target=new Ssh.Host(mode.equals("invalid")?"bad;host":"box.local",2222,"dev",null,null,null);
         try(Ssh ssh=new Ssh(this)){
-            if(mode.equals("direct")||mode.equals("view-direct"))ssh.connect(gateway,null,80,24);
+            if(mode.equals("view-resume")){
+                // No target profile. The loopback fixture must still see
+                // just a fresh list and a PTY resume, never a jump or shell.
+                first=profile(10,gateway.host,gateway.user,gateway.port,0);
+                remoteJump=new RelaySessions.RemoteJump(first,listing.find(ID));
+                ssh.connect(gateway,null,80,24);
+            }else if(mode.equals("direct")||mode.equals("view-direct"))ssh.connect(gateway,null,80,24);
             else ssh.connect(target,gateway,80,24);
             require(done.await(10,TimeUnit.SECONDS));
         }
@@ -126,9 +155,10 @@ public final class RecoveryTest implements Ssh.Listener {
             Ssh.inspect(gateway,(h,p,key)->false,RelaySessions::read);
             throw new AssertionError("unknown fingerprint accepted");
         }catch(com.jcraft.jsch.JSchException expected){}
-        routes(Ssh.inspect(gateway,(h,p,key)->Arrays.equals(pin,key),RelaySessions::read));
+        RelaySessions listing=Ssh.inspect(gateway,(h,p,key)->Arrays.equals(pin,key),RelaySessions::read);
+        routes(listing);
         for(String mode:new String[]{"password","rejected","manual","resume","direct","invalid","ordinary","wrong-pin",
                                     "view-resume","view-direct","view-jump"})
-            new RecoveryTest(mode,pin).run(gateway);
+            new RecoveryTest(mode,pin).run(gateway,listing);
     }
 }

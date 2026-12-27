@@ -55,7 +55,6 @@ enum Op {
     Apply,
     Font(f32),
     Padding(f32),
-    Border,
     Resume(String, String),
     Stop(String, String),
     End,

@@ -1,5 +1,7 @@
 mod app;
 mod config;
+#[cfg(target_os = "linux")]
+mod instance;
 mod keys;
 mod terminal;
 mod transport;
@@ -13,25 +15,60 @@ fn main() {
         return;
     }
     let mut args = std::env::args().skip(1);
-    let first = match args.next().as_deref() {
-        None => First::Local(std::env::current_dir().ok()),
-        Some("--connect") => First::Ssh(args.next().expect("--connect 需要服务器名称")),
-        Some("--version" | "-V") => {
-            println!("pico {}", env!("CARGO_PKG_VERSION"));
-            return;
+    let mut separate = false;
+    let mut profile = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--new-instance" => separate = true,
+            "--connect" if profile.is_none() => {
+                profile = args.next().filter(|s| !s.is_empty());
+                if profile.is_none() {
+                    eprintln!("--connect 需要服务器名称");
+                    std::process::exit(2);
+                }
+            }
+            "--version" | "-V" => {
+                println!("pico {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "pico [--new-instance] [--connect NAME] [--version | --help]\n配置目录 {}\n服务器 {}\n会话状态 {}",
+                    config::directory().display(),
+                    config::servers_path().display(),
+                    config::state_path().display()
+                );
+                return;
+            }
+            s => {
+                eprintln!("未知参数 {s}");
+                std::process::exit(2)
+            }
         }
-        Some("--help" | "-h") => {
-            println!(
-                "pico [--connect NAME | --version]\n配置目录 {}",
-                config::directory().display()
-            );
-            return;
-        }
-        Some(s) => {
-            eprintln!("未知参数 {s}");
-            std::process::exit(2)
+    }
+    let cwd = std::env::current_dir().ok();
+    // Finder launches bundles at /, whereas the CLI should keep its cwd.
+    #[cfg(target_os = "macos")]
+    let cwd =
+        cwd.filter(|path| path != std::path::Path::new("/") || std::env::var_os("TERM").is_some());
+    #[cfg(target_os = "linux")]
+    let listener = if separate {
+        None
+    } else {
+        use instance::{Request, Startup};
+        let request = match &profile {
+            Some(name) => Request::Connect(name.clone()),
+            None => Request::Local(cwd.clone()),
+        };
+        match instance::start(request) {
+            Startup::Forwarded => return,
+            Startup::Primary(socket) => Some(socket),
+            Startup::Standalone => None,
         }
     };
+    #[cfg(not(target_os = "linux"))]
+    let _ = separate;
+    let first = profile.map_or(First::Local(cwd), First::Ssh);
     Application::new().with_assets(Icons).run(move |cx| {
         if let Err(e) = cx
             .text_system()
@@ -49,6 +86,29 @@ fn main() {
         })
         .detach();
         open(first, cx);
+        #[cfg(target_os = "linux")]
+        if let Some(listener) = listener
+            && let Ok(requests) = instance::listen(listener)
+        {
+            cx.spawn(async move |cx| {
+                while let Ok(request) = requests.recv().await {
+                    let first = match request {
+                        instance::Request::Local(cwd) => First::Local(cwd),
+                        instance::Request::Connect(name) => First::Ssh(name),
+                    };
+                    if cx
+                        .update(|cx| {
+                            open(first, cx);
+                            cx.activate(true);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.activate(true)
     })
 }

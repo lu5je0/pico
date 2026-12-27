@@ -28,7 +28,7 @@
 
 enum { SLOTS=24, PEERS=48, IDLEN=32, PREFIX=8, BLOCK=16384, KEEP=32768, LINE=4096,
        LIST_SIZE=(SLOTS+1)*768, DETACHED=3, MAX_CLIENTS=16,
-       OUTPUT=256*1024, DRAINING=-2,
+       OUTPUT=256*1024, VIEW_NOTICE=64, DRAINING=-2,
        SECRET_MAX=4096, PREPARE_TTL=60000 };
 
 /* Only these three public fields follow the winsize in a J request.
@@ -69,6 +69,7 @@ struct peer {
     uint64_t focus;
     unsigned head, queued;
     bool behind, viewport;
+    bool skip_tail, pending_view;
 };
 struct session {
     char id[IDLEN];

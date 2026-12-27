@@ -197,12 +197,6 @@ impl Desktop {
                     Padding(1.),
                 ));
                 rows.push(Item::new("down", "减少终端边距", "−1 px", Padding(-1.)));
-                rows.push(Item::new(
-                    "settings",
-                    "圆角边框和阴影",
-                    mark(self.settings.border),
-                    Border,
-                ));
             }
             Layer::Keys => {
                 rows.push(Item::new("plus", "新增快捷键", "", Binding(String::new())));

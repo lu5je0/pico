@@ -18,7 +18,8 @@ wait_ready() {
 current_ready() {
     "$bin" list --json >/dev/null 2>&1 &&
         "$bin" resize-status >/dev/null 2>&1 &&
-        "$bin" modes-status >/dev/null 2>&1
+        "$bin" modes-status >/dev/null 2>&1 &&
+        "$bin" frames-status >/dev/null 2>&1
 }
 idle() {
     # Preserve the trailing newline with a sentinel. Empty, truncated or

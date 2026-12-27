@@ -43,6 +43,7 @@ typedef struct {
     GhosttyRenderStateRowCells cells;
     GhosttyRenderStateImageIterator images;
     unsigned images_left;
+    uint64_t sync_epoch;
     GhosttySizeReportSize size;
     RenderCell *cache;
     size_t count;
@@ -108,6 +109,17 @@ static void write_pty(GhosttyTerminal t, void *userdata, const uint8_t *bytes, s
     }
     memcpy(v->reply + v->reply_len, bytes, len);
     v->reply_len = total;
+}
+
+// Batches can end one synchronized frame and start the next. Count
+// completed holds even when mode 2026 looks unchanged across a write.
+static void render_hold(GhosttyTerminal t, void *userdata, bool held) {
+    (void)t;
+    if (!held) ((PawVt *)userdata)->sync_epoch++;
+}
+
+uint64_t paw_vt_sync_epoch(const PawVt *v) {
+    return v->sync_epoch;
 }
 
 static bool report_size(GhosttyTerminal t, void *userdata, GhosttySizeReportSize *size) {
@@ -189,6 +201,7 @@ static bool configure(PawVt *v) {
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY, &apc_budget) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &image_budget) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_USERDATA, v) == GHOSTTY_SUCCESS &&
+           ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, (const void *)render_hold) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)write_pty) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_SIZE, (const void *)report_size) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, (const void *)report_dark) == GHOSTTY_SUCCESS &&
@@ -466,3 +479,7 @@ bool paw_vt_copy_bgra(PawVt *v, const ImageInfo *i, uint8_t *restrict dst,
     *opaque = alpha == 255;
     return true;
 }
+
+#ifdef __linux__
+#include "browser.inc"
+#endif

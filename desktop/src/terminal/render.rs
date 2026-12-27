@@ -1,6 +1,84 @@
 //! Reconcile physical size and remote viewport before painting each frame.
 use super::geometry::{centered_origin, preview_scale};
 use super::*;
+use std::sync::Weak;
+
+/// Retain exactly the distinct atlas entries painted by the previous snapshot.
+/// A moved placement shares its RenderImage and never needs a second upload.
+#[derive(Default)]
+pub(super) struct Textures {
+    last: Option<Weak<[vt::Placement]>>,
+    live: HashMap<ImageId, (Arc<RenderImage>, bool)>,
+    mark: bool,
+}
+
+impl Textures {
+    fn sync(&mut self, images: &Arc<[vt::Placement]>, mut release: impl FnMut(Arc<RenderImage>)) {
+        if images.is_empty() && self.live.is_empty() {
+            return;
+        }
+        let now = Arc::downgrade(images);
+        if self.last.as_ref().is_some_and(|last| last.ptr_eq(&now)) {
+            return;
+        }
+        self.last = Some(now);
+        self.mark = !self.mark;
+        for placement in images.iter() {
+            let image = &placement.texture;
+            self.live
+                .entry(image.id)
+                .or_insert_with(|| (image.clone(), self.mark))
+                .1 = self.mark;
+        }
+        self.live.retain(|_, (image, mark)| {
+            if *mark == self.mark {
+                return true;
+            }
+            release(image.clone());
+            false
+        });
+    }
+
+    pub(super) fn release(&mut self, cx: &mut App) {
+        for (_, (texture, _)) in self.live.drain() {
+            cx.drop_image(texture, None);
+        }
+    }
+}
+
+fn draw_image(
+    window: &mut Window,
+    image: &vt::Placement,
+    origin: Point<Pixels>,
+    zoom: f32,
+) -> bool {
+    let corner = origin + point(px(image.x as f32 / zoom), px(image.y as f32 / zoom));
+    let size = size(
+        px(image.width as f32 / zoom),
+        px(image.height as f32 / zoom),
+    );
+    window
+        .paint_image(
+            Bounds::new(corner, size),
+            Corners::default(),
+            image.texture.clone(),
+            0,
+            false,
+        )
+        .is_ok()
+}
+
+/// A full-size opaque foreground image can replace all glyphs and the cursor.
+/// Do not use this shortcut for translucent images, cropped pages, background
+/// placements or mixed layers: all three Kitty z ranges must compose normally.
+fn covers_terminal(img: &vt::Placement, width: u32, height: u32) -> bool {
+    img.z >= 0
+        && img.opaque
+        && img.x == 0
+        && img.y == 0
+        && img.width >= width
+        && img.height >= height
+}
 
 impl Pane {
     pub fn invalidate_grid(&mut self, cx: &mut Context<Self>) {
@@ -9,6 +87,7 @@ impl Pane {
         cx.notify();
     }
     fn paint(&mut self, area: Bounds<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
+        self.repaint.begin_paint();
         let zoom = w.scale_factor().max(1.);
         let snap = |n: f32| (n * zoom).round() / zoom;
         let fs = self.pt * 96. / 72.;
@@ -97,51 +176,17 @@ impl Pane {
         let focused = self.focus.is_focused(w) && w.is_window_active();
         let frame = self.frame.get_or_insert_with(|| self.vt.frame());
         let cursor = frame.cursor_span(focused, !self.preedit.is_empty());
-        if !self.textures.is_empty() {
-            let current = frame
-                .images
-                .iter()
-                .map(|i| (i.id, i.number))
-                .collect::<std::collections::HashSet<_>>();
-            self.textures.retain(|key, texture| {
-                if current.contains(key) {
-                    true
-                } else {
-                    cx.drop_image(texture.clone(), Some(w));
-                    false
-                }
-            });
-        }
-        let mut images = |window: &mut Window, lo: i32, hi: i32| {
-            for img in &frame.images {
-                if img.z < lo || img.z > hi {
-                    continue;
-                }
-                let key = (img.id, img.number);
-                if let std::collections::hash_map::Entry::Vacant(slot) = self.textures.entry(key) {
-                    let mut pixels = img.rgba.to_vec();
-                    for px in pixels.chunks_exact_mut(4) {
-                        px.swap(0, 2);
-                    }
-                    let Some(buf) =
-                        image::RgbaImage::from_raw(img.image_width, img.image_height, pixels)
-                    else {
-                        continue;
-                    };
-                    slot.insert(Arc::new(RenderImage::new([image::Frame::new(buf)])));
-                }
-                let origin = area.origin + point(px(img.x as f32 / zoom), px(img.y as f32 / zoom));
-                let size = size(px(img.width as f32 / zoom), px(img.height as f32 / zoom));
-                let _ = window.paint_image(
-                    Bounds::new(origin, size),
-                    Corners::default(),
-                    self.textures[&key].clone(),
-                    0,
-                    false,
-                );
+        self.textures
+            .sync(&frame.images, |image| cx.drop_image(image, Some(w)));
+        let images = |window: &mut Window, lo: i32, hi: i32| {
+            for img in frame.images.iter().filter(|img| (lo..=hi).contains(&img.z)) {
+                draw_image(window, img, area.origin, zoom);
             }
         };
-        images(w, i32::MIN, -1073741825);
+        let grid_width = u32::from(frame.cols) * u32::from(self.grid.2);
+        let grid_height = u32::from(frame.rows) * u32::from(self.grid.3);
+        let covered = matches!(frame.images.as_ref(),[img] if covers_terminal(img,grid_width,grid_height)
+            && draw_image(w,img,area.origin,zoom));
         let sel = self.selection.map(|(a, b)| a.min(b)..=a.max(b));
         let pos = |x: usize, y: usize| {
             point(
@@ -152,55 +197,6 @@ impl Pane {
         let rect =
             |x: usize, y: usize, n: usize| Bounds::new(pos(x, y), size(px(cw * n as f32), px(ch)));
         let base = font(FONT);
-        let mut bold = base.clone();
-        // GPUI's rasterizer gives weight 700 a darker stem than Kitty.
-        // Only adjust SGR 1, leaving normal text and cell metrics unchanged.
-        bold.weight = FontWeight::SEMIBOLD;
-        let mut italic = base.clone();
-        italic.style = FontStyle::Italic;
-        let mut bi = bold.clone();
-        bi.style = FontStyle::Italic;
-        let fonts = [base, bold, italic, bi];
-        let cols = frame.cols as usize;
-        for (row, cells) in frame.cells.chunks(cols).enumerate() {
-            let mut x = 0;
-            while x < cols {
-                let chosen = |idx: usize| {
-                    sel.as_ref()
-                        .is_some_and(|s| s.contains(&(row * cols + idx)))
-                };
-                let bg = |idx: usize| if chosen(idx) { 0x413e3d } else { cells[idx].bg };
-                let color = bg(x);
-                let mut end = x + 1;
-                while end < cols && bg(end) == color {
-                    end += 1
-                }
-                if color != PAPER {
-                    w.paint_quad(fill(rect(x, row, end - x), rgb(color)))
-                }
-                x = end;
-            }
-        }
-        images(w, -1073741824, -1);
-        if let Some(span) = cursor {
-            let mut r = rect(span.x, span.y, span.cols);
-            match span.kind {
-                CursorKind::Preedit => {}
-                CursorKind::Outline => {
-                    w.paint_quad(outline(r, rgb(0x928374), BorderStyle::Solid));
-                }
-                kind => {
-                    if kind == CursorKind::Beam {
-                        r.size.width = px(cw.min(1.8));
-                    } else if kind == CursorKind::Underline {
-                        let thickness = ch.min(2.);
-                        r.origin.y += px(ch - thickness);
-                        r.size.height = px(thickness);
-                    }
-                    w.paint_quad(fill(r, rgb(0xecdbb2)));
-                }
-            }
-        }
         // Avoid publishing a transient (0,0) while a TUI hides the cursor to redraw.
         if let Some((x, y)) = frame.ime_cell() {
             let next = rect(x, y, 1);
@@ -210,108 +206,161 @@ impl Pane {
             self.ime = next;
         }
         self.ime_focused = focused;
-        for (y, cells) in frame.cells.chunks(cols).enumerate() {
-            let mut x = 0;
-            while x < cols {
-                let c = &cells[x];
-                if c.flags & 16 != 0 || c.text.is_empty() {
-                    x += 1;
-                    continue;
-                }
-                let start = x;
-                let style = |j: usize| {
-                    let cell = &cells[j];
-                    let fg = if cursor.is_some_and(|span| span.inverts(j, y)) {
-                        0x191919
-                    } else if sel.as_ref().is_some_and(|s| s.contains(&(y * cols + j))) {
-                        0xc1c1c1
-                    } else {
-                        cell.fg
+        if !covered {
+            images(w, i32::MIN, -1073741825);
+            let mut bold = base.clone();
+            // GPUI's rasterizer gives weight 700 a darker stem than Kitty.
+            // Only adjust SGR 1, leaving normal text and cell metrics unchanged.
+            bold.weight = FontWeight::SEMIBOLD;
+            let mut italic = base.clone();
+            italic.style = FontStyle::Italic;
+            let mut bi = bold.clone();
+            bi.style = FontStyle::Italic;
+            let fonts = [base.clone(), bold, italic, bi];
+            let cols = frame.cols as usize;
+            for (row, cells) in frame.cells.chunks(cols).enumerate() {
+                let mut x = 0;
+                while x < cols {
+                    let chosen = |idx: usize| {
+                        sel.as_ref()
+                            .is_some_and(|s| s.contains(&(row * cols + idx)))
                     };
-                    (fg, cell.flags)
-                };
-                let (fg, flags) = style(x);
-                x += 1;
-                // Shape ASCII runs together. Wide glyphs always start on the VT cell boundary.
-                if c.text.is_ascii() {
-                    while x < cols && cells[x].flags == flags && cells[x].text.is_ascii() {
-                        x += 1
+                    let bg = |idx: usize| if chosen(idx) { 0x413e3d } else { cells[idx].bg };
+                    let color = bg(x);
+                    let mut end = x + 1;
+                    while end < cols && bg(end) == color {
+                        end += 1
                     }
-                    while x > start + 1 && cells[x - 1].text.is_empty() {
-                        x -= 1
+                    if color != PAPER {
+                        w.paint_quad(fill(rect(x, row, end - x), rgb(color)))
+                    }
+                    x = end;
+                }
+            }
+            images(w, -1073741824, -1);
+            if let Some(span) = cursor {
+                let mut r = rect(span.x, span.y, span.cols);
+                match span.kind {
+                    CursorKind::Preedit => {}
+                    CursorKind::Outline => {
+                        w.paint_quad(outline(r, rgb(0x928374), BorderStyle::Solid));
+                    }
+                    kind => {
+                        if kind == CursorKind::Beam {
+                            r.size.width = px(cw.min(1.8));
+                        } else if kind == CursorKind::Underline {
+                            let thickness = ch.min(2.);
+                            r.origin.y += px(ch - thickness);
+                            r.size.height = px(thickness);
+                        }
+                        w.paint_quad(fill(r, rgb(0xecdbb2)));
                     }
                 }
-                let text = if x == start + 1 {
-                    c.text.clone()
-                } else {
-                    let mut s = String::with_capacity(x - start);
-                    for z in &cells[start..x] {
-                        if z.text.is_empty() {
-                            s.push(' ')
+            }
+            for (y, cells) in frame.cells.chunks(cols).enumerate() {
+                let mut x = 0;
+                while x < cols {
+                    let c = &cells[x];
+                    if c.flags & 16 != 0 || c.text.is_empty() {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    let style = |j: usize| {
+                        let cell = &cells[j];
+                        let fg = if cursor.is_some_and(|span| span.inverts(j, y)) {
+                            0x191919
+                        } else if sel.as_ref().is_some_and(|s| s.contains(&(y * cols + j))) {
+                            0xc1c1c1
                         } else {
-                            s.push_str(&z.text)
+                            cell.fg
+                        };
+                        (fg, cell.flags)
+                    };
+                    let (fg, flags) = style(x);
+                    x += 1;
+                    // Shape ASCII runs together. Wide glyphs always start on the VT cell boundary.
+                    if c.text.is_ascii() {
+                        while x < cols && cells[x].flags == flags && cells[x].text.is_ascii() {
+                            x += 1
+                        }
+                        while x > start + 1 && cells[x - 1].text.is_empty() {
+                            x -= 1
                         }
                     }
-                    s
-                };
-                let ascii = text.is_ascii();
-                let run = TextRun {
-                    len: text.len(),
-                    font: fonts[(flags & 3) as usize].clone(),
-                    color: rgb(if ascii { 0xffffff } else { fg }).into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = w
-                    .text_system()
-                    .shape_line(text.into(), px(fs), &[run], None);
-                if ascii {
-                    // Layout does not depend on cursor/selection/ANSI colors.
-                    // Byte indices are cell offsets for this ASCII-only run.
-                    let baseline = (px(ch) + line.ascent - line.descent) * 0.5;
-                    for shaped in &line.runs {
-                        for glyph in &shaped.glyphs {
-                            let col = start + glyph.index;
-                            if col >= x || cells[col].text.is_empty() || cells[col].text == " " {
-                                continue;
+                    let text = if x == start + 1 {
+                        c.text.clone()
+                    } else {
+                        let mut s = String::with_capacity(x - start);
+                        for z in &cells[start..x] {
+                            if z.text.is_empty() {
+                                s.push(' ')
+                            } else {
+                                s.push_str(&z.text)
                             }
-                            let mut origin = pos(col, y);
-                            origin.x = px(snap(origin.x.into()));
-                            origin.y += baseline;
-                            let _ = w.paint_glyph(
-                                origin,
-                                shaped.font_id,
-                                glyph.id,
-                                px(fs),
-                                rgb(style(col).0).into(),
-                            );
                         }
+                        s
+                    };
+                    let ascii = text.is_ascii();
+                    let run = TextRun {
+                        len: text.len(),
+                        font: fonts[(flags & 3) as usize].clone(),
+                        color: rgb(if ascii { 0xffffff } else { fg }).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = w
+                        .text_system()
+                        .shape_line(text.into(), px(fs), &[run], None);
+                    if ascii {
+                        // Layout does not depend on cursor/selection/ANSI colors.
+                        // Byte indices are cell offsets for this ASCII-only run.
+                        let baseline = (px(ch) + line.ascent - line.descent) * 0.5;
+                        for shaped in &line.runs {
+                            for glyph in &shaped.glyphs {
+                                let col = start + glyph.index;
+                                if col >= x || cells[col].text.is_empty() || cells[col].text == " "
+                                {
+                                    continue;
+                                }
+                                let mut origin = pos(col, y);
+                                origin.x = px(snap(origin.x.into()));
+                                origin.y += baseline;
+                                let _ = w.paint_glyph(
+                                    origin,
+                                    shaped.font_id,
+                                    glyph.id,
+                                    px(fs),
+                                    rgb(style(col).0).into(),
+                                );
+                            }
+                        }
+                    } else {
+                        let _ = line.paint(pos(start, y), px(ch), w, cx);
                     }
-                } else {
-                    let _ = line.paint(pos(start, y), px(ch), w, cx);
-                }
-                for offset in [
-                    if flags & 4 != 0 { ch - 2. } else { -1. },
-                    if flags & 8 != 0 { ch * 0.54 } else { -1. },
-                ] {
-                    if offset >= 0. {
-                        let span = (x - start).max(c.glyph_width()).min(cols - start);
-                        for col in start..start + span {
-                            let mut r = rect(col, y, 1);
-                            r.origin.y += px(offset);
-                            r.size.height = px(1.);
-                            w.paint_quad(fill(r, rgb(style(col).0)));
+                    for offset in [
+                        if flags & 4 != 0 { ch - 2. } else { -1. },
+                        if flags & 8 != 0 { ch * 0.54 } else { -1. },
+                    ] {
+                        if offset >= 0. {
+                            let span = (x - start).max(c.glyph_width()).min(cols - start);
+                            for col in start..start + span {
+                                let mut r = rect(col, y, 1);
+                                r.origin.y += px(offset);
+                                r.size.height = px(1.);
+                                w.paint_quad(fill(r, rgb(style(col).0)));
+                            }
                         }
                     }
                 }
             }
+            images(w, 0, i32::MAX);
         }
-        images(w, 0, i32::MAX);
         if !self.preedit.is_empty() {
             let run = TextRun {
                 len: self.preedit.len(),
-                font: fonts[0].clone(),
+                font: base,
                 color: rgb(PAPER).into(),
                 background_color: None,
                 underline: None,
@@ -366,6 +415,7 @@ impl Render for Pane {
                 )
                 .size_full(),
             )
+            .when_some(self.transfer_card(cx), |node, card| node.child(card))
             .when_some(self.exit.clone(), |node, reason| {
                 node.child(
                     div()
@@ -385,5 +435,63 @@ impl Render for Pane {
                         }),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image() -> vt::Placement {
+        let pixels = image::RgbaImage::new(1, 1);
+        let texture = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
+        vt::Placement {
+            id: 7,
+            number: texture.id.0 as u64,
+            texture,
+            x: 0,
+            y: 0,
+            width: 1080,
+            height: 1107,
+            image_width: 1,
+            image_height: 1,
+            opaque: true,
+            z: 0,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_an_opaque_cover_can_skip_text() {
+        let mut img = image();
+        assert!(covers_terminal(&img, 1080, 1107));
+        assert!(!covers_terminal(&img, 1081, 1107));
+        assert!(!covers_terminal(&img, 1080, 1108));
+        img.z = -1;
+        assert!(!covers_terminal(&img, 1080, 1107));
+        img.z = 0;
+        img.opaque = false;
+        assert!(!covers_terminal(&img, 1080, 1107));
+        img.opaque = true;
+        img.y = 1;
+        assert!(!covers_terminal(&img, 1080, 1107));
+    }
+
+    #[::core::prelude::v1::test]
+    fn moving_or_repeating_a_placement_keeps_one_texture() {
+        let mut textures = Textures::default();
+        let first = image();
+        let mut moved = first.clone();
+        moved.y = 9;
+        let items: Arc<[vt::Placement]> = vec![first.clone(), moved.clone()].into();
+        let mut dropped = Vec::new();
+        let mut release = |img: Arc<RenderImage>| dropped.push(img.id);
+        textures.sync(&items, &mut release);
+        textures.sync(&items, &mut release);
+        textures.sync(&vec![moved].into(), &mut release);
+        assert_eq!(textures.live.len(), 1);
+        let next = image();
+        textures.sync(&vec![next.clone()].into(), &mut release);
+        textures.sync(&Arc::default(), &mut release);
+        assert_eq!(dropped, [first.texture.id, next.texture.id]);
     }
 }

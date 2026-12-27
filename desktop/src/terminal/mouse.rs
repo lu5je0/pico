@@ -139,6 +139,19 @@ impl Pane {
             }
             return;
         }
+        // A discrete wheel detent is one terminal mouse button event. GPUI
+        // already expands it to multiple text lines for the local scrollback.
+        let d = if self.tracks_mouse()
+            && !e.modifiers.shift
+            && matches!(e.delta, ScrollDelta::Lines(_))
+        {
+            if d == 0. {
+                return;
+            }
+            d.signum()
+        } else {
+            d
+        };
         self.wheel += d;
         let n = self.wheel.trunc() as i32;
         self.wheel -= n as f32;

@@ -105,8 +105,18 @@ static void save_line(struct history *h) {
     h->len=0; h->overflow=false;
 }
 
-static void remember(struct history *h,const unsigned char *data,size_t n) {
+static bool incomplete(const struct history *h) {
+    return h->skip!=TEXT || (h->utf && !h->overflow);
+}
+
+/* PTY reads have no framing. A viewer which missed the start of an escape
+ * sequence must wait until that sequence ends before consuming live output.
+ * Report the first safe splice point using the same parser as the history;
+ * never buffer image data, even if an APC is arbitrarily long. */
+static size_t remember(struct history *h,const unsigned char *data,size_t n) {
+    size_t boundary=incomplete(h)?n:0;
     for (size_t i=0;i<n;i++) {
+        if (boundary==n && !incomplete(h)) boundary=i;
         unsigned char c=data[i];
         if (h->skip==STRING || h->skip==ST) {
             if (c==7 || c==24 || c==26 || (h->skip==ST && c=='\\')) h->skip=TEXT;
@@ -147,6 +157,7 @@ static void remember(struct history *h,const unsigned char *data,size_t n) {
         }
         h->line[h->len++]=(char)c;
     }
+    return boundary;
 }
 
 static void write_history(int p,struct history *h) {
@@ -267,14 +278,19 @@ static void queue_bytes(int p,const unsigned char *data,unsigned len) {
 
 static void viewport(const struct session *s,int p) {
     if (!peers[p].viewport) return;
-    char message[64];
+    char message[VIEW_NOTICE];
     int n=snprintf(message,sizeof(message),"\033]777;PawSSH;size;%u;%u;%d\007",
                    (unsigned)s->size.ws_col,(unsigned)s->size.ws_row,s->owner==p);
     if (n>0 && (size_t)n<sizeof(message)) queue_bytes(p,(const unsigned char*)message,(unsigned)n);
 }
 
 static void update_views(const struct session *s) {
-    for (int p=0;p<PEERS;p++) if (peers[p].slot==s-sessions) viewport(s,p);
+    for (int p=0;p<PEERS;p++) if (peers[p].slot==s-sessions && peers[p].viewport) {
+        // Never splice our OSC inside a live Kitty APC, CSI or string. Fold
+        // repeated resizes into the latest size until the stream is aligned.
+        if (incomplete(&s->history)) peers[p].pending_view=true;
+        else viewport(s,p);
+    }
 }
 
 static void replay(struct session *s,int p,bool reset) {
@@ -284,6 +300,8 @@ static void replay(struct session *s,int p,bool reset) {
     c->head=0;
     c->behind=false;
     c->queued=0;
+    c->skip_tail=incomplete(&s->history);
+    c->pending_view=false;
     viewport(s,p);
     if (reset) queue_bytes(p,(const unsigned char*)clear,sizeof(clear)-1);
     unsigned prefix=c->queued;

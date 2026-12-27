@@ -157,12 +157,12 @@ impl Desktop {
                 self.reload(cx)?;
                 self.popup(Layer::Keys, w, cx)
             }
-            Font(_) | Padding(_) | Border => {
+            Font(_) | Padding(_) => {
                 let mut s = Settings::load()?;
                 match op {
                     Font(d) => s.font_size = (s.font_size + d).clamp(6., 40.),
                     Padding(d) => s.padding = (s.padding + d).clamp(0., 32.),
-                    _ => s.border = !s.border,
+                    _ => unreachable!(),
                 }
                 s.save()?;
                 self.settings = s;

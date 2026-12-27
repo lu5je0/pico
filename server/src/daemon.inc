@@ -65,14 +65,31 @@ static void peer_event(int p,short events) {
 static bool can_read(int slot) {
     bool connected=false;
     for (int p=0;p<PEERS;p++) if (peers[p].slot==slot) {
-        if (!peers[p].behind && peers[p].queued<=OUTPUT-BLOCK) return true;
+        if (!peers[p].behind && peers[p].queued<=OUTPUT-BLOCK-VIEW_NOTICE) return true;
         connected=true;
     }
     return !connected;
 }
 
-static void broadcast(int slot,const unsigned char *data,unsigned len) {
-    for (int p=0;p<PEERS;p++) if (peers[p].slot==slot) queue_bytes(p,data,len);
+static void broadcast(struct session *s,const unsigned char *data,unsigned len,unsigned boundary) {
+    for (int p=0;p<PEERS;p++) {
+        struct peer *c=&peers[p];
+        if (c->slot!=s-sessions || c->behind) continue;
+        if (!c->skip_tail && !c->pending_view) {
+            queue_bytes(p,data,len);
+            continue;
+        }
+        // Existing readers receive the complete packet. A fresh snapshot
+        // has no APC introducer, so only that peer discards the orphan tail.
+        if (!c->skip_tail && boundary) queue_bytes(p,data,boundary);
+        if (boundary==len && incomplete(&s->history)) continue;
+        c->skip_tail=false;
+        if (c->pending_view) {
+            c->pending_view=false;
+            viewport(s,p);
+        }
+        if (boundary<len) queue_bytes(p,data+boundary,len-boundary);
+    }
 }
 
 static void pty_event(struct session *s,short events) {
@@ -88,9 +105,9 @@ static void pty_event(struct session *s,short events) {
         ssize_t n=read(s->fd,data,sizeof(data));
         if (n>0) {
             if (s->vt) ghostty_terminal_vt_write(s->vt,data,(size_t)n);
-            remember(&s->history,data,n);
+            unsigned boundary=(unsigned)remember(&s->history,data,n);
             s->activity=time(NULL);
-            broadcast(s-sessions,data,(unsigned)n);
+            broadcast(s,data,(unsigned)n,boundary);
         } else if (n==0 || !retry()) {
             // A child may exit just after its last write. Drain pending output
             // independently before closing, without keeping the PTY slot busy.

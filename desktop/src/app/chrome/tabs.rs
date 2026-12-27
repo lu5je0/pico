@@ -28,7 +28,11 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let count = self.tabs.len();
-        let space = (width - 45. - PLUS_WIDTH - 98.).max(70.);
+        let space = (width
+            - super::RAIL_LEFT
+            - PLUS_WIDTH
+            - if cfg!(target_os = "macos") { 12. } else { 98. })
+        .max(70.);
         let capacity = (((space + GAP) / (70. + GAP)).floor() as usize)
             .max(1)
             .min(count);
@@ -40,6 +44,8 @@ impl Desktop {
             self.tab_start = self.tab + 1 - capacity
         }
         self.tab_start = self.tab_start.min(count - capacity);
+        self.rail
+            .update(w.viewport_size(), width, tw + GAP, self.tab_start, capacity);
         let bg = if w.is_window_active() {
             0x393a39
         } else {
@@ -51,7 +57,8 @@ impl Desktop {
             .flex_shrink_0()
             .w_full()
             .h(px(33.))
-            .px(px(5.))
+            .pl(px(super::RAIL_LEFT - 40.))
+            .pr(px(5.))
             .items_center()
             .bg(rgb(bg))
             .text_size(px(14.))
@@ -105,7 +112,8 @@ impl Desktop {
             .collect();
         let drag = match self.drag {
             Some(Drag::Tab { origin, pos, .. })
-                if (f32::from(w.mouse_position().x) - pos).abs() >= 4. =>
+                if self.rail.inside(w.mouse_position())
+                    && (f32::from(w.mouse_position().x) - pos).abs() >= 4. =>
             {
                 Some((
                     self.tabs[self.tab].key,
@@ -173,6 +181,7 @@ impl Desktop {
                         cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                             s.switch(i, w, cx);
                             s.drag = Some(Drag::Tab {
+                                key,
                                 origin: x,
                                 pos: f32::from(e.position.x),
                                 start: i,
@@ -283,6 +292,9 @@ impl Desktop {
                     .child("Ctrl+B"),
             )
         });
+        if cfg!(target_os = "macos") {
+            return bar;
+        }
         for (i, name) in ["minimize", "maximize", "close"].iter().enumerate() {
             bar = bar.child(
                 div()

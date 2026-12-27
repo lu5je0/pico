@@ -1,0 +1,107 @@
+name: Desktop packages
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/desktop.yml'
+      - 'desktop/**'
+      - 'branding/**'
+      - 'server/assets/relay/**'
+      - 'shared/assets/**'
+      - 'third_party/ghostty/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: ${{ matrix.artifact }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            artifact: pico-macos-aarch64
+            archive: pico-macos-aarch64.zip
+          - runner: ubuntu-24.04
+            arch: x86_64
+            artifact: pico-linux-x86_64
+            archive: pico-linux-x86_64.tar.gz
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '4'
+      RUSTUP_TOOLCHAIN: stable
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Check native runner and install Rust
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc -Vv
+
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential pkg-config file desktop-file-utils \
+            libfontconfig1-dev libfreetype6-dev libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libssl-dev libclang-dev
+
+      - name: Build from the locked desktop manifest
+        run: bash desktop/build.sh
+
+      - name: Package the native binary
+        run: bash desktop/package.sh
+
+      - name: Verify Linux archive and user installation
+        if: runner.os == 'Linux'
+        working-directory: dist
+        run: |
+          sha256sum -c "${{ matrix.archive }}.sha256"
+          tar -xzf "${{ matrix.archive }}"
+          cd "${{ matrix.artifact }}"
+          desktop-file-validate share/applications/io.pico.desktop.desktop
+          test -s share/icons/hicolor/scalable/apps/io.pico.desktop.svg
+          export HOME="$RUNNER_TEMP/pico test"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          ./install.sh
+          "$HOME/.local/bin/pico" --version
+          desktop-file-validate "$XDG_DATA_HOME/applications/io.pico.desktop.desktop"
+
+      - name: Check macOS archive
+        if: runner.os == 'macOS'
+        working-directory: dist
+        run: shasum -a 256 -c "${{ matrix.archive }}.sha256"
+
+      # Keep pull requests read-only. No release, external deployment or
+      # long-lived credentials are required to retrieve these two files.
+      - name: Upload archive and checksum
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/${{ matrix.archive }}
+            dist/${{ matrix.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0

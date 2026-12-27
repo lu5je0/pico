@@ -1,5 +1,6 @@
 """Run the native Relay SSH helper in a private temporary runtime and real PTYs."""
 import asyncio
+import base64
 import fcntl
 import importlib.util
 import secrets
@@ -20,6 +21,7 @@ import tempfile
 import termios
 import time
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT/'assets/relay'/('relay-server-' + platform.machine())
@@ -113,7 +115,7 @@ class RelayTests(unittest.TestCase):
         self.p.wait(timeout=4)
 
     def test_host_isolation(self):
-        self.assertEqual(self.command('version').stdout, b'relay-server 1.3.2\n')
+        self.assertEqual(self.command('version').stdout, b'relay-server 1.3.3\n')
         help_text=self.command('--help')
         self.assertEqual(help_text.returncode,0)
         for token in (b'list',b'--json',b'stop --all',b'resume',b'jump ID HOST PORT USER'):
@@ -131,6 +133,7 @@ class RelayTests(unittest.TestCase):
         self.start()
         self.assertEqual(stat.S_IMODE(self.sock.parent.stat().st_mode),0o700)
         self.assertEqual(stat.S_IMODE(self.sock.stat().st_mode),0o600)
+        self.assertEqual(self.command('frames-status').returncode,0)
         self.assertTrue(stat.S_ISSOCK(self.sock.stat().st_mode))
         self.assertNotEqual(self.command('serve').returncode, 0)
         with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as idle:
@@ -546,6 +549,137 @@ os.write(1,b'\\r\\nSTREAM-FINISHED\\r\\n')
                 s.sendall(base+tail)
                 self.assertEqual(s.recv(1),b'E')
         self.assertEqual(self.sessions(),{})
+
+    def image_jump(self, parts):
+        # Exercise jump -> execvp("ssh") -> real PTY without logging into a host.
+        # Each one-byte input releases one block at an exact protocol boundary.
+        for i, part in enumerate(parts):
+            (self.base/f'part-{i}').write_bytes(part)
+        ssh = self.base/'ssh'
+        ssh.write_text('''#!/usr/bin/env python3
+import os, sys, tty
+assert sys.argv[-2:] == ['--','image.invalid']
+tty.setraw(0)
+os.write(1, b'IMAGE-READY\\r\\n')
+i = 0
+while os.read(0,1):
+    with open(f'part-{i}', 'rb') as f:
+        part = memoryview(f.read())
+    while part:
+        part = part[os.write(1,part):]
+    i += 1
+''')
+        ssh.chmod(0o700)
+        self.env['PATH'] = str(self.base)+':'+self.env['PATH']
+        self.start()
+        env = {**self.env,'PAWSSH_VIEWPORT':'1'}
+        primary = Terminal(env,op='jump',args=('image.invalid','22','dev'))
+        self.addCleanup(lambda: primary.detach() if primary.p.poll() is None else None)
+        primary.until(b'IMAGE-READY\r\n')
+        return primary
+
+    @staticmethod
+    def png_packets():
+        # Neovim vim.ui.img sends direct PNG in 4096-character APC chunks;
+        # even one encoded packet is larger than Linux's usual 4095-byte read.
+        def chunk(kind, data):
+            return (struct.pack('>I',len(data))+kind+data+
+                    struct.pack('>I',zlib.crc32(kind+data)))
+        header=struct.pack('>IIBBBBB',512,512,8,2,0,0,0)
+        pixels=(b'\0'+bytes(range(256))*6)*512
+        png=(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+
+             chunk(b'IDAT',zlib.compress(pixels,0))+chunk(b'IEND',b''))
+        data=base64.b64encode(png)
+        packets=[]
+        for i in range(0,len(data),4096):
+            args=b'a=t,f=100,t=d,i=7,q=2,' if not i else b''
+            more=b'1' if i+4096<len(data) else b'0'
+            packets.append(b'\x1b_G'+args+b'm='+more+b';'+data[i:i+4096]+b'\x1b\\')
+        return packets
+
+    def test_jump_apc_resume_does_not_expose_an_unframed_suffix(self):
+        frame=self.png_packets()[0]
+        splits=[1,2,4095,len(frame)-1]  # ESC | _G, ESC_ | G, payload, ESC | backslash
+        primary=self.image_jump([part for cut in splits for part in
+                                 (frame[:cut],frame[cut:]+b'NEXT\r\n')])
+        for cut in splits:
+            os.write(primary.master,b'x')
+            self.assertEqual(primary.until(frame[:cut]),frame[:cut])
+            joining=Terminal(self.env,op='resume')
+            try:
+                replay=joining.until(b'\x1b[?25h')
+                self.assertNotIn(b'iVBOR',replay)
+                os.write(primary.master,b'x')
+                self.assertEqual(primary.until(b'NEXT\r\n'),frame[cut:]+b'NEXT\r\n')
+                tail=joining.until(b'NEXT\r\n')
+                self.assertEqual(tail,b'NEXT\r\n',f'resume after byte {cut}: {len(tail)-6} stray bytes')
+            finally:
+                joining.detach()
+
+    def test_jump_apc_resize_is_not_injected_into_base64(self):
+        frame=self.png_packets()[0]
+        primary=self.image_jump([frame[:4095],frame[4095:]+b'NEXT\r\n'])
+        os.write(primary.master,b'x')
+        prefix=primary.until(frame[:4095])
+        primary.set_size((33,95,950,660))
+        wait_for(lambda:self.metadata()[SESSION]['cols']==95)
+        os.write(primary.master,b'x')
+        delivered=prefix+primary.until(b'NEXT\r\n')
+        self.assertTrue(delivered.startswith(frame),'notice interrupted a Kitty graphics packet')
+        self.assertIn(b'\x1b]777;PawSSH;size;95;33;1\x07',delivered[len(frame):])
+
+    def test_jump_apc_reconnect_inside_oversized_packet(self):
+        # An oversized control string may span many reads, with its final
+        # ESC and backslash split too. Do not replay or cache the payload.
+        prefix=b'\x1b_Ga=t,f=100,t=d,i=5,q=2;iVBORw0KGgoA'
+        primary=self.image_jump([prefix,b'A'*400000+b'\x1b',b'\\\x1b[32mRESUMED\x1b[m\r\n'])
+        os.write(primary.master,b'x')
+        primary.until(prefix)
+        primary.detach(abrupt=True)
+        wait_for(lambda:self.metadata()[SESSION]['clients']==0)
+        resumed=Terminal(self.env,op='resume')
+        try:
+            self.assertNotIn(b'iVBOR',resumed.until(b'\x1b[?25h'))
+            os.write(resumed.master,b'xx')
+            live=resumed.until(b'RESUMED\x1b[m\r\n')
+            self.assertTrue(live==b'\x1b[32mRESUMED\x1b[m\r\n',f'{len(live)} bytes after reconnect')
+        finally:
+            resumed.detach()
+
+    def test_jump_apc_slow_resync_preserves_fast_viewer(self):
+        packets=self.png_packets()
+        # Keep an APC open when the slow reader requests its new screen.
+        part=b''.join(packets[:-2])+packets[-2][:4095]
+        rest=packets[-2][4095:]+packets[-1]+b'NEXT\r\n'
+        primary=self.image_jump([part,rest])
+        with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as stalled:
+            stalled.settimeout(5)
+            stalled.connect(str(self.sock))
+            stalled.sendall(b'R'+SESSION.encode()+struct.pack('HHHH',24,80,960,480)+b'\x01')
+            self.assertEqual(stalled.recv(1),b'K')
+            os.write(primary.master,b'x')
+            received=bytearray()
+            deadline=time.monotonic()+8
+            while len(received)<len(part) and time.monotonic()<deadline:
+                if select.select([primary.master],[],[],.1)[0]:
+                    received.extend(os.read(primary.master,65536))
+            self.assertTrue(received==part,'fast client lost a PNG fragment')
+            backlog=bytearray()
+            while b'\x1b[?25h' not in backlog.split(b'\x18\x1bc')[-1] or b'\x18\x1bc' not in backlog:
+                data=stalled.recv(16384)
+                self.assertTrue(data)
+                backlog.extend(data)
+                self.assertLess(len(backlog),len(part))
+            os.write(primary.master,b'x')
+            self.assertEqual(primary.until(b'NEXT\r\n'),rest)
+            after=bytearray()
+            while not after.endswith(b'NEXT\r\n'):
+                data=stalled.recv(16384)
+                self.assertTrue(data)
+                after.extend(data)
+                self.assertLessEqual(len(after),len(rest))
+            self.assertEqual(bytes(after),packets[-1]+b'NEXT\r\n',
+                             'base64 tail sent after the snapshot without its APC prefix')
 
     def test_jump_persistent_ssh(self):
         # The fake gateway client reports argv and terminal state; it makes no network connection.

@@ -5,10 +5,7 @@ use std::{
     io::Cursor,
     ptr::NonNull,
     slice,
-    sync::{
-        Arc, Once,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Once},
 };
 
 const IMAGE_BUDGET: usize = 24 * 1024 * 1024;
@@ -25,8 +22,9 @@ pub struct Placement {
     pub height: u32,
     pub image_width: u32,
     pub image_height: u32,
-    /// Straight-alpha RGBA8, tightly packed after applying the source crop.
-    pub rgba: Arc<[u8]>,
+    /// Already cropped and converted to GPUI's straight-alpha BGRA8.
+    pub texture: Arc<gpui::RenderImage>,
+    pub opaque: bool,
     pub z: i32,
 }
 
@@ -64,11 +62,11 @@ pub struct Frame {
     pub cols: u16,
     pub rows: u16,
     /// Exactly rows * cols cells, in row-major order.
-    pub cells: Vec<Cell>,
+    pub cells: Arc<[Cell]>,
     /// Glyph-leading viewport coordinates and shape (block = 0, beam = 1, underline = 2).
     pub cursor: Option<(u16, u16, u8)>,
     pub pending_wrap: bool,
-    pub images: Vec<Placement>,
+    pub images: Arc<[Placement]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,30 +148,36 @@ struct FrameInfo {
     y: u16,
     shape: u8,
     pending_wrap: bool,
+    dirty: [u64; 16],
+    image_generation: u64,
 }
 
 #[derive(Default)]
 #[repr(C)]
 struct ImageInfo {
     generation: u64,
-    pixels: *const u8,
     id: u32,
     x: i32,
     y: i32,
     z: i32,
     width: u32,
     height: u32,
-    image_width: u32,
-    image_height: u32,
     sx: u32,
     sy: u32,
     sw: u32,
     sh: u32,
-    channels: u32,
 }
 
-type ImageKey = (u32, u64, u32, u32, u32, u32);
-type ImageCache = HashMap<ImageKey, (u64, Arc<[u8]>)>;
+// An image ID has one generation at a time, possibly with multiple
+// visible source crops. Only keep textures from the most recent frame.
+type ImageKey = (u32, u32, u32, u32, u32);
+type ImageCache = HashMap<ImageKey, CachedTexture>;
+
+struct CachedTexture {
+    generation: u64,
+    texture: Arc<gpui::RenderImage>,
+    opaque: bool,
+}
 
 // The C side has checked the PNG signature and IHDR size before allocating
 // a bounded destination. Keep decoder scratch space bounded independently.
@@ -246,6 +250,8 @@ unsafe extern "C" fn paw_decode_png(
 
 unsafe extern "C" {
     fn paw_vt_setup() -> bool;
+    #[cfg(target_os = "linux")]
+    fn paw_vt_browser_frame(v: *mut c_void, fd: i32, width: u32, height: u32) -> bool;
     fn paw_vt_new(cols: u16, rows: u16) -> *mut c_void;
     fn paw_vt_free(v: *mut c_void);
     fn paw_vt_write(v: *mut c_void, bytes: *const u8, n: usize, len: *mut usize) -> *const u8;
@@ -254,12 +260,26 @@ unsafe extern "C" {
     fn paw_vt_mode(v: *const c_void, number: u16) -> bool;
     fn paw_vt_title(v: *const c_void, len: *mut usize) -> *const u8;
     fn paw_vt_frame(v: *mut c_void, info: *mut FrameInfo) -> *const RenderCell;
+    fn paw_vt_sync_epoch(v: *const c_void) -> u64;
     fn paw_vt_images(v: *mut c_void) -> bool;
+    fn paw_vt_copy_bgra(
+        v: *mut c_void,
+        image: *const ImageInfo,
+        dst: *mut u8,
+        len: usize,
+        opaque: *mut bool,
+    ) -> bool;
     fn paw_vt_next_image(v: *mut c_void, image: *mut ImageInfo) -> bool;
 }
 
 /// A terminal has one owner. Access it serially even if moved to a worker.
-pub struct Terminal(NonNull<c_void>, ImageCache);
+pub struct Terminal {
+    native: NonNull<c_void>,
+    cells: Arc<[Cell]>,
+    images: Arc<[Placement]>,
+    image_generation: Option<u64>,
+    image_cache: ImageCache,
+}
 
 // SAFETY: All native allocations belong to this instance. Callbacks run
 // synchronously on the caller's thread with no thread-affine resources.
@@ -269,7 +289,7 @@ unsafe impl Send for Terminal {}
 impl Drop for Terminal {
     fn drop(&mut self) {
         // SAFETY: Only new() constructs a Terminal and it is never duplicated.
-        unsafe { paw_vt_free(self.0.as_ptr()) }
+        unsafe { paw_vt_free(self.native.as_ptr()) }
     }
 }
 
@@ -281,6 +301,13 @@ fn dimensions(cols: u16, rows: u16) -> (u16, u16) {
 }
 
 impl Terminal {
+    #[cfg(target_os = "linux")]
+    pub fn browser_frame(&mut self, image: &crate::transport::BrowserFrame) -> bool {
+        let (fd, width, height) = image.parts();
+        // The verified file stays pinned for the duration of the synchronous import.
+        unsafe { paw_vt_browser_frame(self.native.as_ptr(), fd, width, height) }
+    }
+
     pub fn new(cols: u16, rows: u16) -> Self {
         static SETUP: Once = Once::new();
         // SAFETY: Install the process-global, stateless PNG callback once,
@@ -289,10 +316,13 @@ impl Terminal {
         let (cols, rows) = dimensions(cols, rows);
         // SAFETY: The grid is non-empty and bounded. We take sole ownership.
         let ptr = unsafe { paw_vt_new(cols, rows) };
-        Self(
-            NonNull::new(ptr).expect("unable to allocate libghostty terminal"),
-            ImageCache::new(),
-        )
+        Self {
+            native: NonNull::new(ptr).expect("unable to allocate libghostty terminal"),
+            cells: Arc::default(),
+            images: Arc::default(),
+            image_generation: None,
+            image_cache: ImageCache::new(),
+        }
     }
 
     /// Feed remote output and return only protocol replies destined for the PTY.
@@ -301,7 +331,7 @@ impl Terminal {
         // SAFETY: Input is read synchronously. The response is borrowed from
         // this terminal and copied before another operation may invalidate it.
         unsafe {
-            let ptr = paw_vt_write(self.0.as_ptr(), bytes.as_ptr(), bytes.len(), &mut len);
+            let ptr = paw_vt_write(self.native.as_ptr(), bytes.as_ptr(), bytes.len(), &mut len);
             if len == 0 || ptr.is_null() {
                 Vec::new()
             } else {
@@ -319,10 +349,13 @@ impl Terminal {
     /// Update the PTY geometry only on success, then forward drain_replies().
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> bool {
         let (cols, rows) = dimensions(cols, rows);
+        // Ghostty positions are in cells. A fixed-pixel image may have the
+        // same placement generation even though its pixel origin has moved.
+        self.image_generation = None;
         // SAFETY: The dimensions are valid and the terminal exclusively held.
         unsafe {
             paw_vt_resize(
-                self.0.as_ptr(),
+                self.native.as_ptr(),
                 cols,
                 rows,
                 cell_w.clamp(1, 4096),
@@ -334,25 +367,31 @@ impl Terminal {
     /// Positive values reveal older lines, negative values scroll toward the bottom.
     pub fn scroll(&mut self, lines: i32) {
         // SAFETY: The bridge widens the delta to a 64-bit intptr_t before negation.
-        unsafe { paw_vt_scroll(self.0.as_ptr(), lines, false) }
+        unsafe { paw_vt_scroll(self.native.as_ptr(), lines, false) }
     }
 
     pub fn bottom(&mut self) {
         // SAFETY: The owned handle is live for the duration of the call.
-        unsafe { paw_vt_scroll(self.0.as_ptr(), 0, true) }
+        unsafe { paw_vt_scroll(self.native.as_ptr(), 0, true) }
     }
 
     /// Query a DEC private mode, e.g. 1 for cursor keys or 2004 for bracketed paste.
     pub fn mode(&self, n: u16) -> bool {
         // SAFETY: Read-only query on a live terminal.
-        unsafe { paw_vt_mode(self.0.as_ptr(), n) }
+        unsafe { paw_vt_mode(self.native.as_ptr(), n) }
+    }
+
+    /// Number of completed render holds, including resets and resizes.
+    pub fn sync_epoch(&self) -> u64 {
+        // SAFETY: Read-only query on a live terminal.
+        unsafe { paw_vt_sync_epoch(self.native.as_ptr()) }
     }
 
     pub fn title(&self) -> String {
         let mut len = 0;
         // SAFETY: The title belongs to this terminal until the next mutation.
         unsafe {
-            let ptr = paw_vt_title(self.0.as_ptr(), &mut len);
+            let ptr = paw_vt_title(self.native.as_ptr(), &mut len);
             if len == 0 || ptr.is_null() {
                 return String::new();
             }
@@ -360,123 +399,178 @@ impl Terminal {
         }
     }
 
-    fn placements(&mut self) -> Vec<Placement> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let mut images = Vec::new();
-        let mut visible = ImageCache::new();
-        let mut remaining = IMAGE_BUDGET;
+    fn texture(
+        &self,
+        im: &ImageInfo,
+        size: usize,
+        previous: Option<CachedTexture>,
+    ) -> Option<CachedTexture> {
+        if let Some(ref image) = previous
+            && image.generation == im.generation
+        {
+            return previous;
+        }
+        let mut pixels = Vec::<u8>::with_capacity(size);
+        let mut opaque = false;
+        // SAFETY: im came from this terminal's current iterator. The bridge
+        // validates all dimensions, crop bounds and the exact destination
+        // length, then fills all size bytes on success without retaining dst.
+        unsafe {
+            if !paw_vt_copy_bgra(
+                self.native.as_ptr(),
+                im,
+                pixels.as_mut_ptr(),
+                size,
+                &mut opaque,
+            ) {
+                return None;
+            }
+            pixels.set_len(size);
+        }
+        // Browsers may retransmit the same tiles under a new generation.
+        // Compare the exact BGRA crop before invalidating a resident texture.
+        if let Some(mut image) = previous
+            && image.texture.as_bytes(0)? == pixels
+        {
+            image.generation = im.generation;
+            return Some(image);
+        }
+        let buffer = image::RgbaImage::from_raw(im.sw, im.sh, pixels)?;
+        Some(CachedTexture {
+            generation: im.generation,
+            texture: Arc::new(gpui::RenderImage::new([image::Frame::new(buffer)])),
+            opaque,
+        })
+    }
+
+    fn placements(&mut self, generation: u64) -> Arc<[Placement]> {
+        // The render-state generation covers both layout and pixel changes.
+        if self.image_generation == Some(generation) {
+            return self.images.clone();
+        }
         // SAFETY: A render update succeeded immediately before this call. The
         // iterator borrows that render state until the next update.
-        if !unsafe { paw_vt_images(self.0.as_ptr()) } {
-            self.1.clear();
-            return images;
+        if !unsafe { paw_vt_images(self.native.as_ptr()) } {
+            self.image_cache.clear();
+            self.images = Arc::default();
+            self.image_generation = None;
+            return self.images.clone();
         }
+        let mut images = Vec::with_capacity(self.images.len());
+        let mut visible = ImageCache::with_capacity(self.image_cache.len());
+        let mut remaining = IMAGE_BUDGET;
         let mut im = ImageInfo::default();
         // SAFETY: The iterator and image store belong to this live terminal.
-        while unsafe { paw_vt_next_image(self.0.as_ptr(), &mut im) } {
-            let key = (im.id, im.generation, im.sx, im.sy, im.sw, im.sh);
-            let (number, rgba) = if let Some(pixels) = visible.get(&key) {
-                pixels.clone()
-            } else {
-                let size = im.sw as usize * im.sh as usize * 4;
-                if size > remaining {
-                    continue;
+        while unsafe { paw_vt_next_image(self.native.as_ptr(), &mut im) } {
+            let key = (im.id, im.sx, im.sy, im.sw, im.sh);
+            let image = match visible.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    // The bridge bounds both crop dimensions to 8192.
+                    let size = im.sw as usize * im.sh as usize * 4;
+                    if size > remaining {
+                        continue;
+                    }
+                    remaining -= size;
+                    let previous = self.image_cache.remove(&key);
+                    let Some(image) = self.texture(&im, size, previous) else {
+                        continue;
+                    };
+                    entry.insert(image)
                 }
-                remaining -= size;
-                let pixels = self.1.remove(&key).unwrap_or_else(|| {
-                    // SAFETY: The bridge checks dimensions, crop bounds, byte
-                    // count and format. This slice is copied before advancing.
-                    let channels = im.channels as usize;
-                    let stride = im.image_width as usize * channels;
-                    let source = unsafe {
-                        slice::from_raw_parts(im.pixels, stride * im.image_height as usize)
-                    };
-                    let data: Arc<[u8]> = if channels == 4 && im.sw == im.image_width {
-                        let offset = im.sy as usize * stride;
-                        Arc::from(&source[offset..offset + size])
-                    } else {
-                        let mut dst = vec![0u8; size];
-                        for (row, out) in dst.chunks_exact_mut(im.sw as usize * 4).enumerate() {
-                            let offset =
-                                (im.sy as usize + row) * stride + im.sx as usize * channels;
-                            let line = &source[offset..offset + im.sw as usize * channels];
-                            if channels == 4 {
-                                out.copy_from_slice(line);
-                            } else {
-                                for (rgb, rgba) in line.chunks_exact(3).zip(out.chunks_exact_mut(4))
-                                {
-                                    rgba.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-                                }
-                            }
-                        }
-                        dst.into()
-                    };
-                    (NEXT.fetch_add(1, Ordering::Relaxed), data)
-                });
-                visible.insert(key, pixels.clone());
-                pixels
             };
             images.push(Placement {
                 id: im.id,
-                number,
+                number: image.texture.id.0 as u64,
                 x: im.x,
                 y: im.y,
                 width: im.width,
                 height: im.height,
                 image_width: im.sw,
                 image_height: im.sh,
-                rgba,
+                texture: image.texture.clone(),
+                opaque: image.opaque,
                 z: im.z,
             });
         }
-        self.1 = visible;
-        images
+        self.image_cache = visible;
+        self.images = images.into();
+        self.image_generation = Some(generation);
+        self.images.clone()
+    }
+
+    // SAFETY: raw must be the current grid returned by paw_vt_frame, with
+    // its overflow storage still live for the duration of this call.
+    unsafe fn update_cells(&mut self, raw: &[RenderCell], info: &FrameInfo) {
+        if self.cells.len() != raw.len() {
+            self.cells = vec![Cell::default(); raw.len()].into();
+        } else if info.dirty.iter().all(|bits| *bits == 0) {
+            return;
+        }
+        // The pane normally releases the old frame before asking for a new
+        // one. Preserve its contents if another caller retained a snapshot.
+        let cells = Arc::make_mut(&mut self.cells);
+        let cols = usize::from(info.cols);
+        for (y, row) in raw.chunks_exact(cols).enumerate() {
+            if info.dirty[y / 64] & (1 << (y % 64)) == 0 {
+                continue;
+            }
+            let start = y * cols;
+            for (dst, src) in cells[start..start + cols].iter_mut().zip(row) {
+                dst.fg = src.fg;
+                dst.bg = src.bg;
+                dst.flags = src.flags;
+                let len = usize::from(src.len);
+                let bytes = if len <= src.text.len() {
+                    &src.text[..len]
+                } else {
+                    // SAFETY: Native overflow storage contains len initialized
+                    // bytes and stays live until the next bridge call.
+                    unsafe { slice::from_raw_parts(src.extra, len) }
+                };
+                if dst.text.as_bytes() != bytes {
+                    if dst.text.capacity() > 64 && dst.text.capacity() > len * 4 {
+                        // Do not pin unusually large graphemes after erasure.
+                        dst.text = String::new();
+                    }
+                    dst.text.clear();
+                    if let [byte @ 0..=127] = bytes {
+                        dst.text.push(char::from(*byte));
+                    } else if !bytes.is_empty() {
+                        dst.text.push_str(&String::from_utf8_lossy(bytes));
+                    }
+                }
+            }
+        }
     }
 
     pub fn frame(&mut self) -> Frame {
         let mut info = FrameInfo::default();
         // SAFETY: The bridge initializes info even on failure. On success it
         // returns rows * cols initialized cells borrowed until the next mutation.
-        let ptr = unsafe { paw_vt_frame(self.0.as_ptr(), &mut info) };
+        let ptr = unsafe { paw_vt_frame(self.native.as_ptr(), &mut info) };
         let count = usize::from(info.cols) * usize::from(info.rows);
-        let cells = if ptr.is_null() {
-            vec![Cell::default(); count]
-        } else {
-            // SAFETY: Native storage and overflow graphemes stay alive through
-            // the conversion. The returned frame contains only Rust-owned data.
-            let raw = unsafe { slice::from_raw_parts(ptr, count) };
-            raw.iter()
-                .map(|cell| {
-                    let len = usize::from(cell.len);
-                    let bytes = if len <= cell.text.len() {
-                        &cell.text[..len]
-                    } else {
-                        // SAFETY: The bridge only sets len > 5 after a successful
-                        // allocation and complete UTF-8 copy into extra.
-                        unsafe { slice::from_raw_parts(cell.extra, len) }
-                    };
-                    Cell {
-                        text: String::from_utf8_lossy(bytes).into_owned(),
-                        fg: cell.fg,
-                        bg: cell.bg,
-                        flags: cell.flags,
-                    }
-                })
-                .collect()
-        };
-        let cursor = (!ptr.is_null() && info.x < info.cols && info.y < info.rows)
-            .then_some((info.x, info.y, info.shape));
+        if ptr.is_null() {
+            return Frame {
+                cols: info.cols,
+                rows: info.rows,
+                cells: vec![Cell::default(); count].into(),
+                cursor: None,
+                pending_wrap: false,
+                images: Arc::default(),
+            };
+        }
+        // SAFETY: update_cells finishes reading native data before any further
+        // calls to the bridge. A frame contains only Rust-owned data.
+        unsafe { self.update_cells(slice::from_raw_parts(ptr, count), &info) };
         Frame {
             cols: info.cols,
             rows: info.rows,
-            cells,
-            cursor,
+            cells: self.cells.clone(),
+            cursor: (info.x < info.cols && info.y < info.rows)
+                .then_some((info.x, info.y, info.shape)),
             pending_wrap: info.pending_wrap,
-            images: if ptr.is_null() {
-                Vec::new()
-            } else {
-                self.placements()
-            },
+            images: self.placements(info.image_generation),
         }
     }
 }
@@ -489,7 +583,7 @@ mod tests {
     fn palette_style_and_true_color() {
         let mut vt = Terminal::new(12, 3);
         let blank = vt.frame();
-        assert_eq!(blank.cells, vec![Cell::default(); 36]);
+        assert_eq!(&*blank.cells, vec![Cell::default(); 36]);
         assert_eq!(blank.cursor, Some((0, 0, 0)));
         vt.write(b"\x1b[1;3;4;9;31;44mA\x1b[0;38;2;12;34;56;48;2;99;88;77mB\x1b[7mC\x1b[8mD");
         let frame = vt.frame();
@@ -720,18 +814,27 @@ mod tests {
         let im = &first.images[0];
         assert_eq!((im.id, im.x, im.y, im.z), (17, 22, 19, -3));
         assert_eq!((im.image_width, im.image_height), (2, 1));
-        assert_eq!(&*im.rgba, &[1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(
+            im.texture.as_bytes(0).unwrap(),
+            &[3, 2, 1, 255, 6, 5, 4, 255]
+        );
         let same = vt.frame();
-        assert!(Arc::ptr_eq(&im.rgba, &same.images[0].rgba));
+        assert!(Arc::ptr_eq(&im.texture, &same.images[0].texture));
         assert_eq!(same.images[0].number, im.number);
         vt.write(b"\x1b_Ga=T,f=24,s=2,v=1,i=17;BwgJCgsM\x1b\\");
         let replaced = vt.frame();
         assert_ne!(replaced.images[0].number, im.number);
-        assert_eq!(&*replaced.images[0].rgba, &[7, 8, 9, 255, 10, 11, 12, 255]);
+        assert_eq!(
+            replaced.images[0].texture.as_bytes(0).unwrap(),
+            &[9, 8, 7, 255, 12, 11, 10, 255]
+        );
         vt.write(b"\x1b_Ga=d,d=A\x1b\\");
         assert!(vt.frame().images.is_empty());
         drop(vt);
-        assert_eq!(&*im.rgba, &[1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(
+            im.texture.as_bytes(0).unwrap(),
+            &[3, 2, 1, 255, 6, 5, 4, 255]
+        );
     }
 
     #[test]
@@ -745,20 +848,20 @@ mod tests {
             (im.image_width, im.image_height, im.width, im.height),
             (1, 1, 16, 32)
         );
-        assert_eq!(&*im.rgba, &[50, 60, 70, 0]);
+        assert_eq!(im.texture.as_bytes(0).unwrap(), &[70, 60, 50, 0]);
         vt.write(b"\x1b_Ga=p,i=5,x=0,y=0,w=1,h=1;\x1b\\");
         let f = vt.frame();
         assert!(
             f.images
                 .iter()
-                .any(|p| p.number != im.number && *p.rgba == [20, 30, 40, 128])
+                .any(|p| p.number != im.number
+                    && p.texture.as_bytes(0).unwrap() == [40, 30, 20, 128])
         );
         vt.write(b"\x1b_Ga=T,f=24,o=z,i=6,s=2,v=1;eJxjZGJmYWUDAAA+ABY=\x1b\\");
         assert!(
-            vt.frame()
-                .images
-                .iter()
-                .any(|p| p.id == 6 && *p.rgba == [1, 2, 3, 255, 4, 5, 6, 255])
+            vt.frame().images.iter().any(
+                |p| p.id == 6 && p.texture.as_bytes(0).unwrap() == [3, 2, 1, 255, 6, 5, 4, 255]
+            )
         );
     }
 
@@ -779,6 +882,201 @@ mod tests {
         }
         let f = vt.frame();
         assert_eq!(f.images.len(), 1);
-        assert_eq!(&*f.images[0].rgba, &[20, 30, 40, 128, 50, 60, 70, 0]);
+        assert_eq!(
+            f.images[0].texture.as_bytes(0).unwrap(),
+            &[40, 30, 20, 128, 70, 60, 50, 0]
+        );
+    }
+
+    #[test]
+    fn synchronized_output_mode_tracks_fragmented_sequences() {
+        let mut vt = Terminal::new(80, 24);
+        assert!(!vt.mode(2026));
+        vt.write(b"\x1b[?202");
+        assert!(!vt.mode(2026));
+        vt.write(b"6hfoo");
+        assert!(vt.mode(2026));
+        let epoch = vt.sync_epoch();
+        vt.write(b"bar\x1b[?2026l\x1b[?2026h");
+        assert!(vt.mode(2026));
+        assert_eq!(vt.sync_epoch(), epoch + 1);
+        vt.write(b"\x1b[?2026l");
+        assert!(!vt.mode(2026));
+        assert_eq!(vt.sync_epoch(), epoch + 2);
+    }
+
+    #[test]
+    fn retained_snapshots_and_dirty_rows_across_bitmap_words() {
+        let mut vt = Terminal::new(8, 130);
+        vt.write(b"abc\x1b[65;1HX\x1b[130;1HY");
+        let retained = vt.frame();
+        vt.write("\x1b[65;1H宽\x1b[130;1Hc\u{301}\u{302}\u{303}".as_bytes());
+        let next = vt.frame();
+        assert_eq!(retained.cells[8 * 64].text, "X");
+        assert_eq!(next.cells[8 * 64].text, "宽");
+        assert_eq!(next.cells[8 * 129].text, "c\u{301}\u{302}\u{303}");
+        let grid = next.cells.as_ptr();
+        let text = next.cells[0].text.as_ptr();
+        drop(next);
+        vt.write(b"\x1b[1;1Hz");
+        let last = vt.frame();
+        assert_eq!(last.cells.as_ptr(), grid);
+        assert_eq!(last.cells[0].text.as_ptr(), text);
+        assert_eq!(last.cells[0].text, "z");
+        assert_eq!(retained.cells[0].text, "a");
+    }
+
+    #[test]
+    fn kitty_cache_survives_text_edits_and_identical_retransmission() {
+        let mut vt = Terminal::new(20, 5);
+        let cmd = b"\x1b_Ga=T,f=32,i=1,s=2,v=1,c=2,r=1,C=1;AQID/wQFBv8=\x1b\\";
+        vt.write(cmd);
+        let first = vt.frame();
+        assert!(first.images[0].opaque);
+        vt.write(b"\x1b[4;3HA");
+        let same = vt.frame();
+        assert!(Arc::ptr_eq(&first.images, &same.images));
+        vt.write(b"\x1b[H");
+        vt.write(cmd);
+        let retransmitted = vt.frame();
+        assert!(Arc::ptr_eq(
+            &first.images[0].texture,
+            &retransmitted.images[0].texture
+        ));
+        assert!(vt.resize(20, 5, 12, 18));
+        let resized = vt.frame();
+        assert_eq!(
+            (resized.images[0].width, resized.images[0].height),
+            (24, 18)
+        );
+        assert!(Arc::ptr_eq(
+            &first.images[0].texture,
+            &resized.images[0].texture
+        ));
+        vt.write(b"\x1b_Ga=T,f=32,i=1,s=2,v=1,c=2,r=1,C=1;AQID/wQFBgA=\x1b\\");
+        let alpha = vt.frame();
+        assert!(!alpha.images[0].opaque);
+        assert!(!Arc::ptr_eq(
+            &first.images[0].texture,
+            &alpha.images[0].texture
+        ));
+    }
+
+    #[test]
+    fn fixed_pixel_image_moves_when_only_cell_dimensions_change() {
+        let mut vt = Terminal::new(20, 5);
+        vt.write(b"\x1b[2;3H\x1b_Ga=T,f=24,i=1,s=2,v=1,C=1;AQIDBAUG\x1b\\");
+        let before = vt.frame();
+        assert_eq!((before.images[0].x, before.images[0].y), (16, 16));
+        assert!(vt.resize(20, 5, 11, 21));
+        let after = vt.frame();
+        assert_eq!((after.images[0].x, after.images[0].y), (22, 21));
+        assert!(Arc::ptr_eq(
+            &before.images[0].texture,
+            &after.images[0].texture
+        ));
+    }
+
+    #[test]
+    fn kitty_same_id_on_alternate_screen() {
+        let mut vt = Terminal::new(20, 5);
+        vt.write(b"\x1b_Ga=T,f=24,i=1,s=1,v=1,C=1;AQID\x1b\\");
+        let main = vt.frame();
+        vt.write(b"\x1b[?1049h\x1b_Ga=T,f=24,i=1,s=1,v=1,C=1;BAUG\x1b\\");
+        let alternate = vt.frame();
+        assert_eq!(
+            alternate.images[0].texture.as_bytes(0).unwrap(),
+            &[6, 5, 4, 255]
+        );
+        vt.write(b"\x1b[?1049l");
+        assert_eq!(
+            vt.frame().images[0].texture.as_bytes(0).unwrap(),
+            main.images[0].texture.as_bytes(0).unwrap()
+        );
+        vt.write(b"\x1bc");
+        assert!(vt.frame().images.is_empty());
+    }
+
+    #[test]
+    fn kitty_multirow_crop_uses_source_stride_and_visible_alpha_only() {
+        let mut vt = Terminal::new(20, 5);
+        // 2x2 RGBA, only the second column is opaque.
+        vt.write(b"\x1b_Ga=T,f=32,i=1,s=2,v=2,x=1,w=1,h=2;AQIDAAQFBv8HCAkACgsM/w==\x1b\\");
+        let f = vt.frame();
+        let crop = &f.images[0];
+        assert!(crop.opaque);
+        assert_eq!(
+            crop.texture.as_bytes(0).unwrap(),
+            &[6, 5, 4, 255, 12, 11, 10, 255]
+        );
+    }
+
+    #[test]
+    #[ignore = "Manual VT snapshot benchmark, run with --ignored --nocapture"]
+    fn bench_snapshots() {
+        use std::{
+            hint::black_box,
+            time::{Duration, Instant},
+        };
+        fn measure(vt: &mut Terminal, label: &str, writes: [&[u8]; 2], expected: usize) {
+            let mut time = Duration::ZERO;
+            let n = 200;
+            for i in 0..n + 10 {
+                vt.write(writes[i % 2]);
+                let start = Instant::now();
+                let frame = black_box(vt.frame());
+                assert_eq!(frame.images.len(), expected);
+                drop(frame);
+                if i >= 10 {
+                    time += start.elapsed();
+                }
+            }
+            eprintln!(
+                "{label} {:?}/frame ({n} snapshots, excluding VT input)",
+                time / n as u32
+            );
+        }
+        let mut vt = Terminal::new(160, 48);
+        let full = |c: &str| {
+            (1..=48)
+                .map(|row| format!("\x1b[{row};1H{}", c.repeat(160)))
+                .collect::<String>()
+        };
+        let text_a = full("a");
+        let text_b = full("b");
+        vt.write(text_a.as_bytes());
+        let edit: [&[u8]; 2] = [b"\x1b[2;5HA", b"\x1b[2;5HB"];
+        measure(&mut vt, "unchanged", [b"", b""], 0);
+        measure(&mut vt, "one cell", edit, 0);
+        measure(
+            &mut vt,
+            "full grid",
+            [text_a.as_bytes(), text_b.as_bytes()],
+            0,
+        );
+        vt.write(b"\x1b[H");
+        for id in 1..=256 {
+            vt.write(
+                format!("\x1b_Ga=T,f=24,s=2,v=1,i={id},c=1,r=1,C=1;AQIDBAUG\x1b\\").as_bytes(),
+            );
+        }
+        measure(&mut vt, "one cell + 256 placements", edit, 256);
+        // Alternate complete images with different bytes in every frame.
+        // Count CPU conversion into RenderImage. No GPU or window is involved.
+        let mut vt = Terminal::new(160, 48);
+        for bits in [24, 32] {
+            let image = |c: &str| {
+                let payload = c.repeat(512 * 288 * bits / 6);
+                format!("\x1b_Ga=T,f={bits},i=1,s=512,v=288,c=160,r=48,C=1;{payload}\x1b\\")
+            };
+            let a = image("/");
+            let b = image("A");
+            measure(
+                &mut vt,
+                &format!("512x288 f={bits}"),
+                [a.as_bytes(), b.as_bytes()],
+                1,
+            );
+        }
     }
 }

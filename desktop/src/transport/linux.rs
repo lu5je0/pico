@@ -1,13 +1,16 @@
 //! One worker owns the PTY master, the SSH processes and their lifetime.
 //! The UI only enqueues input and wakes poll(2); it never waits on terminal I/O.
-use super::{Event, Target};
-use anyhow::{Context, Result, bail, ensure};
-use async_channel::{Sender, TrySendError};
+use super::{
+    Event, Target,
+    transfer::{Filter, Scope},
+};
+use anyhow::{Context, Result, ensure};
+use async_channel::Sender;
 use std::{
     collections::VecDeque,
     env,
     ffi::{CStr, OsString},
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
@@ -37,6 +40,8 @@ fn size(cols: u16, rows: u16, width: u16, height: u16) -> Size {
 enum Action {
     Input(Vec<u8>),
     Resize(Size),
+    Choose(u64, Option<PathBuf>),
+    Cancel(u64),
 }
 
 #[derive(Default)]
@@ -64,8 +69,7 @@ impl Pty {
             super::ssh::validate(host, jump.as_ref(), relay)?;
         }
         let (actions, rx) = mpsc::channel();
-        let signal = file(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
-        let wake = signal.try_clone()?;
+        let (signal, wake) = wake_pair()?;
         let state = Arc::new(State::default());
         let mut worker = Worker {
             actions: rx,
@@ -115,15 +119,52 @@ impl Pty {
         }
     }
 
+    pub fn choose_file(&self, id: u64, path: Option<PathBuf>) {
+        if self.actions.send(Action::Choose(id, path)).is_ok() {
+            self.wake();
+        }
+    }
+    pub fn cancel_transfer(&self, id: u64) {
+        if self.actions.send(Action::Cancel(id)).is_ok() {
+            self.wake();
+        }
+    }
     pub fn cwd(&self) -> Option<PathBuf> {
         let pid = self.state.local_pid.load(Ordering::Acquire);
         if pid <= 0 {
             return None;
         }
-        fs::read_link(format!("/proc/{pid}/cwd"))
-            .ok()
-            .filter(|p| p.is_dir())
+        process_cwd(pid).filter(|p| p.is_absolute() && p.is_dir())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
+    // Darwin has no procfs. Copy only the bounded, NUL-terminated cwd field.
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let len = std::mem::size_of_val(&info) as libc::c_int;
+    let received = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            len,
+        )
+    };
+    if received != len {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    let path = info.pvi_cdir.vip_path.as_flattened();
+    let end = path.iter().position(|&b| b == 0)?;
+    let bytes = path[..end].iter().map(|&b| b as u8).collect::<Vec<_>>();
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
 }
 
 impl Drop for Pty {
@@ -171,7 +212,11 @@ fn login_shell() -> PathBuf {
             }
         }
     }
-    "/bin/sh".into()
+    if cfg!(target_os = "macos") {
+        "/bin/zsh".into()
+    } else {
+        "/bin/sh".into()
+    }
 }
 
 fn file(fd: RawFd) -> io::Result<File> {
@@ -182,6 +227,34 @@ fn file(fd: RawFd) -> io::Result<File> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn wake_pair() -> io::Result<(File, File)> {
+    let signal = file(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
+    let wake = signal.try_clone()?;
+    Ok((signal, wake))
+}
+
+#[cfg(target_os = "macos")]
+fn wake_pair() -> io::Result<(File, File)> {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    // The queue is authoritative. A full socket already wakes poll(2).
+    let (signal, wake) = UnixStream::pair()?;
+    signal.set_nonblocking(true)?;
+    wake.set_nonblocking(true)?;
+    Ok((
+        File::from(OwnedFd::from(signal)),
+        File::from(OwnedFd::from(wake)),
+    ))
+}
+
+fn nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn resize(master: &File, size: &Size) -> io::Result<()> {
     if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, size) } < 0 {
         return Err(io::Error::last_os_error());
@@ -190,15 +263,35 @@ fn resize(master: &File, size: &Size) -> io::Result<()> {
 }
 
 fn open_pair(size: &Size) -> io::Result<(File, File)> {
-    // TIOCGPTPEER opens the correct slave without a path lookup. Both ends
-    // are close-on-exec from creation, including concurrent tab launches.
+    // Both ends are close-on-exec from creation, even during concurrent launches.
     let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    #[cfg(target_os = "linux")]
     let master = file(unsafe { libc::posix_openpt(flags | libc::O_NONBLOCK) })?;
+    #[cfg(target_os = "macos")]
+    let master = file(unsafe { libc::open(c"/dev/ptmx".as_ptr(), flags) })?;
     let fd = master.as_raw_fd();
     if unsafe { libc::grantpt(fd) } < 0 || unsafe { libc::unlockpt(fd) } < 0 {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(target_os = "linux")]
     let slave = file(unsafe { libc::ioctl(fd, libc::TIOCGPTPEER, flags) })?;
+    #[cfg(target_os = "macos")]
+    let slave = {
+        // Darwin's TIOCPTYGNAME returns the slave path in a 128-byte buffer.
+        // ptsname() instead uses shared storage and races concurrent tab opens.
+        let mut path = [0 as libc::c_char; 128];
+        if unsafe { libc::ioctl(fd, libc::TIOCPTYGNAME as _, path.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if !path.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "无效的伪终端路径",
+            ));
+        }
+        nonblocking(fd)?;
+        file(unsafe { libc::open(path.as_ptr(), flags | libc::O_NOFOLLOW) })?
+    };
     resize(&master, size)?;
     Ok((master, slave))
 }
@@ -233,7 +326,7 @@ impl Process {
         // are allowed between fork and exec in a multithreaded GPUI process.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::setsid() < 0 || (terminal && libc::ioctl(0, libc::TIOCSCTTY, 0) < 0) {
+                if libc::setsid() < 0 || (terminal && libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0) {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
@@ -279,6 +372,29 @@ impl Terminal {
     }
 }
 
+/// Linux PTYs often split a graphics frame into 4095-byte reads. Coalesce
+/// only bytes immediately available on the nonblocking master. A command
+/// echo never waits for another byte, and the fixed cap keeps input responsive.
+fn read_ready(master: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut used = 0;
+    while used < buf.len() {
+        match master.read(&mut buf[used..]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if used > 0
+                    && (e.kind() == io::ErrorKind::WouldBlock
+                        || e.raw_os_error() == Some(libc::EIO)) =>
+            {
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(used)
+}
+
 impl Worker {
     pub(super) fn running(&self) -> Result<()> {
         ensure!(
@@ -288,18 +404,13 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) fn emit(&self, mut event: Event) -> Result<()> {
-        loop {
-            self.running()?;
-            match self.events.try_send(event) {
-                Ok(()) => return Ok(()),
-                Err(TrySendError::Closed(_)) => bail!("会话已关闭"),
-                Err(TrySendError::Full(e)) => {
-                    event = e;
-                    thread::sleep(Duration::from_millis(3));
-                }
-            }
-        }
+    pub(super) fn emit(&self, event: Event) -> Result<()> {
+        self.running()?;
+        // This runs on the PTY worker, never on the UI thread. The bounded
+        // channel wakes a blocked writer as soon as the renderer has space.
+        self.events
+            .send_blocking(event)
+            .map_err(|_| anyhow::anyhow!("会话已关闭"))
     }
 
     fn local(&mut self, cwd: Option<&Path>) -> Result<String> {
@@ -308,6 +419,10 @@ impl Worker {
         login.push(shell.file_name().context("本地登录 shell 路径无效")?);
         let mut cmd = Command::new(&shell);
         cmd.arg0(login);
+        #[cfg(target_os = "macos")]
+        if env::var_os("LANG").is_none() {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
         let home = env::var_os("HOME").map(PathBuf::from);
         if let Some(dir) = cwd.or(home.as_deref()) {
             cmd.current_dir(dir);
@@ -317,7 +432,7 @@ impl Worker {
             .local_pid
             .store(tty.process.0.id() as i32, Ordering::Release);
         let status = self
-            .interact(&mut tty, None, false)?
+            .interact(&mut tty, None, Scope::Local)?
             .context("本地终端退出状态丢失")?;
         Ok(if status.success() {
             "本地会话已结束".into()
@@ -345,15 +460,22 @@ impl Worker {
         &mut self,
         tty: &mut Terminal,
         socket: Option<&Path>,
-        viewport: bool,
+        scope: Scope,
     ) -> Result<Option<ExitStatus>> {
         let mut decoder = super::viewport::Decoder::default();
+        #[cfg(target_os = "linux")]
+        let mut browser = super::browser::Browser::default();
+        let mut filter = Filter::new(scope);
         let mut pending = VecDeque::<u8>::new();
         let mut buf = [0u8; 32768];
         loop {
             self.running()?;
             if socket.is_some_and(Path::exists) {
                 return Ok(None);
+            }
+            filter.tick(&mut pending);
+            for event in filter.drain() {
+                self.emit(event)?;
             }
             let mut fds = [
                 libc::pollfd {
@@ -367,7 +489,11 @@ impl Worker {
                     revents: 0,
                 },
             ];
-            let timeout = if decoder.lone_escape() {
+            #[cfg(target_os = "linux")]
+            let browser_pending = browser.pending();
+            #[cfg(target_os = "macos")]
+            let browser_pending = false;
+            let timeout = if browser_pending || decoder.lone_escape() {
                 20
             } else if socket.is_some() {
                 30
@@ -382,15 +508,27 @@ impl Worker {
                 }
                 return Err(e.into());
             }
+            #[cfg(target_os = "linux")]
+            if ready == 0 && browser_pending {
+                browser.flush(|event| {
+                    filter.event(event, &mut pending);
+                    Ok(())
+                })?;
+            }
             if ready == 0 && decoder.lone_escape() {
-                decoder.flush(|event| self.emit(event))?;
+                decoder.flush(|event| {
+                    filter.event(event, &mut pending);
+                    Ok(())
+                })?;
             }
             if fds[1].revents != 0 {
                 let _ = self.wake.read(&mut buf);
                 self.running()?;
                 while let Ok(action) = self.actions.try_recv() {
                     match action {
-                        Action::Input(v) => pending.extend(v),
+                        Action::Input(v) => filter.input(v, &mut pending),
+                        Action::Choose(id, path) => filter.choose(id, path, &mut pending),
+                        Action::Cancel(id) => filter.cancel(id, &mut pending),
                         Action::Resize(size) => {
                             self.size = size;
                             resize(&tty.master, &size)?;
@@ -411,13 +549,26 @@ impl Worker {
                 }
             }
             if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                match tty.master.read(&mut buf) {
+                match read_ready(&mut tty.master, &mut buf) {
                     Ok(0) => {}
                     Ok(n) => {
-                        if viewport {
-                            decoder.feed(&buf[..n], |event| self.emit(event))?;
-                        } else {
+                        #[cfg(target_os = "linux")]
+                        if scope == Scope::Local {
+                            browser.feed(&tty.master, &buf[..n], |event| {
+                                filter.event(event, &mut pending);
+                                Ok(())
+                            })?;
+                            continue;
+                        }
+                        if scope == Scope::Viewport {
+                            decoder.feed(&buf[..n], |event| {
+                                filter.event(event, &mut pending);
+                                Ok(())
+                            })?;
+                        } else if scope == Scope::Raw {
                             self.emit(Event::Data(buf[..n].to_vec()))?;
+                        } else {
+                            filter.event(Event::Data(buf[..n].to_vec()), &mut pending);
                         }
                         continue; // Drain any final output before reporting the exit.
                     }
@@ -430,11 +581,25 @@ impl Worker {
                     Err(e) if e.raw_os_error() == Some(libc::EIO) => {}
                     Err(e) => return Err(e.into()),
                 }
+                // Darwin can report EOF as a readable descriptor without POLLHUP.
+                fds[0].revents |= libc::POLLHUP;
                 thread::sleep(Duration::from_millis(3));
             }
             if ready == 0 || fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
                 if let Some(status) = tty.process.0.try_wait()? {
-                    decoder.flush(|event| self.emit(event))?;
+                    decoder.flush(|event| {
+                        filter.event(event, &mut pending);
+                        Ok(())
+                    })?;
+                    #[cfg(target_os = "linux")]
+                    browser.flush(|event| {
+                        filter.event(event, &mut pending);
+                        Ok(())
+                    })?;
+                    filter.eof(&mut pending);
+                    for event in filter.drain() {
+                        self.emit(event)?;
+                    }
                     return Ok(Some(status));
                 }
             }
@@ -459,8 +624,7 @@ impl Worker {
     }
 }
 
-/// Run a fixed, non-PTY mux request. Staging the script in anonymous RAM
-/// avoids pipe deadlocks and prevents installer bytes reaching a password prompt.
+/// Run a fixed, non-PTY mux request. Its stdin never reaches the login terminal.
 pub(super) fn execute(
     owner: Option<&Worker>,
     cmd: Command,
@@ -473,49 +637,69 @@ pub(super) fn execute(
             .to_owned(),
     )
 }
+
+fn control_input(input: &[u8]) -> io::Result<Stdio> {
+    if input.is_empty() {
+        return Ok(Stdio::null());
+    }
+    // Keep Linux's one-shot memfd for installers. On Darwin, stream the script
+    // into the pipe below without relying on PIPE_BUF or a temporary file.
+    #[cfg(target_os = "linux")]
+    if input.len() > 4096 {
+        use std::io::Seek;
+        let mut fd = file(unsafe { libc::memfd_create(c"pico".as_ptr(), libc::MFD_CLOEXEC) })?;
+        fd.write_all(input)?;
+        fd.rewind()?;
+        return Ok(fd.into());
+    }
+    Ok(Stdio::piped())
+}
+
 pub(super) fn communicate(
     owner: Option<&Worker>,
     mut cmd: Command,
-    input: &[u8],
+    mut input: &[u8],
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     if let Some(worker) = owner {
         worker.running()?;
     }
     ensure!(Instant::now() < deadline, "SSH 操作超时");
-    if input.is_empty() {
-        cmd.stdin(Stdio::null());
-    } else if input.len() <= 4096 {
-        // Passwords always fit in a single Linux PIPE_BUF write.
-        cmd.stdin(Stdio::piped());
-    } else {
-        use std::io::Seek;
-        let mut fd = file(unsafe { libc::memfd_create(c"pico".as_ptr(), libc::MFD_CLOEXEC) })?;
-        fd.write_all(input)?;
-        fd.rewind()?;
-        cmd.stdin(fd);
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.stdin(control_input(input)?)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let mut child = Process::start(&mut cmd, false)?;
-    if let Some(mut pipe) = child.0.stdin.take() {
-        pipe.write_all(input)?;
+    let mut pipe = child.0.stdin.take();
+    if let Some(writer) = &pipe {
+        nonblocking(writer.as_raw_fd())?;
     }
     let mut out = child.0.stdout.take().context("无法读取 SSH 响应")?;
-    let fd = out.as_raw_fd();
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    nonblocking(out.as_raw_fd())?;
     let mut reply = Vec::new();
     loop {
         if let Some(worker) = owner {
             worker.running()?;
         }
         ensure!(Instant::now() < deadline, "SSH 操作超时");
+        if let Some(writer) = &mut pipe {
+            match writer.write(input) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => {
+                    input = &input[n..];
+                    if input.is_empty() {
+                        pipe = None; // EOF terminates prepare-jump and sh -s.
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         let mut buf = [0u8; 4096];
         match out.read(&mut buf) {
             Ok(0) => {
                 if let Some(status) = child.0.try_wait()? {
-                    ensure!(status.success(), "远程命令未成功");
+                    ensure!(status.success() && pipe.is_none(), "远程命令未成功");
                     return Ok(reply);
                 }
             }
@@ -529,7 +713,30 @@ pub(super) fn communicate(
                     || e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e.into()),
         }
-        thread::sleep(Duration::from_millis(20));
+        if let Some(writer) = &pipe {
+            // Drain replies while streaming the request. Even if the child
+            // stops reading, the deadline and tab cancellation stay effective.
+            let mut fds = [
+                libc::pollfd {
+                    fd: writer.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: out.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, 20) } < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err.into());
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -537,6 +744,81 @@ pub(super) fn communicate(
 mod tests {
     use super::*;
 
+    #[test]
+    fn worker_wake_is_nonblocking_and_close_on_exec() {
+        let (mut signal, mut wake) = wake_pair().unwrap();
+        for fd in [&signal, &wake] {
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+            let status = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            assert!(status >= 0 && status & libc::O_NONBLOCK != 0);
+        }
+        let mut buf = [0; 8];
+        assert_eq!(
+            wake.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        signal.write_all(&1u64.to_ne_bytes()).unwrap();
+        wake.read_exact(&mut buf).unwrap();
+        assert_eq!(u64::from_ne_bytes(buf), 1);
+    }
+
+    #[test]
+    fn process_cwd_matches_current_directory() {
+        let cwd = process_cwd(std::process::id() as libc::pid_t).unwrap();
+        assert_eq!(
+            cwd.canonicalize().unwrap(),
+            env::current_dir().unwrap().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn child_can_access_controlling_terminal() {
+        let (_master, slave) = open_pair(&size(80, 25, 800, 500)).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "test -t 0 && test -t 1 && test -t 2 && : </dev/tty"])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        let mut child = Process::start(&mut cmd, true).unwrap();
+        assert!(child.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn pty_batch_preserves_fragmented_bytes_and_end_of_stream() {
+        struct Fragmented(usize);
+        impl Read for Fragmented {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                let count = self.0.min(buf.len()).min(4095);
+                buf[..count].fill(42);
+                self.0 -= count;
+                Ok(count)
+            }
+        }
+        let mut stream = Fragmented(32768 + 3);
+        let mut buf = [0; 32768];
+        assert_eq!(read_ready(&mut stream, &mut buf).unwrap(), 32768);
+        assert!(buf.iter().all(|b| *b == 42));
+        assert_eq!(read_ready(&mut stream, &mut buf).unwrap(), 3);
+        assert_eq!(
+            read_ready(&mut stream, &mut buf)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EIO)
+        );
+        let (mut writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        writer.write_all(b"x").unwrap();
+        assert_eq!(read_ready(&mut reader, &mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'x');
+        assert_eq!(
+            read_ready(&mut reader, &mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
     #[test]
     fn pty_geometry_and_descriptor_isolation() {
         let (master, slave) = open_pair(&size(80, 25, 800, 500)).unwrap();
@@ -572,5 +854,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reply, data);
+    }
+
+    #[test]
+    fn large_control_request_reaches_eof() {
+        let data = vec![b'x'; 1_048_593];
+        let mut command = Command::new("wc");
+        command.arg("-c");
+        let reply = execute(
+            None,
+            command,
+            &data,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(reply, data.len().to_string());
     }
 }
