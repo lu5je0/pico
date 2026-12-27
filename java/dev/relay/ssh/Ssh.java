@@ -224,7 +224,8 @@ public final class Ssh implements AutoCloseable {
         Session session=destination;
         if(closed.get()||session==null||!session.isConnected())throw new IOException("SSH 已断开");
         ChannelExec exec=(ChannelExec)session.openChannel("exec");
-        ScheduledFuture<?> deadline=CLOCK.schedule(exec::disconnect,25,TimeUnit.SECONDS);
+        // The installer streams a static binary including the terminal engine.
+        ScheduledFuture<?> deadline=CLOCK.schedule(exec::disconnect,input.length>1024*1024?120:25,TimeUnit.SECONDS);
         try {
             exec.setCommand(command);
             exec.setInputStream(new ByteArrayInputStream(input));

@@ -12,8 +12,8 @@ android {
         applicationId = "dev.relay.ssh"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.1.5"
+        versionCode = 7
+        versionName = "0.1.6"
         val updates = file("update-url.txt").readText().trim()
         require(Regex("https://[a-zA-Z0-9.-]+(:[0-9]+)?/d/[A-Za-z0-9_-]+/").matches(updates))
         buildConfigField("String", "UPDATE_BASE", "\"${updates}\"")

@@ -28,10 +28,18 @@ class RelayInstall(unittest.TestCase):
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <unistd.h>
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "status")) {
         puts("OK");
         return getenv("STATUS_FAIL") != NULL;
+    }
+    if (argc == 2 && !strcmp(argv[1], "color-status"))
+        return access("legacy", F_OK) == 0 || getenv("COLOR_FAIL") != NULL;
+    if (argc == 2 && !strcmp(argv[1], "list")) {
+        const char *listing = getenv("LISTING");
+        fputs(listing ? listing : "ID\tPID\tSTATE\tROWS\tCOLS\n", stdout);
+        return getenv("LIST_FAIL") != NULL;
     }
     puts("Relay SSH managed file: relay-server v1");
     return 1;
@@ -76,6 +84,12 @@ case "$1" in
     is-active) test -f "$HOME/active" ;;
     enable) : > "$HOME/enabled"; test "$2" != --now || : > "$HOME/active" ;;
     start) : > "$HOME/active" ;;
+    restart)
+        test "$2" = relay-ssh.service || exit 85
+        # A new client opening the same directory must be blocked here.
+        if (exec 8<"$HOME/.local/bin"; flock -n 8); then exit 86; fi
+        test -z "$RESTART_FAIL" || exit 87
+        if test -z "$RESTART_STALE"; then rm -f "$HOME/legacy"; fi ;;
     *) exit 83 ;;
 esac
 """)
@@ -84,14 +98,14 @@ esac
         delay.write_text("#!/bin/sh\nexit 0\n")
         delay.chmod(0o700)
 
-    def install(self, program=None, unit=UNIT, success=True, **env):
+    def install(self, program=None, unit=UNIT, success=True, pending=False, **env):
         payload = SCRIPT.replace(b"__RELAY_PROGRAM_B64__", base64.b64encode(
             self.binary if program is None else program)).replace(b"__RELAY_UNIT_B64__", base64.b64encode(unit))
         done = subprocess.run(["/bin/sh", "-s"], input=payload, env={**self.env, **env},
                               cwd=self.home, capture_output=True, timeout=15)
         if success:
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertEqual(done.stdout.splitlines(), [b"RELAY_READY"])
+            self.assertEqual(done.stdout.splitlines(), [b"RELAY_PENDING" if pending else b"RELAY_READY"])
         else:
             self.assertNotEqual(done.returncode, 0)
             self.assertNotIn(b"RELAY_READY", done.stdout)
@@ -111,9 +125,17 @@ esac
         self.bin.write_bytes(self.binary)
         self.bin.chmod(0o700)
         self.assertEqual(probe(current), "RELAY_READY")
+        self.assertEqual(probe(current, COLOR_FAIL="1"), "RELAY_LEGACY")
         self.assertEqual(probe(current, STATUS_FAIL="1"), "RELAY_INSTALL")
-        legacy = template.replace("9692e739dfb4760495fbc508afa341a75ed5ddf1f8ae6bfa2ee07b9b01165b6d", digest)
-        self.assertEqual(probe(legacy), "RELAY_DIRECT")
+        for old, state in (
+            ("9692e739dfb4760495fbc508afa341a75ed5ddf1f8ae6bfa2ee07b9b01165b6d", "RELAY_DIRECT"),
+            ("bf584340d11ad2a9513fbe83678b749c95ad3753fe0801294b02d96872cf5fd2", "RELAY_DIRECT"),
+            ("c4d2c2af5c9836498d1057bfac51952ef3bfdfc3e18832705d67dead5aeeb805", "RELAY_LEGACY"),
+            ("91fd65f75d42a31beef5f9e732d917441f81ff149e57e5dabf9ee5197f7d27d1", "RELAY_LEGACY"),
+        ):
+            legacy = template.replace(old, digest)
+            self.assertEqual(probe(legacy), state)
+            self.assertEqual(probe(legacy, STATUS_FAIL="1"), "RELAY_INSTALL")
         self.bin.write_bytes(b"#!/bin/sh\n: > \"$HOME/ran\"\n")
         self.assertEqual(probe(current), "RELAY_INSTALL")
         self.assertFalse((self.home / "ran").exists())
@@ -151,7 +173,7 @@ esac
         self.assertFalse((self.home / "relative").exists())
         self.assertTrue(self.unit.exists())
 
-    def test_live_update_never_restarts(self):
+    def test_color_capable_update_never_restarts(self):
         self.install()
         upgraded = self.binary + b"test second version" * 25000
         with self.bin.open("rb") as old:
@@ -161,6 +183,52 @@ esac
         calls = self.calls.read_text().splitlines()
         self.assertEqual(calls.count("enable --now " + NAME), 1)
         self.assertFalse(any(c.startswith(("start ", "restart ", "stop ")) for c in calls))
+
+    def test_live_legacy_update_then_retry_while_idle(self):
+        self.install()
+        (self.home / "legacy").touch()
+        upgrade = self.binary + b"color-capable"
+        for state in ("attached", "detached"):
+            listing = f"ID\tPID\tSTATE\tROWS\tCOLS\naa00ff11\t100\t{state}\t32\t60\n"
+            self.install(program=upgrade, pending=True, LISTING=listing)
+            self.assertEqual(self.bin.read_bytes(), upgrade)
+            self.assertNotIn("restart ", self.calls.read_text())
+        inode = self.bin.stat().st_ino
+        self.install(program=upgrade)
+        self.install(program=upgrade)
+        self.assertEqual(self.bin.stat().st_ino, inode)
+        self.assertEqual(self.calls.read_text().splitlines().count("restart " + NAME), 1)
+
+    def test_idle_legacy_update_applies_immediately(self):
+        self.install()
+        (self.home / "legacy").touch()
+        self.install(program=self.binary + b"color-capable")
+        self.assertEqual(self.calls.read_text().splitlines().count("restart " + NAME), 1)
+        self.assertFalse((self.home / "legacy").exists())
+
+    def test_no_restart_without_positive_idle_check(self):
+        self.install()
+        (self.home / "legacy").touch()
+        for env in (dict(STATUS_FAIL="1"), dict(LIST_FAIL="1"), dict(LISTING=""),
+                    dict(LISTING="unknown\n"), dict(LISTING="ID\tPID\tSTATE\tROWS\tCOLS"),
+                    dict(LISTING="ID\tPID\tSTATE\tROWS\tCOLS\n\n")):
+            with self.subTest(env=env):
+                self.install(pending=True, **env)
+        (self.home / "tools/flock").unlink(missing_ok=True)
+        self.install(pending=True)
+        self.assertNotIn("restart ", self.calls.read_text())
+
+    def test_failed_or_stale_restart_is_not_ready(self):
+        self.install()
+        (self.home / "legacy").touch()
+        self.install(success=False, RESTART_FAIL="1")
+        self.install(success=False, RESTART_STALE="1")
+        self.install()
+        self.assertFalse((self.home / "legacy").exists())
+
+    def test_first_start_must_confirm_color(self):
+        self.install(success=False, COLOR_FAIL="1")
+        self.assertNotIn("restart ", self.calls.read_text())
 
     def test_stopped_service(self):
         self.install()

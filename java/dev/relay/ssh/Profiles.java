@@ -27,6 +27,9 @@ final class Profiles {
         JSONArray all = new JSONArray(prefs.getString("list", "[]"));
         for (int i=0; i<all.length(); i++) {
             JSONObject item = all.getJSONObject(i);
+            // Older clients stored a "普通 SSH" decision for the target.
+            // The gateway now has its own opt-out, independent of that choice.
+            if(item.optInt("jump")!=0)item.put("persistent",item.optBoolean("jumpPersistent",true));
             item.put("saved", prefs.contains(secret(item)));
         }
         return all;
@@ -75,6 +78,7 @@ final class Profiles {
                 .put("user",field(in,"user")).put("jump",jump).put("port",port)
                 .put("persistent",in.optBoolean("persistent",true))
                 .put("auth","key".equals(in.optString("auth"))?"key":"password");
+        if(jump!=0)item.put("jumpPersistent",item.getBoolean("persistent"));
         if (index<all.length() && !scope(item).equals(scope(all.getJSONObject(index))))
             ed.remove(secret(item));
         all.put(index,item);

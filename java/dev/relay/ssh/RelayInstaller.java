@@ -47,20 +47,27 @@ final class RelayInstaller {
         return abi==null?null:new RelayInstaller(ctx.getApplicationContext(),abi);
     }
 
-    boolean ready(Ssh.Remote channel,boolean allowDirectOnly) throws Exception {
+    enum State { READY, LEGACY, DIRECT_ONLY, UNAVAILABLE }
+
+    State probe(Ssh.Remote channel) throws Exception {
         byte[] binary=asset("relay-server-"+arch);
         String probe=script("probe.sh").replace("__RELAY_SHA256__",hex(binary));
         String status=channel.exec("sh -s",probe.getBytes(StandardCharsets.UTF_8));
-        if(status.equals("RELAY_READY"))return true;
-        if(status.equals("RELAY_DIRECT"))return allowDirectOnly;
-        if(!status.equals("RELAY_INSTALL"))throw new IOException("无法确认服务状态");
-        return false;
+        return switch(status){
+            case "RELAY_READY" -> State.READY;
+            case "RELAY_LEGACY" -> State.LEGACY;
+            case "RELAY_DIRECT" -> State.DIRECT_ONLY;
+            case "RELAY_INSTALL" -> State.UNAVAILABLE;
+            default -> throw new IOException("无法确认服务状态");
+        };
     }
-    void install(Ssh.Remote channel) throws Exception {
+    boolean install(Ssh.Remote channel) throws Exception {
         String install=script("install.sh")
                 .replace("__RELAY_PROGRAM_B64__",Base64.encodeToString(asset("relay-server-"+arch),Base64.NO_WRAP))
                 .replace("__RELAY_UNIT_B64__",Base64.encodeToString(asset("relay-ssh.service"),Base64.NO_WRAP));
-        if(!channel.exec("sh -s",install.getBytes(StandardCharsets.UTF_8)).endsWith("RELAY_READY"))
-            throw new IOException("用户服务未启动");
+        String result=channel.exec("sh -s",install.getBytes(StandardCharsets.UTF_8));
+        if(result.equals("RELAY_PENDING"))return false;
+        if(!result.equals("RELAY_READY"))throw new IOException("用户服务未启动");
+        return true;
     }
 }

@@ -9,6 +9,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <ghostty/vt.h>
 #include <poll.h>
 #include <pty.h>
 #include <pwd.h>
@@ -121,31 +123,110 @@ bad:
     close(dir); return -1;
 }
 
-/* Replay is text, not a recording of executable terminal controls. Consume
- * control strings even across reads and discard transfer frames and long lines. */
+/* Keep only printable text, CRLF and complete, numeric SGR sequences. Never
+ * replay terminal queries, clipboard commands, image payloads or file transfers. */
+enum { SGR_MAX=128, CARRY_MAX=512 };
 struct history {
     char ring[KEEP], line[LINE+1];
+    char csi[SGR_MAX], carry[CARRY_MAX];
+    unsigned csi_len, carry_len;
     unsigned off, used, len, skip, utf;
-    bool overflow;
+    bool overflow, formatted;
 };
 enum { TEXT, ESC, CSI, STRING, ST, INTERMEDIATE };
+static bool sgr_param(unsigned char c) {
+    return (c>='0' && c<='9') || c==';' || c==':';
+}
+static void begin_csi(struct history *h) {
+    h->skip=CSI;
+    h->csi[0]=27; h->csi[1]='['; h->csi_len=2;
+}
+static void csi_byte(struct history *h,unsigned char c) {
+    if (c>=64 && c<=126) {
+        h->skip=TEXT;
+        if (h->formatted && c=='C' && h->csi_len>=3 && h->csi_len<=6) {
+            // The VT formatter emits a forward move for unoccupied cells.
+            unsigned spaces=0;
+            for (unsigned i=2;i<h->csi_len;i++) {
+                if (h->csi[i]<'0' || h->csi[i]>'9') return;
+                spaces=spaces*10+h->csi[i]-'0';
+            }
+            if (spaces>LINE-h->len) { h->overflow=true; return; }
+            memset(h->line+h->len,' ',spaces);
+            h->len+=spaces;
+            return;
+        }
+        if (c!='m' || !h->csi_len || h->overflow) return;
+        h->csi[h->csi_len++]='m';
+        if (h->csi_len>LINE-h->len) { h->overflow=true; return; }
+        memcpy(h->line+h->len,h->csi,h->csi_len);
+        h->len+=h->csi_len;
+    } else if (h->csi_len && h->csi_len<SGR_MAX-1 && sgr_param(c)) {
+        h->csi[h->csi_len++]=(char)c;
+    } else {
+        h->csi_len=0; // private, intermediate, invalid or oversized sequence
+    }
+}
+static void backspace(struct history *h) {
+    // Skip trailing style changes and erase one UTF-8 character before them.
+    unsigned end=h->len;
+    while (end>=3 && h->line[end-1]=='m') {
+        unsigned i=end-1;
+        while (i && sgr_param(h->line[i-1])) i--;
+        if (i<2 || h->line[i-1]!='[' || h->line[i-2]!=27) break;
+        end=i-2;
+    }
+    if (!end) return;
+    unsigned start=end;
+    while (start && ((unsigned char)h->line[--start]&192)==128) {}
+    memmove(h->line+start,h->line+end,h->len-end);
+    h->len-=end-start;
+}
 static bool replayable(struct history *h) {
-    h->line[h->len]=0;
     const char *bad[]={"::TRZSZ:", "#DATA:", "#MD5:", "#CFG:", "#NAME:", "#NUM:", "#SUCC:",
         "#SIZE:", "#ACT:", "#FAIL:", "#fail:", "#EXIT:", NULL};
     if (h->overflow || h->skip==STRING || h->skip==ST) return false;
-    for (int i=0;bad[i];i++) if (strstr(h->line,bad[i])) return false;
+    // Ignore styling when matching transfer markers split by an SGR change.
+    char plain[LINE+1];
+    unsigned len=0;
+    for (unsigned i=0;i<h->len;i++) {
+        if (h->line[i]!=27) plain[len++]=h->line[i];
+        else while (i<h->len && h->line[i]!='m') i++;
+    }
+    plain[len]=0;
+    for (int i=0;bad[i];i++) if (strstr(plain,bad[i])) return false;
     return true;
 }
+static char pop_history(struct history *h) {
+    char c=h->ring[h->off];
+    h->off=(h->off+1)%KEEP;
+    h->used--;
+    return c;
+}
+static void discard_line(struct history *h) {
+    // A colour may span thousands of lines. Carry a bounded sequence of style
+    // changes from evicted lines so the oldest retained line still has a style.
+    while (h->used) {
+        char c=pop_history(h);
+        if (c=='\n') break;
+        if (c!=27) continue;
+        char seq[SGR_MAX]={27};
+        unsigned n=1;
+        while (h->used && n<sizeof(seq) && seq[n-1]!='m') seq[n++]=pop_history(h);
+        if (seq[n-1]!='m') continue;
+        if (n==3 || (seq[2]=='0' && (seq[3]=='m' || seq[3]==';'))) h->carry_len=0;
+        if (n==3 || (n==4 && seq[2]=='0')) continue;
+        if (h->carry_len+n>CARRY_MAX) h->carry_len=0;
+        memcpy(h->carry+h->carry_len,seq,n);
+        h->carry_len+=n;
+    }
+}
 static void save_line(struct history *h) {
-    if (replayable(h)) {
+    bool safe=replayable(h);
+    if (safe || h->formatted) {
+        if (!safe) h->len=0; // redact the line without shifting the cursor
         unsigned need=h->len+2;
-        while (h->used+need>KEEP) {
-            char c;
-            do {
-                c=h->ring[h->off]; h->off=(h->off+1)%KEEP; h->used--;
-            } while (h->used && c!='\n');
-        }
+        while (h->used+need+h->carry_len>KEEP) discard_line(h);
         for (unsigned i=0;i<need;i++)
             h->ring[(h->off+h->used++)%KEEP]=i<h->len?h->line[i]:(i==h->len?'\r':'\n');
     }
@@ -159,22 +240,23 @@ static void remember(struct history *h,const unsigned char *data,size_t n) {
             else h->skip=c==27?ST:STRING;
             continue;
         }
-        if (!h->utf && c==0x9b) { h->skip=CSI; continue; }
+        if (!h->utf && c==0x9b) { begin_csi(h); continue; }
         if (!h->utf && (c==0x90 || (c>=0x9d && c<=0x9f))) { h->skip=STRING; continue; }
         if (c==27) { h->skip=ESC; h->utf=0; continue; }
         if (h->skip==ESC) {
-            if (c=='[') h->skip=CSI;
+            if (c=='[') begin_csi(h);
             else if (c && strchr("]P^_X",c)) h->skip=STRING;
             else h->skip=(c>=32 && c<=47)?INTERMEDIATE:TEXT;
             continue;
         }
-        if (h->skip) {
-            if (c>=(h->skip==CSI?64:48) && c<=126) h->skip=TEXT;
+        if (h->skip==CSI) { csi_byte(h,c); continue; }
+        if (h->skip==INTERMEDIATE) {
+            if (c>=48 && c<=126) h->skip=TEXT;
             continue;
         }
         if (c=='\n') { h->utf=0; save_line(h); continue; }
         if (c=='\b') {
-            while (h->len && ((unsigned char)h->line[--h->len]&192)==128) {}
+            backspace(h);
             h->utf=0; continue;
         }
         if (c=='\t') c=' ';
@@ -200,20 +282,89 @@ struct session {
     int fd, peer;
     bool exited, jump;
     long long terminate;
+    GhosttyTerminal vt;
     struct history history;
-    unsigned char out[KEEP+LINE], in[BLOCK];
+    unsigned char out[KEEP+LINE+128], in[BLOCK];
     unsigned outlen, inlen;
 };
 static struct peer peers[PEERS];
 static struct session sessions[SLOTS];
-static void replay(struct session *s) {
-    struct history *h=&s->history;
-    s->outlen=0;
+static void write_history(struct session *s,struct history *h) {
+    memcpy(s->out+s->outlen,h->carry,h->carry_len);
+    s->outlen+=h->carry_len;
     for (unsigned i=0;i<h->used;i++) s->out[s->outlen++]=h->ring[(h->off+i)%KEEP];
     if (!h->utf && replayable(h)) {
         memcpy(s->out+s->outlen,h->line,h->len);
         s->outlen+=h->len;
     }
+}
+static bool screen_size(const struct winsize *ws) {
+    return ws->ws_col && ws->ws_col<=512 && ws->ws_row && ws->ws_row<=256;
+}
+static void init_screen(struct session *s,const struct winsize *ws) {
+    if (!screen_size(ws)) return;
+    GhosttyTerminal vt=NULL;
+    if (ghostty_terminal_new(NULL,&vt,ws->ws_col,ws->ws_row)!=GHOSTTY_SUCCESS) return;
+    // This passive mirror has no PTY callback, images, or filesystem access.
+    uint64_t images=0;
+    size_t history=512*1024, lines=384;
+    ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,&images);
+    ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,&history);
+    ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,&lines);
+    s->vt=vt;
+}
+static bool snapshot(struct session *s) {
+    GhosttyTerminal vt=s->vt;
+    if (!vt) return false;
+    GhosttyFormatter fmt=NULL;
+    GhosttyRenderState render=NULL;
+    GhosttyFormatterFormat format=GHOSTTY_FORMATTER_FORMAT_VT;
+    GhosttyFormatterExtras extras=GHOSTTY_FORMATTER_EXTRA_STYLE;
+    GhosttyRenderStateCursor cursor=GHOSTTY_INIT_SIZED(GhosttyRenderStateCursor);
+    GhosttyTerminalScreen screen;
+    bool trim=false,ok=false,visible;
+    uint16_t x,y;
+    size_t count=0;
+    // Shared scratch space: the daemon processes one replay at a time.
+    static uint8_t buf[2*1024*1024];
+    static struct history filtered;
+    if (ghostty_formatter_terminal_new(NULL,&fmt,vt)!=GHOSTTY_SUCCESS ||
+        ghostty_formatter_set(fmt,GHOSTTY_FORMATTER_OPT_EMIT,&format)!=GHOSTTY_SUCCESS ||
+        ghostty_formatter_set(fmt,GHOSTTY_FORMATTER_OPT_TRIM,&trim)!=GHOSTTY_SUCCESS ||
+        ghostty_formatter_set(fmt,GHOSTTY_FORMATTER_OPT_EXTRAS,&extras)!=GHOSTTY_SUCCESS ||
+        ghostty_formatter_format_buf(fmt,buf,sizeof(buf),&count)!=GHOSTTY_SUCCESS ||
+        ghostty_terminal_get(vt,GHOSTTY_TERMINAL_DATA_CURSOR_X,&x)!=GHOSTTY_SUCCESS ||
+        ghostty_terminal_get(vt,GHOSTTY_TERMINAL_DATA_CURSOR_Y,&y)!=GHOSTTY_SUCCESS ||
+        ghostty_terminal_get(vt,GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE,&visible)!=GHOSTTY_SUCCESS ||
+        ghostty_terminal_get(vt,GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,&screen)!=GHOSTTY_SUCCESS ||
+        ghostty_render_state_new(NULL,&render)!=GHOSTTY_SUCCESS ||
+        ghostty_render_state_update(render,vt)!=GHOSTTY_SUCCESS ||
+        ghostty_render_state_get(render,GHOSTTY_RENDER_STATE_DATA_CURSOR,&cursor)!=GHOSTTY_SUCCESS) goto done;
+    // Keep the same allowlist as the text fallback. Generate all non-SGR
+    // controls ourselves from state, never from an untrusted escape sequence.
+    memset(&filtered,0,sizeof(filtered));
+    filtered.formatted=true;
+    remember(&filtered,buf,count);
+    if (screen==GHOSTTY_TERMINAL_SCREEN_ALTERNATE) {
+        memcpy(s->out,"\033[?1049h",8);
+        s->outlen=8;
+    }
+    write_history(s,&filtered);
+    unsigned shape=cursor.visual_style==GHOSTTY_CURSOR_STYLE_BAR?5:
+                   cursor.visual_style==GHOSTTY_CURSOR_STYLE_UNDERLINE?3:1;
+    int n=snprintf((char*)s->out+s->outlen,sizeof(s->out)-s->outlen,
+                   "\033[%u;%uH\033[%u q\033[?25%c",y+1u,x+1u,shape+!cursor.blinking,visible?'h':'l');
+    if (n>0 && (size_t)n<sizeof(s->out)-s->outlen) { s->outlen+=(unsigned)n; ok=true; }
+done:
+    if (render) ghostty_render_state_free(render);
+    if (fmt) ghostty_formatter_free(fmt);
+    return ok;
+}
+static void replay(struct session *s) {
+    s->outlen=0;
+    if (snapshot(s)) return;
+    s->outlen=0;
+    write_history(s,&s->history);
 }
 static void detach(int p) {
     if (peers[p].slot>=0) {
@@ -224,6 +375,7 @@ static void detach(int p) {
     peers[p]=(struct peer){.fd=-1,.slot=-1};
 }
 static void close_session(struct session *s) {
+    if (s->vt) { ghostty_terminal_free(s->vt); s->vt=NULL; }
     if (s->peer>=0) detach(s->peer);
     if (s->fd>=0) {
         pid_t fg=tcgetpgrp(s->fd);
@@ -292,12 +444,19 @@ static bool start_session(struct session *s,const char *id,struct winsize *ws,st
     if (fcntl(master,F_SETFD,FD_CLOEXEC) || fcntl(master,F_SETFL,O_NONBLOCK)) {
         close_session(s); return false;
     }
+    init_screen(s,ws);
     return true;
 }
 static void resize_session(struct session *s,struct winsize *ws,bool redraw) {
     struct winsize old;
     bool same=!ioctl(s->fd,TIOCGWINSZ,&old) && !memcmp(&old,ws,sizeof(old));
     if (ioctl(s->fd,TIOCSWINSZ,ws)) return;
+    if (!same && s->vt && (!screen_size(ws) ||
+            ghostty_terminal_resize(s->vt,ws->ws_col,ws->ws_row,
+                ws->ws_xpixel/ws->ws_col,ws->ws_ypixel/ws->ws_row)!=GHOSTTY_SUCCESS)) {
+        ghostty_terminal_free(s->vt);
+        s->vt=NULL;
+    }
     if (same && redraw) {
         pid_t fg=tcgetpgrp(s->fd);
         if (fg>1 && getsid(fg)==s->pid) kill(-fg,SIGWINCH);
@@ -352,7 +511,7 @@ static void stop_session(int p,const char *prefix,size_t len) {
     reply(p,'K');
 }
 static void request(int p,const char *buf,ssize_t n) {
-    if (n==1 && buf[0]=='S') { reply(p,'K'); return; }
+    if (n==1 && (buf[0]=='S' || buf[0]=='C')) { reply(p,'K'); return; }
     if (n==1 && buf[0]=='I') { list_sessions(p); return; }
     if (buf[0]=='T') { stop_session(p,buf+1,n-1); return; }
     if (n==1 && buf[0]=='X') {
@@ -393,8 +552,8 @@ static void request(int p,const char *buf,ssize_t n) {
             if (!recv(peers[s->peer].fd,&byte,1,MSG_PEEK|MSG_DONTWAIT)) detach(s->peer);
         }
         if (s->fd<0 || s->peer>=0 || s->exited) { reply(p,'B'); return; }
-        replay(s);
         resize_session(s,&ws,true);
+        replay(s);
     } else {
         match=free_slot;
         if (match<0) { reply(p,'L'); return; }
@@ -440,6 +599,7 @@ static void pty_event(struct session *s,short events) {
     if (!s->outlen && (events&(POLLIN|POLLHUP|POLLERR|POLLNVAL))) {
         ssize_t n=read(s->fd,s->out,BLOCK);
         if (n>0) {
+            if (s->vt) ghostty_terminal_vt_write(s->vt,s->out,(size_t)n);
             remember(&s->history,s->out,n);
             if (s->peer>=0) s->outlen=(unsigned)n;
         } else if (n==0 || !retry()) close_session(s);
@@ -535,6 +695,17 @@ static int proxy(int sock) {
     }
 }
 static int client(char op,const char *id,const struct destination *to) {
+    // The installer locks the same directory while checking for an idle
+    // daemon. Release the shared lock on acknowledgement, before PTY I/O.
+    int guard=-1;
+    if (op=='A' || op=='J') {
+        const char *home=getenv("HOME");
+        char path[PATH_MAX];
+        if (home && *home=='/' && snprintf(path,sizeof(path),"%s/.local/bin",home)<(int)sizeof(path)) {
+            guard=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+            if ((guard<0 && errno!=ENOENT) || (guard>=0 && flock(guard,LOCK_SH))) return 1;
+        }
+    }
     int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
     struct timeval limit={.tv_sec=1};
     if (fd<0 || setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&limit,sizeof(limit)) ||
@@ -556,6 +727,7 @@ static int client(char op,const char *id,const struct destination *to) {
     int result=1;
     if (send(fd,command,len,MSG_NOSIGNAL)==(ssize_t)len) {
         ssize_t n=recv(fd,response,sizeof(response),MSG_TRUNC);
+        if (guard>=0) close(guard);
         if (n>1 && n<=(ssize_t)sizeof(response) && op=='I' && response[0]=='K') {
             if (fwrite(response+1,1,n-1,stdout)==(size_t)n-1 && !fflush(stdout)) result=0;
         } else if (n==1 && response[0]=='K' && op!='I') {
@@ -581,11 +753,11 @@ static void usage(FILE *out) {
           "Usage: relay-server list | ls\n"
           "       relay-server stop PREFIX | stop --all  (keep the service running)\n"
           "       relay-server jump ID HOST PORT USER  (start SSH on this gateway; resume with resume ID)\n"
-          "       relay-server attach ID | resume ID | end ID | serve | status | version\n"
+          "       relay-server attach ID | resume ID | end ID | serve | status | color-status | version\n"
           "ID is 32 lowercase hex digits. PREFIX is a unique 8-32 digit prefix.\n",out);
 }
 int main(int argc,char **argv) {
-    if (argc==2 && !strcmp(argv[1],"version")) { puts("relay-server 1.2.0"); return 0; }
+    if (argc==2 && !strcmp(argv[1],"version")) { puts("relay-server 1.2.1"); return 0; }
     if (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) { usage(stdout); return 0; }
     bool serving=argc==2 && !strcmp(argv[1],"serve");
     char op=0;
@@ -596,6 +768,7 @@ int main(int argc,char **argv) {
         op='J'; id=argv[2];
     }
     if (argc==2 && !strcmp(argv[1],"status")) op='S';
+    if (argc==2 && !strcmp(argv[1],"color-status")) op='C';
     if (argc==2 && (!strcmp(argv[1],"list") || !strcmp(argv[1],"ls"))) op='I';
     if (argc==3) {
         if (!strcmp(argv[1],"stop") && !strcmp(argv[2],"--all")) op='X';

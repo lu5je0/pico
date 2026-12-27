@@ -175,7 +175,7 @@ public final class KeyboardView extends FrameLayout {
         Key[] bottomLetters=symbols?chars("'\";(){}", "", true):chars("zxcvbnm", "@.#`?!|", true);
         if(ime&&!symbols)bottomLetters[0]=fn("Separator","'词").style(1.44f,16);
         rows = new Key[][]{
-                {esc, prefix, ctrl, alt, left, fn("ArrowDown",""), fn("ArrowUp",""), right},
+                {esc, ctrl, prefix, alt, left, fn("ArrowDown",""), fn("ArrowUp",""), right},
                 shortcuts,
                 symbols ? chars(DIGITS, PUNCT, false) : chars("qwertyuiop", DIGITS, false),
                 symbols ? chars("~`_+=|\\<>?", "", false) : chars("asdfghjkl", "-/:;()~'\"", false),

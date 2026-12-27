@@ -194,7 +194,6 @@ public final class MainActivity extends Ui {
                 TextView name=code("↪ "+name(via),12,BLUE);name.setMaxWidth(dp(89));add(line,name,-2,39);
             }
             action(line,()->connect(h,picking));
-            line.setOnLongClickListener(v->{requestInstall(h);return true;});
             add(line,icon("more","管理 "+name(h),DIM,()->editMenu(h)),45,-1);
             add(rows,line,-1,78);
         }
@@ -203,6 +202,7 @@ public final class MainActivity extends Ui {
         sheet(name(h),false);
         choice("term",YELLOW,"连接",userHost(h),()->connect(h,picking));
         choice("plus",GREEN,"在新标签页中连接",null,()->connect(h,true));
+        installChoice(h);
         choice("server",BLUE,"编辑服务器",path(h),()->{
             if(used(id(h)))toast("请先关闭这台服务器和关联的标签页");else editor(h);
         });
@@ -278,7 +278,7 @@ public final class MainActivity extends Ui {
         keep.setText("断线保留会话");keep.setTextColor(FG);keep.setTextSize(16);
         keep.setChecked(h.optBoolean("persistent",true));
         add(persistence,keep,-1,44);
-        add(persistence,text("优先使用已运行的 Relay Server，未安装时使用普通 SSH。长按服务器或标签页可安装。",13,DIM),-1,-2);
+        add(persistence,text("优先使用已运行的 Relay Server，未安装时使用普通 SSH。点服务器右侧的 ⋮ 可安装。",13,DIM),-1,-2);
         gap(fields,16);
         class Draft {
             boolean key="key".equals(h.optString("auth"));
@@ -293,13 +293,17 @@ public final class MainActivity extends Ui {
                     choice("term",BLUE,"密码","首次连接时输入",()->{key=false;render();});
                 }),-1,72);
                 JSONObject via=find(jump);
+                keep.setText(via==null?"断线保留会话":"通过跳板机保留会话");
                 add(proxy,option("jump",GREEN,via==null?"直连":name(via),via==null?"不使用跳板机":userHost(via),()->{
                     hideIme();
                     if(edit&&gateway(id(h))){toast("这台服务器正在被用作跳板机");return;}
                     sheet("选择跳板机",false);
                     choice("go",FG,"直连","不使用跳板机",()->{jump=0;render();});
                     for(JSONObject j:servers)if(id(j)!=draftId&&j.optInt("jump")==0)
-                        choice("server",GREEN,name(j),userHost(j),()->{jump=id(j);render();});
+                        choice("server",GREEN,name(j),userHost(j),()->{
+                            if(jump!=id(j))keep.setChecked(true);
+                            jump=id(j);render();
+                        });
                 }),-1,72);
                 hint.setText(via==null?"可以选择已保存的直连服务器作为跳板机。":
                         "持久会话由 "+name(via)+" 上的 OpenSSH 连接目标。使用跳板机上的密钥，或在终端输入目标密码。普通 SSH 使用手机保存的凭据。");
@@ -333,7 +337,8 @@ public final class MainActivity extends Ui {
         final String sessionKey;
         boolean suspended,resumable,ending;
         private volatile boolean persistent;
-        private String mode="普通 SSH";
+        private volatile String mode="普通 SSH";
+        private volatile boolean legacy;
         TextView title;
         final TerminalView display;
         final RimeEngine chinese=new RimeEngine(MainActivity.this,this);
@@ -368,13 +373,14 @@ public final class MainActivity extends Ui {
             final boolean install=request==Start.INSTALL;
             if(transfer!=null)transfer.close();
             if(ime){stopIme();if(currentTab==this&&keyboard!=null)keyboard.setIme(false);}
-            suspended=false;persistent=false;mode="普通 SSH";
+            suspended=false;persistent=false;legacy=false;mode="普通 SSH";
             connected=false;ended=false;reason="";display.reset();
             final class Source implements Ssh.Listener{
                 final Ssh ssh=new Ssh(this);
                 final TransferFiles.Port port=files.new Port(name(host),display,ssh,
                         ()->live(ssh)&&currentTab==Tab.this&&page.equals("term"));
                 NativePrompts.Auth target,proxy;
+                boolean pendingUpdate;
                 long since;
                 public boolean resuming(){return recovering;}
                 public void prepare(){
@@ -404,7 +410,13 @@ public final class MainActivity extends Ui {
                     catch(Exception e){return false;}
                 }
                 public String prepareRelay(Ssh.Remote remote) throws Exception {
-                    if(!live(ssh)||(!install&&!host.optBoolean("persistent",true)))return null;
+                    if(!live(ssh))return null;
+                    boolean via=host.optInt("jump")!=0;
+                    String owner=via?"跳板机":"服务器";
+                    if(!install&&!host.optBoolean("persistent",true)){
+                        mode="普通 SSH · 已关闭"+(via?"跳板机持久会话":"断线保留会话");
+                        return null;
+                    }
                     try {
                         RelayInstaller installer=RelayInstaller.detect(MainActivity.this,remote);
                         if(installer==null){
@@ -412,11 +424,23 @@ public final class MainActivity extends Ui {
                             if(install)runOnUiThread(()->{if(live(ssh))toast("Relay Server 需要 Linux x86_64 或 aarch64");});
                             return null;
                         }
-                        if(!installer.ready(remote,!install&&host.optInt("jump")==0)){
-                            // Only this specific long-press request may modify the server.
-                            // Ordinary opens, restores and retries never inherit permission.
-                            if(!install||!live(ssh))return null;
-                            installer.install(remote);
+                        RelayInstaller.State state=installer.probe(remote);
+                        if(!live(ssh))return null;
+                        if(install&&state!=RelayInstaller.State.READY){
+                            // Only a confirmed menu action may change the first hop.
+                            if(!installer.install(remote)){
+                                pendingUpdate=true;
+                                ssh.close();
+                                return null;
+                            }
+                        }else if(state==RelayInstaller.State.UNAVAILABLE){
+                            mode="普通 SSH · "+owner+"未检测到可用的 Relay Server";
+                            return null;
+                        }else if(via&&state==RelayInstaller.State.DIRECT_ONLY){
+                            mode="普通 SSH · 跳板机的旧版服务只支持直连，请更新";
+                            return null;
+                        }else{
+                            legacy=state!=RelayInstaller.State.READY;
                         }
                         if(!live(ssh))return null;
                         if(install&&!host.optBoolean("persistent",true)){
@@ -432,7 +456,7 @@ public final class MainActivity extends Ui {
                         return sessionKey;
                     } catch(InterruptedException e){throw e;}
                     catch(Exception unavailable){
-                        mode="普通 SSH · Relay Server 不可用";
+                        mode="普通 SSH · 无法检查"+owner+"上的 Relay Server";
                         if(install)runOnUiThread(()->{if(live(ssh))toast("未能启用 Relay Server，请检查用户级 systemd。已使用普通 SSH");});
                         return null;
                     }
@@ -456,6 +480,14 @@ public final class MainActivity extends Ui {
                     proxy=null;target=null;
                     runOnUiThread(()->{
                         if(!live(ssh))return;
+                        if(pendingUpdate){
+                            removeTab(Tab.this,true);
+                            new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("已更新文件，旧服务仍在运行")
+                                .setMessage("原有会话已保留。请先保存工作，在服务所在主机用 relay-server list 检查会话，结束全部会话后再点一次「安装 Relay Server」。只断开连接仍会保留会话。")
+                                .setPositiveButton("知道了",null).show();
+                            return;
+                        }
                         boolean attached=connected&&persistent;
                         reason=cause;connected=false;ended=true;
                         if(attached&&(ssh.relayResult()==Ssh.RelayResult.FINISHED
@@ -549,24 +581,32 @@ public final class MainActivity extends Ui {
         }
         openTab(h,Start.OPEN);
     }
+    private void installChoice(JSONObject host){
+        JSONObject via=find(host.optInt("jump"));
+        String detail=via==null?"在新标签页开启持久会话":"安装到跳板机 "+name(via);
+        choice("server",GREEN,"安装 Relay Server",detail,()->requestInstall(host));
+    }
     private void requestInstall(JSONObject host){
         JSONObject via=find(host.optInt("jump"));
         if(host.optInt("jump")!=0&&via==null){toast("找不到跳板机");return;}
         String location=via==null?userHost(host):"仅安装到跳板机 "+name(via)+" · "+userHost(via)
                 +"\n\n由跳板机上的 OpenSSH 连接 "+userHost(host)+"。首次连接请核对目标指纹，使用跳板机密钥或在终端输入密码。";
-        confirm("安装 Relay Server？",location+"\n\n通过 SSH 安装到 ~/.local/bin/relay-server，启用用户服务 relay-ssh.service。\n\n将在新标签页中开启持久会话，已有连接保持不变。",
+        confirm("安装 Relay Server？",location+"\n\n通过 SSH 安装到 ~/.local/bin/relay-server，启用用户服务 relay-ssh.service。\n\n安装后在新标签页连接。升级遇到已有会话时会保留它们，暂不重启服务。",
                 "安装并连接",()->openTab(host,Start.INSTALL));
     }
     private void openTab(JSONObject h,Start request){
         picking=false;
         Tab t=new Tab(h);openTabs.add(t);currentTab=t;terminal();t.start(request);
     }
-    private void removeTab(Tab tab){
+    private void removeTab(Tab tab){removeTab(tab,false);}
+    private void removeTab(Tab tab,boolean pendingUpdate){
         int index=openTabs.indexOf(tab);
         if(index<0)return;
         openTabs.remove(index).close();
         if(currentTab==tab)currentTab=openTabs.isEmpty()?null:openTabs.get(Math.max(0,index-1));
-        rememberTabs();syncService();terminal();
+        rememberTabs();syncService();
+        if(pendingUpdate&&(!page.equals("term")||currentTab==null||currentTab.suspended))home(false);
+        else terminal();
     }
     private void closeTab(){
         Tab tab=currentTab;
@@ -631,7 +671,7 @@ public final class MainActivity extends Ui {
                 t.display.setTranslationX(dp(dx));t.display.setAlpha(.8f);
                 t.display.animate().translationX(0).alpha(1).setDuration(150).start();
             });
-            holder.setOnLongClickListener(v->{if(!current){currentTab=t;terminal();}menu(true);return true;});
+            holder.setOnLongClickListener(v->{if(!current){currentTab=t;terminal();}menu(false);return true;});
             add(tabs,holder,-2,TAB_BAR_DP);
         }
         // Split the viewport evenly unless long names require horizontal scrolling.
@@ -651,7 +691,7 @@ public final class MainActivity extends Ui {
             }
         });
         add(bar,icon("plus","新建标签页",FG,()->home(true)),36,-1);
-        add(bar,icon("more","会话菜单",FG,()->menu(false)),32,-1);
+        add(bar,icon("more","会话菜单",FG,()->menu(true)),32,-1);
         FrameLayout viewing=new FrameLayout(this);fill(p,viewing);
         ViewParent old=selected.display.getParent();
         if(old instanceof ViewGroup)((ViewGroup)old).removeView(selected.display);
@@ -782,7 +822,7 @@ public final class MainActivity extends Ui {
         add(sheetBody,controls,-1,48);
         gap(sheetBody,6);
     }
-    private void menu(boolean longPress){
+    private void menu(boolean fromOverflow){
         Tab t=currentTab;
         sheet("会话菜单",false);
         choice("close",RED,"关闭当前标签页","断开连接  ·  "+name(t.host),()->{
@@ -795,12 +835,16 @@ public final class MainActivity extends Ui {
             }else if(t.resumable)confirm("移除本地标签页？","无法确认远端会话状态。移除后，本机将失去此会话的恢复入口。","移除",this::closeTab);
             else if(t.ended)closeTab();else confirm("关闭 "+name(t.host)+"？","此标签页对应的 SSH 连接将断开。","关闭",this::closeTab);
         });
-        if(longPress&&!t.resumable&&!t.persistent)
-            choice("server",GREEN,"安装 Relay Server","在新标签页开启持久会话",()->requestInstall(t.host));
+        if(fromOverflow&&(t.legacy||(!t.resumable&&!t.persistent)))installChoice(t.host);
         choice("jump",GREEN,"连接详情",path(t.host)+" · "+t.state(),()->{
             sheet(name(t.host),false);
             add(sheetBody,code(userHost(t.host),14,FG),-1,38);
-            add(sheetBody,text(t.resumable?(t.host.optInt("jump")==0?"持久会话 · Relay Server":"持久会话 · 跳板机上的 Relay Server"):t.mode,14,t.resumable?GREEN:DIM),-1,32);
+            JSONObject via=find(t.host.optInt("jump"));
+            if(via!=null)add(sheetBody,code("↪ "+userHost(via),13,DIM),-1,30);
+            String status=t.resumable?(via==null?"持久会话 · Relay Server":"持久会话 · 跳板机上的 Relay Server"):t.mode;
+            TextView statusText=text(status,14,t.resumable?GREEN:DIM);
+            pad(statusText,0,6);add(sheetBody,statusText,-1,-2);
+            if(t.legacy)add(sheetBody,text("旧版服务只回放纯文本。更新服务后可恢复颜色和光标。",13,YELLOW),-1,-2);
             if(t.resumable){
                 LinearLayout info=row();
                 fill(info,code("ID   "+t.sessionKey.substring(0,8),14,FG));

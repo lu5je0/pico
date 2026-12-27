@@ -6,6 +6,22 @@ export LC_ALL=C
 fail() { printf 'Relay SSH: %s\n' "$*" >&2; exit 1; }
 digest() { sum=$(sha256sum < "$1") || return 1; printf '%s\n' "${sum%% *}"; }
 managed() { grep -aFq 'Relay SSH managed file: relay-server v1' "$1"; }
+wait_ready() {
+    n=0
+    while [ "$n" -lt 15 ]; do
+        if "$bin" status >/dev/null 2>&1; then return 0; fi
+        n=$((n + 1))
+        sleep 0.2
+    done
+    return 1
+}
+color_ready() { "$bin" color-status >/dev/null 2>&1; }
+idle() {
+    # Preserve the trailing newline with a sentinel. Empty, truncated or
+    # unfamiliar output cannot prove that there are no detached sessions.
+    sessions=$("$bin" list 2>/dev/null && printf .) || return 1
+    [ "$sessions" = "$(printf 'ID\tPID\tSTATE\tROWS\tCOLS\n.')" ]
+}
 cleanup() {
     if [ -n "$tmp_bin" ]; then rm -f "$tmp_bin"; fi
     if [ -n "$tmp_unit" ]; then rm -f "$tmp_unit"; fi
@@ -36,8 +52,10 @@ install_relay() {
     unit=$unit_dir/$name
     mkdir -p "$bin_dir" "$unit_dir"
     exec 9<"$bin_dir"
+    locked=no
     if command -v flock >/dev/null 2>&1; then
         flock -w 10 9 || fail "another Relay SSH installation is busy"
+        locked=yes
     fi
     for file in "$bin" "$unit"; do
         if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
@@ -85,8 +103,7 @@ UNIT
         fi
     fi
 
-    # Rename in the destination directories. A live daemon keeps its existing
-    # executable and PTYs; the new binary is used at the next normal start.
+    # Atomic replacement keeps the running daemon and all its PTYs intact.
     if [ "$installed_hash" != "$new_hash" ] || [ ! -x "$bin" ]; then
         chmod 700 "$tmp_bin"
         mv -f "$tmp_bin" "$bin"
@@ -101,21 +118,31 @@ UNIT
     fi
     fragment=$(systemctl --user show -p FragmentPath --value "$name")
     [ "$fragment" -ef "$unit" ] || fail "systemd --user could not load $unit"
-    # Never trigger a restart or kill a session during an update.
+    running=no
+    if systemctl --user is-active --quiet "$name"; then running=yes; fi
     if ! systemctl --user is-enabled --quiet "$name"; then
         systemctl --user enable --now "$name"
-    elif ! systemctl --user is-active --quiet "$name"; then
+    elif [ "$running" = no ]; then
         systemctl --user start "$name"
     fi
-    n=0
-    while [ "$n" -lt 15 ]; do
-        if "$bin" status >/dev/null 2>&1; then
-            printf '%s\n' RELAY_READY
+    if [ "$running" = yes ]; then
+        # New attach/jump clients take the same directory lock while opening
+        # their PTYs. Only restart a responsive, verifiably idle old daemon.
+        if ! "$bin" status >/dev/null 2>&1; then
+            echo RELAY_PENDING
             return
         fi
-        n=$((n + 1))
-        sleep 0.2
-    done
-    fail "Relay Server did not become ready; see journalctl --user -u $name"
+        if color_ready; then
+            echo RELAY_READY
+            return
+        fi
+        if [ "$locked" != yes ] || ! idle; then
+            echo RELAY_PENDING
+            return
+        fi
+        systemctl --user restart "$name"
+    fi
+    wait_ready && color_ready || fail "updated Relay Server did not become ready; see journalctl --user -u $name"
+    echo RELAY_READY
 }
 install_relay </dev/null

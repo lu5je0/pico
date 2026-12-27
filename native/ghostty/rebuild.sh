@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
-# Linux x86-64 host, NDK r28c. Uses upstream's offline libghostty-vt release build.
+# Linux x86-64 host. Only the Android targets need NDK r28c.
 set -euo pipefail
-: "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the unpacked Android NDK r28c}"
-export ANDROID_NDK_HOME="$(realpath "$ANDROID_NDK_HOME")"
+case "${1:-}" in
+  "") targets=(arm64-v8a x86_64 linux-x86_64 linux-aarch64) ;;
+  --linux-only) targets=(linux-x86_64 linux-aarch64) ;;
+  --android-only) targets=(arm64-v8a x86_64) ;;
+  *) echo "Usage: $0 [--linux-only|--android-only]" >&2; exit 2 ;;
+esac
+if [[ ${1:-} != --linux-only ]]; then
+  : "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the unpacked Android NDK r28c}"
+  ANDROID_NDK_HOME="$(realpath "$ANDROID_NDK_HOME")"
+  export ANDROID_NDK_HOME
+fi
 dest="$(cd "$(dirname "$0")" && pwd)"
 work="${RELAY_VT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/relay-ssh/libghostty-vt-1.1.0}"
 mkdir -p "$work"
@@ -22,12 +31,15 @@ tar -xJf zig.tar.xz
 root=$PWD
 export ZIG_GLOBAL_CACHE_DIR="$root/global"
 cd libghostty-vt-1.1.0
-for abi in arm64-v8a x86_64; do
-  arch=$abi
-  if [[ $abi == arm64-v8a ]]; then arch=aarch64; fi
+for abi in "${targets[@]}"; do
+  case "$abi" in
+    arm64-v8a) target=aarch64-linux-android.26 ;;
+    x86_64) target=x86_64-linux-android.26 ;;
+    linux-*) target="${abi#linux-}-linux-musl" ;;
+  esac
   export ZIG_LOCAL_CACHE_DIR="$root/cache-$abi"
   "$root/zig-x86_64-linux-0.17.1/zig" build --system ../libghostty-vt-1.1.0-deps \
-      --prefix "../out-$abi" -Dtarget="$arch-linux-android.26" -Dcpu=baseline \
+      --prefix "../out-$abi" -Dtarget="$target" -Dcpu=baseline \
       -Doptimize=ReleaseSmall -Dsimd=false -Dstrip=true -j8
   install -Dm644 "$root/out-$abi/lib/libghostty-vt.a" "$dest/$abi/libghostty-vt.a"
 done
