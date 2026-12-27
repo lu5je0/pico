@@ -69,8 +69,9 @@ cargo test --locked --manifest-path shared/pico-core/Cargo.toml --features ffi -
 bash tools/build-core.sh --host
 python3 -B tools/test-mi-key-click.py
 mkdir -p android/build/host
-javac --release 17 -d android/build/host android/src/main/java/dev/relay/ssh/GitHubAssets.java android/tests/GitHubAssetsTest.java
+javac --release 17 -d android/build/host android/src/main/java/dev/relay/ssh/{GitHubAssets,UpdateFeed}.java android/tests/{GitHubAssets,UpdateFeed}Test.java
 java -cp android/build/host dev.relay.ssh.GitHubAssetsTest
+java -cp android/build/host dev.relay.ssh.UpdateFeedTest
 bash tools/check-ssh-deps.sh
 python3 -B tools/test-ssh.py
 python3 -B tools/test-recovery.py

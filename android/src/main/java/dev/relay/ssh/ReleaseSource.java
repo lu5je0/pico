@@ -37,13 +37,13 @@ final class ReleaseSource {
     private static final int MAX_MANIFEST = 64 * 1024;
     private static final long MAX_APK = 128L * 1024 * 1024;
     private final Context context;
-    private final String baseUrl;
+    private final UpdateFeed feed;
     private volatile HttpsURLConnection active;
     private volatile boolean cancelled;
 
-    ReleaseSource(Context ctx, String baseUrl) {
+    ReleaseSource(Context ctx, UpdateFeed feed) {
         context = ctx.getApplicationContext();
-        this.baseUrl = baseUrl;
+        this.feed = feed;
     }
 
     static final class Release {
@@ -163,15 +163,24 @@ final class ReleaseSource {
         long deadline = SystemClock.elapsedRealtime() + (manifest ? 45000 : expected > MAX_APK ? 2700000 : 600000);
         HttpsURLConnection connection = null;
         try {
-            URI uri = GitHubAssets.asset(baseUrl, filename);
+            URI uri = feed.asset(filename);
+            // A cached GitHub "latest" redirect can outlive a new release.
+            if (manifest && !feed.isTransfer())
+                uri = URI.create(uri.toASCIIString() + "?check=" + System.currentTimeMillis() / 60000);
             int status;
             for (int hop = 0; ; hop++) {
                 ensureActive();
                 active = connection = open(uri);
                 ensureActive();
                 status = connection.getResponseCode();
-                if (!GitHubAssets.redirect(status)) break;
-                uri = GitHubAssets.follow(uri, connection.getHeaderField("Location"), hop);
+                // Legacy transfer bundles use one fixed grammar filename.
+                // Retry only a missing model, before writing any bytes.
+                if (status == 404 && hop == 0 && feed.isTransfer()
+                        && filename.startsWith("wanxiang-lts-zh-hans-") && filename.endsWith(".gram")) {
+                    uri = feed.asset(GrammarModel.NAME);
+                } else if (GitHubAssets.redirect(status)) {
+                    uri = feed.follow(uri, connection.getHeaderField("Location"), hop);
+                } else break;
                 connection.disconnect();
                 active = connection = null;
             }

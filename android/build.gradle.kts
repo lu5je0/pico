@@ -18,10 +18,9 @@ android {
         applicationId = "dev.relay.ssh"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.1.15"
-        buildConfigField("String", "UPDATE_BASE", "\"$releases/latest/download/\"")
-        buildConfigField("String", "MODEL_BASE", "\"$releases/download/wanxiang/\"")
+        versionCode = 17
+        versionName = "0.1.16"
+        buildConfigField("String", "RELEASES", "\"$releases/\"")
     }
     androidResources.noCompress += "zip"
     buildFeatures.buildConfig = true

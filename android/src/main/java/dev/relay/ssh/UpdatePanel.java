@@ -21,6 +21,7 @@ final class UpdatePanel {
     static final int INSTALL_PERMISSION = 301;
     private final Ui ui;
     private final Executor worker;
+    private final UpdateSources sources;
     private LinearLayout body;
     private ReleaseSource active;
     private ReleaseSource.Release release;
@@ -37,11 +38,13 @@ final class UpdatePanel {
     UpdatePanel(Ui ui, Executor worker) {
         this.ui = ui;
         this.worker = worker;
+        this.sources = new UpdateSources(ui);
     }
 
     void open(boolean connected) {
         ui.sheet("检查更新", false);
         this.connected = connected;
+        sources.addRow(this::editSources);
         body = ui.col();
         ui.pad(body, 3, 4);
         ui.add(ui.sheetBody, body, -1, -2);
@@ -51,12 +54,25 @@ final class UpdatePanel {
         check();
     }
 
+    private void editSources() {
+        if (awaitingPermission || (active != null && release != null) || (modelJob != null && model != null)) {
+            ui.toast("请先完成或取消下载");
+            return;
+        }
+        sources.edit(() -> {
+            // Ignore callbacks from the old source, including an in-flight model check.
+            if (modelJob != null) modelJob.cancel();
+            modelJob = null;
+            if (body != null) open(connected);
+        });
+    }
+
     // Checking either manifest never downloads the corresponding payload.
     private void checkModel(){
         if(modelJob!=null){showModel();return;}
         model=null;
         modelNote="";
-        ReleaseSource job=modelJob=new ReleaseSource(ui,BuildConfig.MODEL_BASE);
+        ReleaseSource job=modelJob=new ReleaseSource(ui,sources.current());
         showModel();
         worker.execute(()->{
             try{
@@ -135,7 +151,7 @@ final class UpdatePanel {
     private void downloadModel(){
         if(modelJob!=null||model==null)return;
         GrammarModel target=model;
-        ReleaseSource job=modelJob=new ReleaseSource(ui,BuildConfig.MODEL_BASE);
+        ReleaseSource job=modelJob=new ReleaseSource(ui,sources.current());
         modelPercent=0;
         modelNote="";
         showModel();
@@ -256,7 +272,7 @@ final class UpdatePanel {
         header("正在检查更新…", "update", YELLOW);
         progress(true);
         ui.add(body, ui.link("取消", ui::hideSheet), -1, 46);
-        ReleaseSource job = active = new ReleaseSource(ui, BuildConfig.UPDATE_BASE);
+        ReleaseSource job = active = new ReleaseSource(ui, sources.current());
         worker.execute(() -> {
             try {
                 // Clean files orphaned by process termination, including the last successful upgrade.
@@ -307,7 +323,7 @@ final class UpdatePanel {
         TextView status = ui.text("正在下载  0%", 14, DIM);
         ui.add(body, status, -1, 34);
         ui.add(body, ui.link("取消下载", () -> { cancel(); available("已取消下载"); }), -1, 46);
-        ReleaseSource job = active = new ReleaseSource(ui, BuildConfig.UPDATE_BASE);
+        ReleaseSource job = active = new ReleaseSource(ui, sources.current());
         worker.execute(() -> {
             try {
                 File apk = job.download(target, value -> ui.runOnUiThread(() -> {
@@ -344,7 +360,7 @@ final class UpdatePanel {
             progress(true);
             File file = ready;
             ReleaseSource.Release target = release;
-            ReleaseSource job = active = new ReleaseSource(ui, BuildConfig.UPDATE_BASE);
+            ReleaseSource job = active = new ReleaseSource(ui, sources.current());
             worker.execute(() -> {
                 try {
                     ReleaseSource.verify(ui, file, target);
