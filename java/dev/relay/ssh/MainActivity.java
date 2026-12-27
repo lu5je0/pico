@@ -1,0 +1,875 @@
+package dev.relay.ssh;
+
+import android.content.ClipboardManager;
+import android.app.*;
+import android.content.*;
+import android.content.pm.PackageManager;
+import android.graphics.*;
+import android.os.*;
+import android.text.*;
+import android.view.*;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public final class MainActivity extends Ui {
+    private static final String FONT_PREF="terminalFontSp", HIDE_STATUS="hideStatus";
+    private enum Gap {
+        SIDE("sideDp","终端左右边距",TerminalView.DEFAULT_SIDE_DP,TerminalView.MAX_SIDE_DP),
+        TOP("terminalTopDp","终端上边距",TerminalView.DEFAULT_VERTICAL_DP,TerminalView.MAX_VERTICAL_DP),
+        BOTTOM("terminalBottomDp","终端下边距",TerminalView.DEFAULT_VERTICAL_DP,TerminalView.MAX_VERTICAL_DP),
+        KEYBOARD("keyboardGapDp","键盘底部安全区",KeyboardView.AUTO_GAP,KeyboardView.MAX_GAP_DP),
+        LIFT("keyboardLiftDp","键盘上移",KeyboardView.DEFAULT_LIFT_DP,KeyboardView.MAX_LIFT_DP);
+        final String key,title;
+        final int initial,max;
+        Gap(String key,String title,int initial,int max){this.key=key;this.title=title;this.initial=initial;this.max=max;}
+    }
+    private SharedPreferences settings;
+    private KeyHaptics haptics;
+    private Profiles profiles;
+    private NativePrompts prompts;
+    private UpdatePanel updates;
+    private TransferFiles files;
+    private final ExecutorService workers=Executors.newCachedThreadPool();
+    private final ArrayList<JSONObject> servers=new ArrayList<>();
+    private final ArrayList<Tab> openTabs=new ArrayList<>();
+    private Tab currentTab;
+    private String page="home";
+    private boolean picking,foreground,search;
+    private volatile boolean destroyed;
+    private TextView message,zoomLabel;
+    private KeyboardView keyboard;
+    private LinearLayout zoomBox;
+    private ScrollView list;
+    private String query="";
+    @Override public void onCreate(Bundle b){
+        super.onCreate(b);
+        settings=getPreferences(MODE_PRIVATE);
+        haptics=new KeyHaptics(this,settings);
+        profiles=new Profiles(this);
+        prompts=new NativePrompts(this,profiles);
+        updates=new UpdatePanel(this,workers);
+        files=new TransferFiles(this);
+        refresh();
+        restoreTabs();
+        home(false);
+    }
+    // Store session handles, never terminal bytes, input, passwords, or private keys.
+    private void rememberTabs(){
+        JSONArray saved=new JSONArray();
+        for(Tab t:openTabs)if(t.resumable&&!t.closed){
+            saved.put(new JSONArray().put(id(t.host)).put(t.sessionKey));
+        }
+        settings.edit().putString("relay.tabs",saved.toString())
+                .putString("relay.last",currentTab==null?"":currentTab.sessionKey).apply();
+    }
+    private void restoreTabs(){
+        String last=settings.getString("relay.last","");
+        try{
+            JSONArray saved=new JSONArray(settings.getString("relay.tabs","[]"));
+            for(int i=0;i<saved.length();i++){
+                JSONArray item=saved.getJSONArray(i);
+                JSONObject host=find(item.getInt(0));
+                String key=item.getString(1);
+                if(host==null||!host.optBoolean("persistent",true)||!key.matches("[0-9a-f]{32}"))continue;
+                Tab t=new Tab(host,key);
+                t.resumable=t.suspended=t.ended=true;
+                t.reason="点按恢复持久会话";
+                openTabs.add(t);
+                if(currentTab==null||last.equals(key))currentTab=t;
+            }
+        }catch(org.json.JSONException ignored){}
+    }
+    private void askNotifications(){
+        if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED
+                && !getPreferences(MODE_PRIVATE).getBoolean("notificationAsked",false)){
+            getPreferences(MODE_PRIVATE).edit().putBoolean("notificationAsked",true).apply();
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},17);
+        }
+    }
+    private void refresh(){
+        try{
+            JSONArray a=profiles.list();servers.clear();
+            for(int i=0;i<a.length();i++)servers.add(a.getJSONObject(i));
+        }catch(Exception e){toast("读取服务器列表失败");}
+    }
+    private JSONObject find(int id){for(JSONObject h:servers)if(h.optInt("id")==id)return h;return null;}
+    private int id(JSONObject h){return h.optInt("id");}
+    private String name(JSONObject h){return h.optString("name");}
+    private String userHost(JSONObject h){
+        return h.optString("user")+"@"+h.optString("host")+(h.optInt("port")==22?"":":"+h.optInt("port"));
+    }
+    private String path(JSONObject h){
+        JSONObject j=find(h.optInt("jump"));
+        return j==null?"直连":"经 "+name(j);
+    }
+    private boolean gateway(int id){for(JSONObject h:servers)if(h.optInt("jump")==id)return true;return false;}
+    private boolean used(int id){
+        for(Tab t:openTabs)if(id(t.host)==id||t.host.optInt("jump")==id)return true;
+        return false;
+    }
+    private void hideIme(){getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);}
+    private LinearLayout page(String s){
+        hideIme();hideSheet();root.removeCallbacks(hideZoom);root.removeAllViews();message=null;keyboard=null;zoomBox=null;zoomLabel=null;
+        statusArea(s.equals("term"),settings.getBoolean(HIDE_STATUS,false));
+        LinearLayout p=col();root.addView(p,new FrameLayout.LayoutParams(-1,-1));
+        if(!s.equals(page))enter(p,8,160);
+        page=s;return p;
+    }
+    private void home(boolean pick){
+        refresh();picking=pick;search=false;query="";
+        LinearLayout screen=page("home"),bar=row();
+        pad(bar,16,0);add(screen,bar,-1,68);
+        if(pick)add(bar,icon("back","返回",FG,this::terminal),40,46);else gap(bar,6);
+        fill(bar,heading(pick?"新建标签页":"服务器",pick?22:27));
+        add(bar,icon("search","搜索服务器",FG,()->{
+            bar.removeAllViews();search=true;
+            EditText e=input("","搜索名称、主机或用户名");fill(bar,e);
+            add(bar,link("取消",()->home(pick)),62,48);
+            e.addTextChangedListener(new TextWatcher(){
+                public void beforeTextChanged(CharSequence t,int b,int c,int d){}
+                public void onTextChanged(CharSequence t,int b,int c,int d){query=t.toString().toLowerCase(Locale.ROOT);showList();}
+                public void afterTextChanged(Editable t){}
+            });
+            e.requestFocus();e.post(()->getSystemService(InputMethodManager.class).showSoftInput(e,InputMethodManager.SHOW_IMPLICIT));showList();
+        }),46,46);
+        if(!pick)add(bar,icon("more","更多",FG,this::more),38,46);
+        gap(bar,7);
+        View plus=icon("plus","添加服务器",BLACK,()->editor(null));plus.setBackground(rounded(YELLOW,13));add(bar,plus,41,41);
+        list=new ScrollView(this);fill(screen,list);showList();
+    }
+    private void more(){
+        sheet("更多",false);
+        choice("update",GREEN,"检查更新","当前版本 "+BuildConfig.VERSION_NAME,()->updates.open(foreground));
+        choice("key",YELLOW,"键盘与手势",null,this::keyboardHelp);
+    }
+    private void showList(){
+        if(!page.equals("home"))return;
+        list.removeAllViews();
+        LinearLayout body=col();pad(body,18,8);
+        list.addView(body,new ScrollView.LayoutParams(-1,-2));
+        if(!search&&!picking){
+            FrameLayout card=new FrameLayout(this);
+            card.setBackground(rounded(0xff30302b,21));card.setClipToOutline(true);
+            card.addView(new Waves(),new FrameLayout.LayoutParams(-1,-1));
+            LinearLayout summary=col();pad(summary,18,15);
+            Tab t=currentTab;
+            LinearLayout first=row();
+            fill(first,text(t!=null?"●  "+t.state():"PawSSH",13,t==null?YELLOW:t.color()));
+            View go=icon(t!=null?"go":"plus",t!=null?"继续会话":"添加服务器",BLACK,null);
+            go.setBackground(rounded(YELLOW,20));add(first,go,36,36);
+            add(summary,first,-1,36);gap(summary,16);
+            add(summary,t!=null?code(name(t.host),25,FG):heading(servers.isEmpty()?"连接第一台服务器":"新建连接",21),-1,38);
+            add(summary,name(t!=null?path(t.host)+"  ·  "+openTabs.size()+" 个标签页":"直连或通过跳板机连接",13,FG),-1,23);
+            card.addView(summary);action(card,()->{if(t!=null)terminal();else editor(null);});add(body,card,-1,148);
+        }
+        ArrayList<JSONObject> shown=new ArrayList<>();
+        for(JSONObject h:servers)if((name(h)+" "+userHost(h)).toLowerCase(Locale.ROOT).contains(query))shown.add(h);
+        if(shown.isEmpty()){
+            gap(body,22);
+            add(body,text(search?"没有匹配的服务器":"保存服务器后，点名称就能连接。首次连接时可以选择加密保存密码或私钥。",14,DIM),-1,-2);
+            return;
+        }
+        label(body,(picking?"选择服务器":"已保存的服务器")+"   "+shown.size());
+        LinearLayout rows=card();add(body,rows,-1,-2);
+        for(JSONObject h:shown){
+            if(rows.getChildCount()!=0)line(rows,68);
+            LinearLayout line=row();gap(line,14);
+            boolean jump=gateway(id(h));
+            add(line,badge(jump?"jump":h.optInt("jump")!=0?"server":"term",jump?GREEN:h.optInt("jump")!=0?BLUE:YELLOW),40,40);
+            gap(line,12);LinearLayout title=col();title.setGravity(Gravity.CENTER_VERTICAL);
+            add(title,code(name(h),16,FG),-1,26);
+            add(title,code(userHost(h),12,DIM),-1,21);fill(line,title);
+            JSONObject via=find(h.optInt("jump"));
+            if(via!=null&&getResources().getConfiguration().screenWidthDp>=370){
+                TextView name=code("↪ "+name(via),12,BLUE);name.setMaxWidth(dp(89));add(line,name,-2,39);
+            }
+            action(line,()->connect(h,picking));
+            add(line,icon("more","管理 "+name(h),DIM,()->editMenu(h)),45,-1);
+            add(rows,line,-1,78);
+        }
+    }
+    private void editMenu(JSONObject h){
+        sheet(name(h),false);
+        choice("term",YELLOW,"连接",userHost(h),()->connect(h,picking));
+        choice("plus",GREEN,"在新标签页中连接",null,()->connect(h,true));
+        choice("server",BLUE,"编辑服务器",path(h),()->{
+            if(used(id(h)))toast("请先关闭这台服务器和关联的标签页");else editor(h);
+        });
+        choice("copy",GREEN,"复制服务器","复制连接配置，单独保存凭据",()->editor(h,true));
+        choice("term",DIM,"复制地址",userHost(h),()->{
+            getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText(name(h),userHost(h)));
+            if(Build.VERSION.SDK_INT<33)toast("已复制地址");
+        });
+        if(h.optBoolean("saved"))choice("key",DIM,"清除已保存的凭据",null,()->
+            confirm("清除登录凭据","下一次连接时将重新要求登录。","清除",()->{profiles.forget(id(h));home(picking);}));
+        choice("close",RED,"删除服务器",null,()->{
+            if(used(id(h))){toast("请先关闭使用这台服务器的标签页");return;}
+            confirm("删除 "+name(h)+"？","同时删除已保存的登录凭据。","删除",()->{
+                try{profiles.delete(id(h));home(picking);}catch(Exception e){toast(e.getMessage());}
+            });
+        });
+    }
+    private EditText field(LinearLayout target,String label,String value,String hint,float weight){
+        LinearLayout box=col();pad(box,16,9);
+        add(box,text(label,13,DIM),-1,21);
+        EditText edit=input(value,hint);
+        add(box,edit,-1,34);
+        if(weight==0)add(target,box,-1,73);else add(target,box,0,73,weight);
+        return edit;
+    }
+    private void node(LinearLayout holder,String icon,String label,int tint){
+        LinearLayout group=col();group.setGravity(Gravity.CENTER);
+        add(group,icon(icon,label,tint,null),40,36);
+        TextView t=name(label,12,tint);t.setGravity(Gravity.CENTER);add(group,t,-1,22);fill(holder,group);
+    }
+    private LinearLayout route(String dest,JSONObject via){
+        LinearLayout r=row();pad(r,9,6);node(r,"phone","本机",FG);
+        add(r,code("···→",15,SUBTLE),38,-1);
+        if(via!=null){node(r,"server",name(via),YELLOW);add(r,code("···→",15,SUBTLE),38,-1);}
+        node(r,"term",dest.isEmpty()?"目标服务器":dest,FG);return r;
+    }
+
+    private void editor(JSONObject original){editor(original,false);}
+    private String copyName(JSONObject source){
+        String base=name(source);
+        for(int n=1;;n++){
+            String suffix=" 副本"+(n>1?" "+n:"");
+            String candidate=base.substring(0,Math.min(base.length(),255-suffix.length()))+suffix;
+            boolean exists=false;
+            for(JSONObject item:servers)if(name(item).equals(candidate)){exists=true;break;}
+            if(!exists)return candidate;
+        }
+    }
+    private void editor(JSONObject original,boolean duplicate){
+        boolean edit=original!=null&&!duplicate;
+        JSONObject h=original!=null?original:new JSONObject();
+        int draftId=edit?id(h):0;
+        LinearLayout screen=page("editor"),bar=row();pad(bar,8,0);add(screen,bar,-1,58);
+        add(bar,icon("back","返回",FG,()->home(picking)),42,-1);fill(bar,heading(duplicate?"复制服务器":edit?"编辑服务器":"添加服务器",20));
+        LinearLayout fields=col();pad(fields,18,5);fill(screen,scroller(fields));
+        label(fields,"连接信息");LinearLayout card=card();add(fields,card,-1,-2);
+        EditText title=field(card,"名称",duplicate?copyName(h):name(h),"可选，默认使用主机名",0);
+        line(card,16);
+        EditText host=field(card,"主机名或 IP 地址",h.optString("host"),"host.example.net",0);
+        host.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        line(card,16);
+        LinearLayout pair=row();add(card,pair,-1,-2);
+        EditText user=field(pair,"用户名",h.optString("user"),"用户名",.68f);
+        View divider=new View(this);divider.setBackgroundColor(LINE);add(pair,divider,1,46);
+        EditText port=field(pair,"端口",h.optString("port","22"),"22",.32f);
+        port.setInputType(InputType.TYPE_CLASS_NUMBER);
+        port.setFilters(new InputFilter[]{new InputFilter.LengthFilter(5)});
+        label(fields,"身份验证");LinearLayout auth=card();add(fields,auth,-1,-2);
+        label(fields,"跳板机");LinearLayout proxy=card();add(fields,proxy,-1,-2);
+        gap(fields,8);TextView hint=text("",13,DIM);add(fields,hint,-1,-2);gap(fields,16);
+        LinearLayout persistence=card();pad(persistence,13,9);add(fields,persistence,-1,-2);
+        CheckBox keep=new CheckBox(this);
+        keep.setText("断线保留会话");keep.setTextColor(FG);keep.setTextSize(16);
+        keep.setChecked(h.optBoolean("persistent",true));
+        add(persistence,keep,-1,44);
+        add(persistence,text("Linux 首次连接经确认后自动安装 Relay Server。需要用户级 systemd，其他主机使用普通 SSH。",13,DIM),-1,-2);
+        gap(fields,16);
+        class Draft {
+            boolean key="key".equals(h.optString("auth"));
+            int jump=h.optInt("jump");
+            String str(EditText t){return t.getText().toString().trim();}
+            void render(){
+                auth.removeAllViews();proxy.removeAllViews();
+                add(auth,option("key",YELLOW,key?"SSH 私钥":"密码",edit&&h.optBoolean("saved")&&key=="key".equals(h.optString("auth"))?
+                    "登录凭据已保存":key?"连接时从手机选择密钥文件":"连接成功后自动加密保存",()->{
+                    hideIme();sheet("身份验证",false);
+                    choice("key",YELLOW,"SSH 私钥","支持带口令的 OpenSSH 私钥",()->{key=true;render();});
+                    choice("term",BLUE,"密码","首次连接时输入",()->{key=false;render();});
+                }),-1,72);
+                JSONObject via=find(jump);
+                add(proxy,option("jump",GREEN,via==null?"直连":name(via),via==null?"不使用跳板机":userHost(via),()->{
+                    hideIme();
+                    if(edit&&gateway(id(h))){toast("这台服务器正在被用作跳板机");return;}
+                    sheet("选择跳板机",false);
+                    choice("go",FG,"直连","不使用跳板机",()->{jump=0;render();});
+                    for(JSONObject j:servers)if(id(j)!=draftId&&j.optInt("jump")==0)
+                        choice("server",GREEN,name(j),userHost(j),()->{jump=id(j);render();});
+                }),-1,72);
+                hint.setText(via==null?"可以选择已保存的直连服务器作为跳板机。":"将通过 "+name(via)+" 连接到目标服务器。");
+                if(via!=null){line(proxy,14);add(proxy,route(str(title),via),-1,91);}
+            }
+            void save(boolean go){
+                if(str(host).isEmpty()){host.requestFocus();toast("请填写主机地址");return;}
+                if(str(user).isEmpty()){user.requestFocus();toast("请填写用户名");return;}
+                try{
+                    JSONObject data=new JSONObject().put("id",draftId).put("name",str(title).isEmpty()?str(host):str(title))
+                            .put("host",str(host)).put("port",Integer.parseInt(str(port))).put("user",str(user))
+                            .put("auth",key?"key":"password").put("jump",jump).put("persistent",keep.isChecked());
+                    int server=profiles.save(data.toString());
+                    refresh();
+                    if(go)connect(find(server),picking);else home(picking);
+                }catch(NumberFormatException e){toast("请填写有效端口");}
+                catch(Exception e){toast(e.getMessage());}
+            }
+        }
+        Draft d=new Draft();d.render();
+        title.setOnFocusChangeListener((v,focused)->{if(!focused&&d.jump!=0)d.render();});
+        add(bar,link("保存",()->d.save(false)),64,50);
+        LinearLayout actions=col();pad(actions,18,12);add(actions,button("保存并连接   →",true,()->d.save(true)),-1,52);
+        add(screen,actions,-1,-2);
+    }
+
+
+    private final class Tab implements TerminalView.Callbacks, RimeEngine.Events {
+        final JSONObject host;
+        final String sessionKey;
+        boolean suspended,resumable,ending;
+        private volatile boolean persistent;
+        private String mode="普通 SSH";
+        final TerminalView display;
+        final RimeEngine chinese=new RimeEngine(MainActivity.this,this);
+        volatile Ssh link;
+        volatile TransferFiles.Port transfer;
+        volatile int cols=80,rows=24,pixelWidth,pixelHeight;
+        volatile boolean connected,ended,closed;
+        boolean ime,hidden;
+        String reason="";
+        Tab(JSONObject h){this(h,java.util.UUID.randomUUID().toString().replace("-",""));}
+        Tab(JSONObject h,String key){host=h;sessionKey=key;display=new TerminalView(MainActivity.this,mono,this);}
+        boolean live(Ssh ssh){return link==ssh&&!closed&&!destroyed;}
+        String state(){return suspended?"可恢复":connected?(persistent?"持久会话":"已连接"):ended?"已断开":"正在连接";}
+        int color(){return suspended?BLUE:connected?GREEN:ended?RED:YELLOW;}
+        void start(){start(false);}
+        void start(boolean retry){
+            final boolean recovering=resumable;
+            if(transfer!=null)transfer.close();
+            if(ime){stopIme();if(currentTab==this&&keyboard!=null)keyboard.setIme(false);}
+            suspended=false;persistent=false;mode="普通 SSH";
+            connected=false;ended=false;reason="";display.reset();
+            final class Source implements Ssh.Listener{
+                final Ssh ssh=new Ssh(this);
+                final TransferFiles.Port port=files.new Port(name(host),display,ssh,
+                        ()->live(ssh)&&currentTab==Tab.this&&page.equals("term"));
+                NativePrompts.Auth target,proxy;
+                long since;
+                public boolean resuming(){return recovering;}
+                public void prepare(){
+                    try{
+                        if(!live(ssh))return;
+                        int j=host.optInt("jump");
+                        if(j!=0){
+                            proxy=prompts.login(profiles.get(j),true);
+                            if(proxy==null||!live(ssh)){ended("已取消连接");return;}
+                        }
+                        target=prompts.login(host,false);
+                        if(target==null||!live(ssh)){ended("已取消连接");return;}
+                        ssh.connect(target.host,proxy==null?null:proxy.host,cols,rows,pixelWidth,pixelHeight);
+                    }catch(Exception e){ended(e instanceof IOException?e.getMessage():"凭据读取失败");}
+                }
+                public boolean verify(String address,int port,String algo,byte[] key){
+                    try{return live(ssh)&&prompts.verify(address,port,algo,key)&&live(ssh);}
+                    catch(Exception e){return false;}
+                }
+                public String prepareRelay(Ssh.Remote remote) throws Exception {
+                    if(!live(ssh)||!host.optBoolean("persistent",true))return null;
+                    String accepted="relay.approved."+id(host)+"."+userHost(host);
+                    try {
+                        RelayInstaller installer=RelayInstaller.detect(MainActivity.this,remote);
+                        if(installer==null){mode="普通 SSH · 暂不支持此平台";return null;}
+                        boolean ok=installer.prepare(remote,()->{
+                            if(!live(ssh))return false;
+                            if(settings.getBoolean(accepted,false))return true;
+                            boolean yes=prompts.relay(userHost(host));
+                            if(yes&&live(ssh))settings.edit().putBoolean(accepted,true).apply();
+                            else if(live(ssh)&&!recovering){
+                                JSONObject profile=profiles.get(id(host));
+                                profile.put("persistent",false);
+                                profiles.save(profile.toString());
+                                runOnUiThread(()->{
+                                    try{host.put("persistent",false);}catch(org.json.JSONException ignored){}
+                                });
+                            }
+                            return yes&&live(ssh);
+                        });
+                        if(!ok)return null;
+                        persistent=true;mode="持久会话 · Relay Server";
+                        return sessionKey;
+                    } catch(InterruptedException e){throw e;}
+                    catch(Exception unavailable){
+                        mode="普通 SSH · Relay Server 不可用";
+                        if(!recovering&&settings.getBoolean(accepted,false))
+                            runOnUiThread(()->{if(live(ssh))toast("用户服务不可用，已使用普通 SSH");});
+                        return null;
+                    }
+                }
+                public void connected(){
+                    if(!live(ssh))return;
+                    try{if(proxy!=null)proxy.persist();target.persist();}
+                    catch(Exception e){runOnUiThread(()->toast("系统密钥库无法保存凭据"));}
+                    finally{target=null;proxy=null;}
+                    if(!live(ssh))return;
+                    since=SystemClock.elapsedRealtime();
+                    connected=true;ssh.resize(cols,rows,pixelWidth,pixelHeight);
+                    runOnUiThread(()->{if(live(ssh)){
+                        if(persistent){resumable=true;rememberTabs();}
+                        status();askNotifications();
+                    }});
+                }
+                public void data(byte[] data){if(live(ssh))port.feed(data);}
+                public void ended(String cause){
+                    port.close();
+                    proxy=null;target=null;
+                    runOnUiThread(()->{
+                        if(!live(ssh))return;
+                        boolean attached=connected&&persistent;
+                        reason=cause;connected=false;ended=true;
+                        if(attached&&(ssh.relayResult()==Ssh.RelayResult.FINISHED
+                                ||(!recovering&&ssh.relayResult()==Ssh.RelayResult.REJECTED))){
+                            resumable=false;rememberTabs();
+                        }else if(attached&&!ending&&resumable&&ssh.relayResult()==Ssh.RelayResult.DISCONNECTED
+                                &&(!retry||SystemClock.elapsedRealtime()-since>30000)){
+                            // Retry once without popping up login prompts after a transport loss.
+                            root.postDelayed(()->{
+                                if(live(ssh)&&ended&&currentTab==Tab.this&&page.equals("term")
+                                        &&hasWindowFocus()&&!ending&&resumable&&hasCredentials())start(true);
+                            },1600);
+                        }
+                        status();syncService();
+                    });
+                }
+            }
+            Source src=new Source();link=src.ssh;transfer=src.port;
+            status();syncService();workers.execute(src::prepare);
+        }
+        private boolean hasCredentials(){
+            try{
+                int jump=host.optInt("jump");
+                return profiles.get(id(host)).optBoolean("saved")&&(jump==0||profiles.get(jump).optBoolean("saved"));
+            }catch(Exception e){return false;}
+        }
+        public void send(byte[] data){Ssh ssh=link;if(ssh!=null&&connected&&!closed&&(transfer==null||!transfer.busy()))ssh.send(data);}
+        public void size(int c,int r,int w,int h){
+            if(c==cols&&r==rows&&w==pixelWidth&&h==pixelHeight)return;
+            cols=c;rows=r;pixelWidth=w;pixelHeight=h;Ssh ssh=link;if(ssh!=null)ssh.resize(c,r,w,h);
+        }
+        public void zoom(int sp){
+            settings.edit().putInt(FONT_PREF,sp).apply();
+            showZoom(sp);
+        }
+        public void copyScreen(String s){
+            EditText content=input("","");content.setText(s);content.setSingleLine(false);
+            content.setTextSize(13);content.setMaxLines(16);content.setShowSoftInputOnFocus(false);pad(content,16,10);
+            content.setTextIsSelectable(true);
+            new AlertDialog.Builder(MainActivity.this).setTitle("可见文本").setView(content)
+                .setPositiveButton("复制",(d,w)->{
+                    int a=content.getSelectionStart(),b=content.getSelectionEnd();
+                    String value=a>=0&&b>=0&&a!=b?s.substring(Math.min(a,b),Math.max(a,b)):s;
+                    getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("PawSSH",value));
+                }).setNegativeButton("关闭",null).show();
+        }
+        public void typed(String key,boolean ctrl,boolean alt,boolean shift){
+            if(ime)chinese.key(key,ctrl,alt,shift);
+            else direct(key,ctrl,alt,shift);
+        }
+        public void direct(String key,boolean ctrl,boolean alt,boolean shift){
+            if(!closed)display.key(key,ctrl,alt,shift);
+        }
+        public void commit(String text){if(!closed)display.commit(text);}
+        public void changed(){
+            if(closed)return;
+            display.preedit(chinese.composing()?chinese.preedit():"");
+            if(this==currentTab&&keyboard!=null)keyboard.candidates(chinese.preedit(),chinese.candidates());
+        }
+        public void unavailable(){
+            ime=false;display.preedit("");
+            if(this==currentTab){
+                if(keyboard!=null)keyboard.setIme(false);
+                toast("万象拼音加载失败，请检查可用存储空间后重试");
+            }
+        }
+        void stopIme(){ime=false;chinese.stop();display.preedit("");}
+        void close(){closed=true;if(transfer!=null)transfer.close();chinese.stop();connected=false;if(link!=null)link.close();display.dispose();}
+    }
+
+    private void syncService(){
+        boolean active=false;
+        for(Tab t:openTabs)active|=!t.closed&&!t.ended;
+        if(active==foreground)return;
+        Intent svc=new Intent(this,SessionService.class);
+        if(active){
+            try{startForegroundService(svc);foreground=true;}
+            catch(RuntimeException e){toast("系统暂不允许保持后台会话");}
+        }else {stopService(svc);foreground=false;}
+    }
+    private void connect(JSONObject h,boolean force){
+        picking=false;
+        if(!force)for(Tab t:openTabs)if(id(t.host)==id(h)){
+            currentTab=t;terminal();if(t.ended&&!t.suspended)t.start();return;
+        }
+        Tab t=new Tab(h);openTabs.add(t);currentTab=t;terminal();t.start();
+    }
+    private void removeTab(Tab tab){
+        int index=openTabs.indexOf(tab);
+        if(index<0)return;
+        openTabs.remove(index).close();
+        if(currentTab==tab)currentTab=openTabs.isEmpty()?null:openTabs.get(Math.max(0,index-1));
+        rememberTabs();syncService();terminal();
+    }
+    private void closeTab(){
+        Tab tab=currentTab;
+        if(tab.ending)return;
+        if(!tab.connected||!tab.persistent){removeTab(tab);return;}
+        Ssh link=tab.link;
+        tab.ending=true;
+        workers.execute(()->{
+            boolean ended=link.endRelay(tab.sessionKey);
+            runOnUiThread(()->{
+                if(destroyed||tab.closed)return;
+                tab.ending=false;
+                if(ended||link.relayResult()==Ssh.RelayResult.FINISHED)removeTab(tab);
+                else toast("无法确认远端已退出，已保留此标签页");
+            });
+        });
+    }
+    private void detach(Tab t){
+        Ssh old=t.link;t.link=null;
+        if(t.transfer!=null)t.transfer.close();
+        if(old!=null)old.close();
+        t.stopIme();t.connected=false;t.ended=t.suspended=true;t.reason="已断开";
+        rememberTabs();syncService();home(false);
+    }
+    private void status(){
+        if(destroyed)return;
+        if(page.equals("home")){refresh();showList();return;}
+        if(message==null)return;
+        Tab t=currentTab;
+        message.setVisibility(t.connected?View.GONE:View.VISIBLE);
+        message.setTextColor(t.ended?RED:YELLOW);
+        message.setText(t.ended?t.reason+"   ·   点按重连":"正在连接 "+name(t.host)+"…");
+    }
+    private void terminal(){
+        final Tab selected=currentTab;
+        if(selected==null){home(false);return;}
+        if(selected.resumable)rememberTabs();
+        LinearLayout p=page("term");
+        LinearLayout bar=row();bar.setBackgroundColor(TAB_BG);pad(bar,3,0);
+        add(p,bar,-1,TAB_BAR_DP);
+        add(bar,icon("back","服务器列表",FG,()->home(false)),36,-1);
+        gap(bar,3);
+        HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);
+        fill(bar,scroll);
+        LinearLayout tabs=row();scroll.addView(tabs,new HorizontalScrollView.LayoutParams(-2,-1));
+        for(Tab t:openTabs){
+            boolean current=t==selected;
+            if(tabs.getChildCount()>0)gap(tabs,4);
+            FrameLayout holder=new FrameLayout(this);
+            TextView label=code(name(t.host),13,current?0xfff0f0f1:0xffa9aaac);
+            label.setGravity(Gravity.CENTER);label.setMinWidth(dp(49));label.setMaxWidth(dp(138));pad(label,5,0);
+            label.setBackground(rounded(current?0xff626366:0xff48494c,6));
+            holder.addView(label,new FrameLayout.LayoutParams(-1,dp(TAB_FACE_DP),Gravity.CENTER));
+            holder.setSelected(current);
+            action(holder,()->{
+                if(current)return;
+                int dx=openTabs.indexOf(t)>openTabs.indexOf(currentTab)?12:-12;
+                currentTab=t;terminal();
+                t.display.animate().cancel();
+                t.display.setTranslationX(dp(dx));t.display.setAlpha(.8f);
+                t.display.animate().translationX(0).alpha(1).setDuration(150).start();
+            });
+            holder.setOnLongClickListener(v->{if(!current){currentTab=t;terminal();}menu();return true;});
+            add(tabs,holder,-2,TAB_BAR_DP);
+        }
+        // Split the viewport evenly unless long names require horizontal scrolling.
+        scroll.addOnLayoutChangeListener((v,l,top,right,b,ol,ot,or,ob)->{
+            int width=right-l;
+            int count=(tabs.getChildCount()+1)/2;
+            if(width<=0||count==0)return;
+            int each=Math.max(1,(width-dp(4)*(count-1))/count);
+            for(int i=0;i<tabs.getChildCount();i+=2){
+                FrameLayout holder=(FrameLayout)tabs.getChildAt(i);
+                TextView label=(TextView)holder.getChildAt(0);
+                int required=Math.min(dp(138),(int)Math.ceil(label.getPaint().measureText(label.getText().toString()))+dp(12));
+                int pixels=Math.min(width,Math.max(each,Math.max(dp(56),required)));
+                ViewGroup.LayoutParams params=holder.getLayoutParams();
+                if(params.width!=pixels){params.width=pixels;holder.setLayoutParams(params);}
+                if(holder.isSelected())holder.post(()->scroll.scrollTo(holder.getLeft()-(width-holder.getWidth())/2,0));
+            }
+        });
+        add(bar,icon("plus","新建标签页",FG,()->home(true)),36,-1);
+        add(bar,icon("more","会话菜单",FG,this::menu),32,-1);
+        FrameLayout viewing=new FrameLayout(this);fill(p,viewing);
+        ViewParent old=selected.display.getParent();
+        if(old instanceof ViewGroup)((ViewGroup)old).removeView(selected.display);
+        applyMargins(selected.display);
+        selected.display.applyFont(settings.getInt(FONT_PREF,TerminalView.DEFAULT_SP));
+        viewing.addView(selected.display,new FrameLayout.LayoutParams(-1,-1));
+        message=text("",14,YELLOW);message.setGravity(Gravity.CENTER);
+        pad(message,14,12);message.setBackground(rounded(0xf32c2b28,15));
+        action(message,()->{if(selected.ended)selected.start();});
+        FrameLayout.LayoutParams msg=new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER);msg.setMargins(dp(15),0,dp(15),0);
+        viewing.addView(message,msg);
+        zoomBox=row();zoomBox.setBackground(rounded(0xf5161615,14));zoomBox.setVisibility(View.GONE);
+        TerminalView view=selected.display;
+        add(zoomBox,link("−",()->view.setFont(view.font()-1)),44,-1);
+        zoomLabel=code("",14,FG);zoomLabel.setGravity(Gravity.CENTER);
+        add(zoomBox,zoomLabel,52,-1);
+        add(zoomBox,link("+",()->view.setFont(view.font()+1)),44,-1);
+        add(zoomBox,link("还原",()->view.setFont(TerminalView.DEFAULT_SP)),60,-1);
+        FrameLayout.LayoutParams zoom=new FrameLayout.LayoutParams(-2,dp(44),Gravity.RIGHT|Gravity.BOTTOM);
+        zoom.bottomMargin=dp(12);zoom.rightMargin=dp(12);viewing.addView(zoomBox,zoom);
+        if(!selected.hidden){
+            keyboard=new KeyboardView(this,haptics,new KeyboardView.Listener(){
+                public void key(String name,boolean ctrl,boolean alt,boolean shift){selected.typed(name,ctrl,alt,shift);}
+                public void choose(int index,String word){if(selected.ime)selected.chinese.choose(index,word);}
+                public void ime(boolean enable){showKeyboard(enable);}
+            });
+            applyKeyboardSpacing();
+            keyboard.setIme(selected.ime);add(p,keyboard,-1,-2);
+            if(selected.ime)selected.changed();
+        } else add(p,link("显示键盘",()->{selected.hidden=false;terminal();}),-1,42);
+        selected.display.requestFocus();
+        if(selected.suspended)selected.start();
+        status();
+    }
+    private void showKeyboard(boolean ime){
+        Tab t=currentTab;
+        if(t.ime==ime)return;
+        if(ime){t.ime=true;t.chinese.start();}
+        else t.stopIme();
+        if(keyboard!=null)keyboard.setIme(ime);
+        if(ime)t.changed();
+    }
+
+    private final Runnable hideZoom=()->{if(zoomBox!=null)zoomBox.setVisibility(View.GONE);};
+    private void showZoom(int size){
+        if(zoomBox==null)return;
+        zoomLabel.setText(size+" sp");
+        zoomBox.setVisibility(View.VISIBLE);
+        root.removeCallbacks(hideZoom);root.postDelayed(hideZoom,2450);
+    }
+    private int gapValue(Gap kind){
+        return settings.getInt(kind.key,kind.initial);
+    }
+    private void applyMargins(TerminalView display){
+        display.setMarginsDp(gapValue(Gap.SIDE),gapValue(Gap.TOP),gapValue(Gap.BOTTOM));
+    }
+    private void applyKeyboardSpacing(){
+        keyboard.setSpacing(gapValue(Gap.KEYBOARD),gapValue(Gap.LIFT));
+    }
+    private void safeArea(){
+        Tab tab=currentTab;
+        if(tab.hidden){
+            tab.hidden=false;terminal();
+        }
+        sheet("安全区",true);
+        shade.setBackgroundColor(0x20000000);
+        add(sheetBody,text("拖动预览，设置会自动保存并应用到所有标签页。",13,DIM),-1,-2);
+        gap(sheetBody,12);
+        for(Gap kind:Gap.values())addMarginControl(kind);
+        LinearLayout actions=row();
+        add(actions,link("恢复默认",()->{
+            SharedPreferences.Editor editor=settings.edit();
+            for(Gap kind:Gap.values())editor.remove(kind.key);
+            editor.apply();
+            applyMargins(tab.display);
+            applyKeyboardSpacing();
+            safeArea();
+        }),0,44,1);
+        add(actions,link("终端清零",()->{
+            settings.edit().putInt(Gap.TOP.key,0).putInt(Gap.BOTTOM.key,0).putInt(Gap.SIDE.key,0).apply();
+            applyMargins(tab.display);
+            safeArea();
+        }),0,44,1);
+        gap(actions,10);
+        add(actions,button("完成",true,this::hideSheet),76,40);
+        add(sheetBody,actions,-1,48);
+    }
+    private void addMarginControl(Gap kind){
+        boolean keyboardGap=kind==Gap.KEYBOARD||kind==Gap.LIFT;
+        String title=kind.title;
+        int max=kind.max;
+        int initial=gapValue(kind);
+        LinearLayout head=row(),controls=row();
+        TextView amount=code("",14,YELLOW);
+        fill(head,text(title,15,FG));add(head,amount,-2,-1);
+        add(sheetBody,head,-1,30);
+        SeekBar slider=new SeekBar(this);
+        slider.setContentDescription(title);
+        slider.setMax(max);
+        class Adjustment implements SeekBar.OnSeekBarChangeListener{
+            void update(int input,boolean persist){
+                boolean auto=kind==Gap.KEYBOARD&&input==KeyboardView.AUTO_GAP;
+                int value=auto?keyboard.autoGapDp():Math.max(0,Math.min(max,input));
+                slider.setProgress(value);
+                amount.setText((auto?"自动  ·  ":"")+value+" dp");
+                if(persist){
+                    int gap=auto?KeyboardView.AUTO_GAP:value;
+                    settings.edit().putInt(kind.key,gap).apply();
+                    if(keyboardGap)applyKeyboardSpacing();
+                    else applyMargins(currentTab.display);
+                }
+            }
+            public void onProgressChanged(SeekBar bar,int value,boolean fromUser){if(fromUser)update(value,true);}
+            public void onStartTrackingTouch(SeekBar bar){
+                if(shade!=null)shade.setAlpha(.28f);
+            }
+            public void onStopTrackingTouch(SeekBar bar){
+                if(shade!=null)shade.setAlpha(1f);
+            }
+        }
+        Adjustment a=new Adjustment();
+        slider.setOnSeekBarChangeListener(a);
+        a.update(initial,false);
+        add(controls,link("−",()->a.update(Math.max(0,slider.getProgress()-1),true)),44,46);
+        fill(controls,slider);
+        add(controls,link("+",()->a.update(slider.getProgress()+1,true)),44,46);
+        if(kind==Gap.KEYBOARD)add(controls,link("自动",()->a.update(KeyboardView.AUTO_GAP,true)),59,46);
+        add(sheetBody,controls,-1,48);
+        gap(sheetBody,6);
+    }
+    private void menu(){
+        Tab t=currentTab;
+        sheet("会话菜单",false);
+        choice("close",RED,"关闭当前标签页","断开连接  ·  "+name(t.host),()->{
+            if(t.connected&&t.persistent){
+                new AlertDialog.Builder(this).setTitle("关闭 "+name(t.host)+"？")
+                    .setMessage("只断开可稍后恢复此标签。结束会话会关闭远端 Shell 及其中的前台任务。")
+                    .setPositiveButton("只断开",(d,w)->detach(t))
+                    .setNeutralButton("结束会话",(d,w)->closeTab())
+                    .setNegativeButton("取消",null).show();
+            }else if(t.resumable)confirm("移除本地标签页？","无法确认远端会话状态。移除后，本机将失去此会话的恢复入口。","移除",this::closeTab);
+            else if(t.ended)closeTab();else confirm("关闭 "+name(t.host)+"？","此标签页对应的 SSH 连接将断开。","关闭",this::closeTab);
+        });
+        choice("jump",GREEN,"连接详情",path(t.host)+" · "+t.state(),()->{
+            sheet(name(t.host),false);
+            add(sheetBody,code(userHost(t.host),14,FG),-1,38);
+            add(sheetBody,text(t.resumable?"持久会话 · Relay Server":t.mode,14,t.resumable?GREEN:DIM),-1,32);
+            if(t.resumable){
+                LinearLayout info=row();
+                fill(info,code("ID   "+t.sessionKey.substring(0,8),14,FG));
+                add(info,link("复制完整 ID",()->{
+                    getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Relay ID",t.sessionKey));
+                    toast("已复制会话 ID");
+                }),112,-1);
+                add(sheetBody,info,-1,44);
+            }
+            add(sheetBody,route(name(t.host),find(t.host.optInt("jump"))),-1,90);
+            add(sheetBody,text(t.state()+"   ·   "+t.cols+" × "+t.rows+"   ·   xterm-256color",14,t.color()),-1,34);
+        });
+        choice("term",YELLOW,"粘贴",null,()->{
+            ClipData clip=getSystemService(ClipboardManager.class).getPrimaryClip();
+            if(clip==null||clip.getItemCount()==0||clip.getItemAt(0).getText()==null){toast("剪贴板没有文本");return;}
+            String val=clip.getItemAt(0).getText().toString();
+            if(val.length()>65536){toast("粘贴内容过长");return;}
+            if(val.indexOf('\n')>=0||val.indexOf('\r')>=0||val.indexOf(27)>=0)
+                confirm("粘贴多行或控制字符？","内容可能会直接执行，请先检查剪贴板。","粘贴",()->t.display.paste(val));
+            else t.display.paste(val);
+        });
+        choice("search",BLUE,"终端字号","JetBrains Mono NL   ·   "+t.display.font()+" sp",()->showZoom(t.display.font()));
+        int gap=gapValue(Gap.KEYBOARD);
+        String summary="左右 "+gapValue(Gap.SIDE)+"  ·  上 "+gapValue(Gap.TOP)+"  ·  下 "+gapValue(Gap.BOTTOM)
+                +"  ·  键盘 "+(gap==KeyboardView.AUTO_GAP?"自动":gap+" dp");
+        choice("inset",GREEN,"安全区",summary,this::safeArea);
+        boolean hidden=settings.getBoolean(HIDE_STATUS,false);
+        choice("status",DIM,hidden?"显示状态栏":"隐藏状态栏",null,()->{
+            settings.edit().putBoolean(HIDE_STATUS,!hidden).apply();
+            statusArea(true,!hidden);
+        });
+        choice("term",DIM,t.hidden?"显示键盘":"收起键盘",null,()->{t.hidden=!t.hidden;terminal();});
+        choice("key",YELLOW,"键盘与手势",null,this::keyboardHelp);
+    }
+    private void keyboardHelp(){
+        sheet("键盘与手势",false);
+        LinearLayout head=row();
+        fill(head,heading("按键手感",15));
+        add(head,text("点按试震，自动保存",13,DIM),-2,-1);
+        add(sheetBody,head,-1,36);
+        LinearLayout options=row();
+        KeyHaptics.Feel[] feels=KeyHaptics.Feel.values();
+        TextView[] buttons=new TextView[feels.length];
+        Runnable highlight=()->{
+            for(KeyHaptics.Feel feel:feels){
+                boolean on=haptics.current()==feel;
+                TextView item=buttons[feel.ordinal()];
+                item.setSelected(on);
+                item.setTextColor(on?BLACK:FG);
+                item.setBackground(rounded(on?YELLOW:0xff3b3a38,11));
+            }
+        };
+        for(KeyHaptics.Feel feel:feels){
+            if(options.getChildCount()>0)gap(options,7);
+            TextView item=text(feel.label,16,FG);
+            item.setGravity(Gravity.CENTER);
+            buttons[feel.ordinal()]=item;
+            action(item,()->{
+                haptics.select(feel);
+                haptics.press(item);
+                highlight.run();
+            });
+            fill(options,item);
+        }
+        highlight.run();
+        add(sheetBody,options,-1,46);
+        gap(sheetBody,16);
+        add(sheetBody,text("试敲区 · 不会向服务器发送内容",13,DIM),-1,26);
+        LinearLayout keys=row();
+        for(char letter:"ASDFJKL".toCharArray()){
+            if(keys.getChildCount()>0)gap(keys,5);
+            TextView key=code(String.valueOf(letter),18,FG);
+            key.setGravity(Gravity.CENTER);
+            key.setBackground(rounded(0xff3b3a38,7));
+            key.setContentDescription("试敲 "+letter);
+            action(key,()->haptics.press(key));
+            key.setOnTouchListener((v,event)->{
+                switch(event.getActionMasked()){
+                    case MotionEvent.ACTION_DOWN -> { v.setPressed(true); v.performClick(); }
+                    case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.setPressed(false);
+                }
+                return true;
+            });
+            fill(keys,key);
+        }
+        add(sheetBody,keys,-1,48);
+        gap(sheetBody,22);line(sheetBody,0);gap(sheetBody,14);
+        add(sheetBody,heading("快捷操作",15),-1,30);
+        TextView tips=text("上滑字母输入数字或符号。上滑空格右侧的句点键使用万象拼音，点「中/英」切回。空格或确定选首项。\n点按修饰键组合下一键，长按锁定。^B 发送 Ctrl+B。\n双指缩放终端，长按选取可见文字。",14,FG);
+        tips.setLineSpacing(dp(4),1f);
+        add(sheetBody,tips,-1,-2);
+        gap(sheetBody,12);
+        add(sheetBody,code("PawSSH "+BuildConfig.VERSION_NAME+" · libghostty-vt 1.1.0",12,DIM),-1,28);
+    }
+    @Override public void onBackPressed(){
+        if(shade!=null){dismissSheet();return;}
+        if(page.equals("editor")||search){home(picking);return;}
+        if(page.equals("term")){
+            if(currentTab.ime&&!currentTab.hidden){
+                if(keyboard!=null&&keyboard.collapseCandidates())return;
+                if(currentTab.chinese.composing())currentTab.chinese.key("Esc",false,false,false);
+                else showKeyboard(false);
+                return;
+            }
+            home(false);return;
+        }
+        if(picking){terminal();return;}
+        moveTaskToBack(true);
+    }
+    @Override protected void onActivityResult(int code,int result,Intent data){
+        super.onActivityResult(code,result,data);
+        if(files.result(code,result,data))return;
+        if(code==UpdatePanel.INSTALL_PERMISSION){updates.permissionResult();return;}
+        prompts.result(code,result,data);
+    }
+    @Override void hideSheet(){
+        if(updates!=null)updates.dismiss();
+        super.hideSheet();
+    }
+    @Override protected void onDestroy(){
+        destroyed=true;files.dismiss();updates.dismiss();prompts.cancel();
+        for(Tab t:openTabs)t.close();
+        workers.shutdownNow();stopService(new Intent(this,SessionService.class));
+        super.onDestroy();
+    }
+}

@@ -1,0 +1,12 @@
+万象拼音基础版 v18.4.2 与万象词库
+作者：amzxyz 及万象拼音、万象词库项目的贡献者
+来源：https://github.com/amzxyz/rime-wanxiang/releases/tag/v18.4.2
+词库：https://github.com/amzxyz/rime-wanxiang-data
+许可：Creative Commons Attribution 4.0 International (CC BY 4.0)
+https://creativecommons.org/licenses/by/4.0/
+
+Relay SSH 将万象基础版的全拼、拼写纠错、中文标点和七张主词表适配为
+离线终端方案，增加了模糊音和八候选布局，保留标准 Rime 组件，移除
+额外脚本、用户学习和外置语法模型，使用 librime 1.17.0 在本机预编译。
+
+The following license covers the Wanxiang scheme and dictionary data.

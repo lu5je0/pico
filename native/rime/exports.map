@@ -1,0 +1,1 @@
+{ global: rime_get_api; local: *; };

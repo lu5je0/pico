@@ -1,0 +1,251 @@
+package dev.relay.ssh;
+
+import android.content.Intent;
+import android.net.Uri;
+import android.provider.Settings;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+
+import androidx.core.content.FileProvider;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.Locale;
+import java.util.concurrent.Executor;
+
+import static dev.relay.ssh.Ui.*;
+
+/** User-initiated updates. All transfers and package inspection run off the UI thread. */
+final class UpdatePanel {
+    static final int INSTALL_PERMISSION = 301;
+    private final Ui ui;
+    private final Executor worker;
+    private LinearLayout body;
+    private ReleaseSource active;
+    private ReleaseSource.Release release;
+    private File ready;
+    private boolean connected, awaitingPermission;
+
+    UpdatePanel(Ui ui, Executor worker) {
+        this.ui = ui;
+        this.worker = worker;
+    }
+
+    void open(boolean connected) {
+        ui.sheet("检查更新", false);
+        this.connected = connected;
+        body = ui.col();
+        ui.pad(body, 3, 4);
+        ui.add(ui.sheetBody, body, -1, -2);
+        check();
+    }
+
+    private void cancel() {
+        if (active != null) active.cancel();
+        active = null;
+    }
+
+    private void discard() {
+        File old = ready;
+        ready = null;
+        if (old != null) worker.execute(old::delete);
+    }
+
+    void dismiss() {
+        if (body == null) return;
+        cancel();
+        discard();
+        body = null;
+        release = null;
+        awaitingPermission = false;
+    }
+
+    private void header(String title, String icon, int color) {
+        body.removeAllViews();
+        LinearLayout row = ui.row();
+        row.setBackground(ui.rounded(0xff333330, 15));
+        ui.pad(row, 14, 12);
+        ui.add(row, ui.badge(icon, color), 42, 42);
+        ui.gap(row, 12);
+        LinearLayout info = ui.col();
+        ui.add(info, ui.heading(title, 17), -1, 26);
+        String current = "当前版本 " + BuildConfig.VERSION_NAME;
+        if (newer()) current += String.format(Locale.ROOT, "  ·  %.1f MB", release.size / 1048576.0);
+        ui.add(info, ui.name(current, 13, DIM), -1, 23);
+        ui.fill(row, info);
+        ui.add(body, row, -1, -2);
+    }
+
+    private void note(String message, int color) {
+        ui.gap(body, 12);
+        TextView note = ui.text(message, 14, color);
+        note.setLineSpacing(ui.dp(4), 1);
+        ui.pad(note, 5, 0);
+        ui.add(body, note, -1, -2);
+    }
+
+    private void action(String label, Runnable click) {
+        ui.gap(body, 16);
+        ui.add(body, ui.button(label, true, click), -1, 48);
+    }
+
+    private void retry() {
+        ui.gap(body, 5);
+        ui.add(body, ui.link("重新检查", this::check), -1, 44);
+    }
+
+    private boolean newer() {
+        return release != null && release.code > BuildConfig.VERSION_CODE;
+    }
+
+    private void available(String message) {
+        header("发现新版本 " + release.name, "update", GREEN);
+        if (!release.notes.isEmpty()) note(release.notes, FG);
+        if (!message.isEmpty()) note(message, YELLOW);
+        if (connected) note("安装更新会断开正在使用的 SSH 连接，请先保存工作。", YELLOW);
+        if (ready == null) {
+            note("下载并校验后由系统确认安装。首次安装需允许 PawSSH 安装应用。", DIM);
+            action("下载并安装", this::download);
+        } else action("安装更新", () -> requestInstall(true));
+        retry();
+    }
+
+    private ProgressBar progress(boolean indeterminate) {
+        ui.gap(body, 14);
+        ProgressBar bar = new ProgressBar(ui, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setIndeterminate(indeterminate);
+        ui.add(body, bar, -1, 10);
+        return bar;
+    }
+
+    private void check() {
+        cancel();
+        discard();
+        release = null;
+        header("正在检查更新…", "update", YELLOW);
+        progress(true);
+        ui.add(body, ui.link("取消", ui::hideSheet), -1, 46);
+        ReleaseSource job = active = new ReleaseSource(ui, BuildConfig.UPDATE_BASE);
+        worker.execute(() -> {
+            try {
+                // Clean files orphaned by process termination, including the last successful upgrade.
+                File[] old = new File(ui.getCacheDir(), "updates").listFiles();
+                if (old != null) for (File f : old) {
+                    if (f.getName().matches("relay-[0-9]+-[0-9]+\\.(apk|part)") &&
+                            System.currentTimeMillis() - f.lastModified() > 86400000L) f.delete();
+                }
+                ReleaseSource.Release result = job.check();
+                ui.runOnUiThread(() -> {
+                    if (active != job) return;
+                    active = null;
+                    release = result;
+                    if (newer()) available("");
+                    else {
+                        header("已是最新版本", "check", GREEN);
+                        if (release.code == BuildConfig.VERSION_CODE && !release.notes.isEmpty()) {
+                            note("本版更新", FG);
+                            note(release.notes, DIM);
+                        }
+                        retry();
+                    }
+                });
+            } catch (Exception e) { failed(job, e); }
+        });
+    }
+
+    private void failed(ReleaseSource job, Exception e) {
+        ui.runOnUiThread(() -> {
+            if (active != job) return;
+            active = null;
+            discard();
+            String msg = e instanceof IOException && e.getMessage() != null
+                    ? e.getMessage() : "无法完成更新，请稍后重试";
+            if (newer()) available(msg);
+            else {
+                header("检查更新失败", "update", RED);
+                note(msg, DIM);
+                action("重新检查", this::check);
+            }
+        });
+    }
+
+    private void download() {
+        ReleaseSource.Release target = release;
+        header("正在下载 " + target.name, "update", YELLOW);
+        ProgressBar bar = progress(false);
+        TextView status = ui.text("正在下载  0%", 14, DIM);
+        ui.add(body, status, -1, 34);
+        ui.add(body, ui.link("取消下载", () -> { cancel(); available("已取消下载"); }), -1, 46);
+        ReleaseSource job = active = new ReleaseSource(ui, BuildConfig.UPDATE_BASE);
+        worker.execute(() -> {
+            try {
+                File apk = job.download(target, value -> ui.runOnUiThread(() -> {
+                    if (job != active) return;
+                    bar.setProgress(value);
+                    status.setText(value < 100 ? "正在下载  " + value + "%" : "正在校验安装包…");
+                }));
+                ui.runOnUiThread(() -> {
+                    if (job != active) { apk.delete(); return; }
+                    active = null;
+                    ready = apk;
+                    available("安装包已通过校验");
+                    if (ui.hasWindowFocus()) requestInstall(false);
+                });
+            } catch (Exception e) { failed(job, e); }
+        });
+    }
+
+    private void requestInstall(boolean recheck) {
+        if (body == null || ready == null || active != null || awaitingPermission) return;
+        if (!ui.getPackageManager().canRequestPackageInstalls()) {
+            awaitingPermission = true;
+            try {
+                ui.startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + ui.getPackageName())), INSTALL_PERMISSION);
+            } catch (RuntimeException e) {
+                awaitingPermission = false;
+                available("请在系统设置中允许 PawSSH 安装未知来源应用，再点安装更新。");
+            }
+        } else if (!recheck) {
+            launchInstaller();
+        } else {
+            header("正在校验安装包…", "update", YELLOW);
+            progress(true);
+            File file = ready;
+            ReleaseSource.Release target = release;
+            ReleaseSource job = active = new ReleaseSource(ui, BuildConfig.UPDATE_BASE);
+            worker.execute(() -> {
+                try {
+                    ReleaseSource.verify(ui, file, target);
+                    ui.runOnUiThread(() -> {
+                        if (active != job) return;
+                        active = null;
+                        launchInstaller();
+                    });
+                } catch (Exception e) { failed(job, e); }
+            });
+        }
+    }
+
+    void permissionResult() {
+        if (!awaitingPermission || body == null) return;
+        awaitingPermission = false;
+        if (ui.getPackageManager().canRequestPackageInstalls()) requestInstall(true);
+        else available("尚未获得安装权限，可点安装更新重试。");
+    }
+
+    private void launchInstaller() {
+        available("安装包已通过校验");
+        try {
+            Uri apk = FileProvider.getUriForFile(ui, ui.getPackageName() + ".updates", ready);
+            Intent install = new Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(apk, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            ui.startActivity(install);
+        } catch (RuntimeException e) {
+            available("无法打开系统安装界面，请重试。");
+        }
+    }
+}

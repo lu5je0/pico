@@ -1,0 +1,64 @@
+package dev.relay.ssh;
+
+import android.content.Context;
+import android.util.Base64;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Locale;
+
+/** Installs only the embedded C program and user unit, through the authenticated destination. */
+final class RelayInstaller {
+    private final Context context;
+    private final String arch;
+
+    private RelayInstaller(Context context,String arch){
+        this.context=context;
+        this.arch=arch;
+    }
+
+    private byte[] asset(String path) throws IOException {
+        try(InputStream in=context.getAssets().open("relay/"+path);
+            ByteArrayOutputStream out=new ByteArrayOutputStream()){
+            byte[] block=new byte[32768];
+            for(int n;(n=in.read(block))!=-1;)out.write(block,0,n);
+            return out.toByteArray();
+        }
+    }
+    private String script(String name) throws IOException {
+        return new String(asset(name), StandardCharsets.UTF_8);
+    }
+    private static String hex(byte[] content) throws Exception {
+        StringBuilder result=new StringBuilder();
+        for(byte b:MessageDigest.getInstance("SHA-256").digest(content))
+            result.append(String.format(Locale.ROOT,"%02x",b&255));
+        return result.toString();
+    }
+
+    static RelayInstaller detect(Context ctx,Ssh.Remote channel) throws Exception {
+        String platform=channel.exec("uname -sm",new byte[0]);
+        String abi=switch(platform){
+            case "Linux x86_64","Linux amd64" -> "x86_64";
+            case "Linux aarch64","Linux arm64" -> "aarch64";
+            default -> null;
+        };
+        return abi==null?null:new RelayInstaller(ctx.getApplicationContext(),abi);
+    }
+
+    boolean prepare(Ssh.Remote channel,Consent consent) throws Exception {
+        byte[] binary=asset("relay-server-"+arch);
+        String probe=script("probe.sh").replace("__RELAY_SHA256__",hex(binary));
+        String status=channel.exec("sh -s",probe.getBytes(StandardCharsets.UTF_8));
+        if(status.equals("RELAY_READY"))return true;
+        if(!status.equals("RELAY_INSTALL")||!consent.allow())return false;
+        String install=script("install.sh")
+                .replace("__RELAY_PROGRAM_B64__",Base64.encodeToString(binary,Base64.NO_WRAP))
+                .replace("__RELAY_UNIT_B64__",Base64.encodeToString(asset("relay-ssh.service"),Base64.NO_WRAP));
+        if(!channel.exec("sh -s",install.getBytes(StandardCharsets.UTF_8)).endsWith("RELAY_READY"))
+            throw new IOException("用户服务未启动");
+        return true;
+    }
+    interface Consent { boolean allow() throws Exception; }
+}

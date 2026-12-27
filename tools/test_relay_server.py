@@ -1,0 +1,359 @@
+"""Run the native Relay SSH helper in a private temporary runtime and real PTYs."""
+import fcntl
+import os
+from pathlib import Path
+import platform
+import re
+import select
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import tempfile
+import termios
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVER = ROOT/'assets/relay'/('relay-server-' + platform.machine())
+SESSION = '0123456789abcdef' * 2
+
+
+def wait_for(predicate, timeout=4):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        if predicate():
+            return
+        time.sleep(.03)
+    raise AssertionError('timed out waiting for server state')
+
+
+class Terminal:
+    def __init__(self, env, session=SESSION, geometry=(24, 80, 960, 480), op='attach'):
+        self.master, self.slave = os.openpty()
+        self.set_size(geometry)
+        self.cooked = termios.tcgetattr(self.slave)
+        self.p = subprocess.Popen([SERVER, op, session], stdin=self.slave,
+                                  stdout=self.slave, stderr=self.slave, env=env,
+                                  start_new_session=True)
+
+    def set_size(self, geometry):
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', *geometry))
+        if hasattr(self, 'p'):
+            self.p.send_signal(signal.SIGWINCH)
+
+    def until(self, marker, timeout=4):
+        data = bytearray()
+        end = time.monotonic() + timeout
+        while marker not in data and time.monotonic() < end:
+            if select.select([self.master], [], [], .1)[0]:
+                chunk = os.read(self.master, 65536)
+                if not chunk:
+                    break
+                data.extend(chunk)
+            elif self.p.poll() is not None:
+                break
+        if marker not in data:
+            raise AssertionError(f'missing marker {marker!r}, {len(data)} bytes, exit {self.p.poll()}')
+        return bytes(data)
+
+    def send(self, command):
+        os.write(self.master, command + b'\r')
+
+    def detach(self, abrupt=False):
+        if self.p.poll() is None:
+            self.p.send_signal(signal.SIGKILL if abrupt else signal.SIGHUP)
+        self.p.wait(timeout=3)
+        if not abrupt:
+            assert self.cooked == termios.tcgetattr(self.slave)
+        os.close(self.slave)
+        os.close(self.master)
+        return self.p.returncode
+
+
+class RelayTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='relay-session-')
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.sock = self.base/'relay-ssh/server.sock'
+        (self.base/'location').mkdir()
+        shell = self.base/'shell'
+        shell.write_text('#!/bin/sh\nexport PS1="READY> "\nexec /bin/sh -i\n')
+        shell.chmod(0o700)
+        # Bash may otherwise send a new bracketed-paste control sequence
+        # on a live prompt redraw, after the filtered history is delivered.
+        (self.base/'.inputrc').write_text('set enable-bracketed-paste off\n')
+        # No host init scripts, agent forwarding or desktop environment in the test shell.
+        self.env = dict(HOME=str(self.base), SHELL=str(shell), XDG_RUNTIME_DIR=str(self.base),
+                        PATH=os.environ['PATH'], LANG='C.UTF-8')
+
+    def command(self, *args):
+        return subprocess.run([SERVER, *args], env=self.env, capture_output=True, timeout=3)
+
+    def start(self):
+        self.p = subprocess.Popen([SERVER,'serve'], env=self.env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        self.addCleanup(self.stop)
+        def live():
+            self.assertIsNone(self.p.poll(), 'serve failed')
+            return self.command('status').returncode == 0
+        wait_for(live)
+
+    def stop(self):
+        if self.p.poll() is None:
+            self.p.terminate()
+        self.p.wait(timeout=4)
+
+    def test_host_isolation(self):
+        self.assertEqual(self.command('version').stdout, b'relay-server 1.1.0\n')
+        help_text=self.command('--help')
+        self.assertEqual(help_text.returncode,0)
+        for token in (b'list',b'stop --all',b'resume'):
+            self.assertIn(token,help_text.stdout)
+        self.assertNotEqual(self.command('status').returncode, 0)
+        for sid in ('', 'a'*31, 'f'*33, 'A'*32, '../server', 'f'*30+';s'):
+            self.assertEqual(self.command('end',sid).returncode, 64)
+            self.assertEqual(self.command('resume',sid).returncode, 64)
+        self.sock.parent.mkdir(mode=0o755)
+        self.assertNotEqual(self.command('serve').returncode, 0)
+        self.sock.parent.rmdir()
+        self.sock.parent.symlink_to(self.base/'location')
+        self.assertNotEqual(self.command('serve').returncode, 0)
+        self.sock.parent.unlink()
+        self.start()
+        self.assertEqual(stat.S_IMODE(self.sock.parent.stat().st_mode),0o700)
+        self.assertEqual(stat.S_IMODE(self.sock.stat().st_mode),0o600)
+        self.assertTrue(stat.S_ISSOCK(self.sock.stat().st_mode))
+        self.assertNotEqual(self.command('serve').returncode, 0)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as idle:
+            idle.connect(str(self.sock))
+            self.assertEqual(self.command('status').returncode,0)
+            with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as bad:
+                bad.settimeout(1)
+                bad.connect(str(self.sock))
+                bad.sendall(b'A' + b'a'*64000)
+                self.assertEqual(bad.recv(1),b'')
+        self.assertEqual(self.command('end',SESSION).returncode,0)
+        self.stop()
+        self.assertFalse(self.sock.exists())
+
+    def sessions(self, command='list'):
+        result=self.command(command)
+        self.assertEqual(result.returncode,0,result.stderr)
+        header,*lines=result.stdout.decode('ascii').splitlines()
+        self.assertEqual(header.split(),['ID','PID','STATE','ROWS','COLS'])
+        rows={}
+        for line in lines:
+            sid,pid,state,height,width=line.split()
+            self.assertRegex(sid,r'^[0-9a-f]{8,32}$')
+            self.assertNotIn(sid,rows)
+            self.assertIn(state,('attached','detached'))
+            rows[sid]=(int(pid),state,int(height),int(width))
+        return rows
+
+    def test_stop_and_list(self):
+        self.start()
+        self.assertEqual(self.sessions(),{})
+        self.assertEqual(self.command('stop','--all').returncode,0)
+        two_id=SESSION[:8]+'f'*24
+        one=Terminal(self.env)
+        two=Terminal(self.env,two_id,geometry=(31,99,1000,500))
+        try:
+            one.until(b'READY> ')
+            one.send(b'echo not-for-list; echo PID=$$')
+            pid=int(re.search(rb'PID=(\d+)',one.until(b'READY> '))[1])
+            two.until(b'READY> ')
+            self.assertEqual(two.detach(),3)
+            wait_for(lambda: self.sessions()[two_id[:9]][1]=='detached')
+            rows=self.sessions()
+            self.assertEqual(rows,self.sessions('ls'))
+            self.assertEqual(set(rows),{SESSION[:9],two_id[:9]})
+            self.assertEqual(rows[SESSION[:9]],(pid,'attached',24,80))
+            self.assertEqual(rows[two_id[:9]][1:],('detached',31,99))
+            for arg in ('',SESSION[:7],'x'*8,'A'*8,SESSION+'a','--ALL','--all '):
+                self.assertEqual(self.command('stop',arg).returncode,64)
+            self.assertEqual(self.command('stop','--all','oops').returncode,64)
+            self.assertEqual(self.command('stop','a'*8).returncode,4)
+            self.assertIn(b'Ambiguous',self.command('stop',SESSION[:8]).stderr)
+            # A malformed or ambiguous raw request must also fail in the daemon.
+            for frame in (b'T',b'T0123456',b'T01234567',b'T01234567\0',b'X_',b'T'+b'f'*33):
+                with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as raw:
+                    raw.settimeout(1)
+                    raw.connect(str(self.sock))
+                    raw.sendall(frame)
+                    self.assertIn(raw.recv(32),(b'E',b'M'))
+            self.assertEqual(self.sessions(),rows)
+            self.assertEqual(self.command('stop',two_id[:9]).returncode,0)
+            self.assertEqual(self.sessions(),{SESSION[:8]:rows[SESSION[:9]]})
+            self.assertEqual(self.command('stop',SESSION).returncode,0)
+            self.assertEqual(one.p.wait(timeout=2),0)
+            self.assertEqual(self.sessions(),{})
+            self.assertEqual(self.command('stop',SESSION).returncode,4)
+        finally:
+            one.detach()
+            if two.p.poll() is None:
+                two.detach()
+        self.assertEqual(self.command('status').returncode,0)
+
+    def test_resume_hangup_and_stop_all(self):
+        self.start()
+        missing=Terminal(self.env,op='resume')
+        try:
+            self.assertEqual(missing.p.wait(timeout=2),4)
+        finally:
+            missing.detach()
+        self.assertEqual(self.sessions(),{})
+        term=Terminal(self.env)
+        try:
+            term.until(b'READY> ')
+            term.send(b'export saved_var=restored')
+            term.until(b'READY> ')
+            pid=self.sessions()[SESSION[:8]][0]
+        finally:
+            # A lost outer PTY must not turn into exit 0, even without SIGHUP.
+            os.close(term.master)
+            os.close(term.slave)
+        self.assertEqual(term.p.wait(timeout=2),3)
+        wait_for(lambda: self.sessions()[SESSION[:8]][1]=='detached')
+        term=Terminal(self.env,op='resume')
+        try:
+            term.until(b'READY> ')
+            term.send(b'echo $saved_var-$$')
+            term.until(f'restored-{pid}'.encode())
+            other=Terminal(self.env,op='resume')
+            try:
+                self.assertEqual(other.p.wait(timeout=2),2)
+            finally:
+                other.detach()
+            detached=Terminal(self.env,'f'*32)
+            try:
+                detached.until(b'READY> ')
+            finally:
+                detached.detach()
+            wait_for(lambda: self.sessions()['f'*8][1]=='detached')
+            self.assertEqual(self.command('stop','--all').returncode,0)
+            self.assertEqual(term.p.wait(timeout=2),0)
+        finally:
+            term.detach()
+        self.assertEqual(self.command('status').returncode,0)
+        self.assertEqual(self.sessions(),{})
+        for sid in (SESSION,'f'*32):
+            missing=Terminal(self.env,sid,op='resume')
+            try:
+                self.assertEqual(missing.p.wait(timeout=2),4)
+            finally:
+                missing.detach()
+        self.assertEqual(self.sessions(),{})
+
+    def test_persistence_and_replay(self):
+        self.start()
+        term = Terminal(self.env)
+        try:
+            term.until(b'READY> ')
+            self.assertFalse(termios.tcgetattr(term.slave)[3] & termios.ICANON)
+            term.send(b'stty -echo')
+            term.until(b'READY> ')
+            term.send(b'cd location; x=alive; echo PID=$$')
+            pid = re.search(rb'PID=(\d+)',term.until(b'READY> '))[1]
+            other = Terminal(self.env)
+            try:
+                self.assertEqual(other.p.wait(timeout=2),2)
+            finally:
+                other.detach()
+            script = self.base/'history.py'
+            script.write_text(r'''import os,time
+time.sleep(.2)
+os.write(1,b'line contents\n'*10000)
+os.write(1,b'\x1b]52;c;private\x07\x1b[6n\x1b_Ga=T;'+b'Z'*600000+b'\x1b\\')
+os.write(1,b'::TRZSZ:TRANSFER:R:1.2.1:1234567890111:0\n#DATA:hidden\n')
+os.write(1,b'\x1b[32m'+'离线输出'.encode()+b'\x1b[m\n')
+open('done','w').close()
+''')
+            term.send(b'python3 -I ../history.py')
+            time.sleep(.05)
+        finally:
+            term.detach(True)
+        wait_for(lambda: (self.base/'location/done').exists())
+        for i in range(3):
+            term = Terminal(self.env)
+            try:
+                output=term.until(b'READY> ')
+                self.assertIn('离线输出'.encode(),output)
+                self.assertLessEqual(len(output),32768+4096)
+                for token in (b'\x1b', b'::TRZSZ:', b'#DATA:', b'private', b'ZZZZ'):
+                    self.assertNotIn(token,output,f'control/data leaked into replay: {token!r}')
+                term.send(b'echo $x-$$-$PWD')
+                # The prompt may redraw on SIGWINCH, even before echo runs.
+                term.until(b'alive-'+pid+b'-'+str(self.base/'location').encode())
+            finally:
+                term.detach(i==1)
+        self.assertEqual(self.command('end',SESSION).returncode,0)
+        wait_for(lambda: not Path('/proc/'+pid.decode()).exists())
+        self.assertEqual(self.command('end',SESSION).returncode,0)
+
+    def test_foreground_resize_and_end(self):
+        self.start()
+        script=self.base/'winch.py'
+        script.write_text('''import os, fcntl,termios,struct,signal
+def size(*args):
+    raw=fcntl.ioctl(0,termios.TIOCGWINSZ,bytes(8))
+    print("geometry",*struct.unpack('HHHH',raw),flush=True)
+signal.signal(signal.SIGWINCH,size)
+print("jobpid",os.getpid())
+size()
+input()
+''')
+        term=Terminal(self.env)
+        try:
+            term.until(b'READY> ')
+            term.send(b'python3 -I winch.py')
+            data=term.until(b'geometry 24 80 960 480')
+            job=re.search(rb'jobpid (\d+)',data)[1].decode()
+            term.set_size((35,112,1024,780))
+            term.until(b'geometry 35 112 1024 780')
+        finally:
+            term.detach()
+        term=Terminal(self.env, geometry=(35,112,1024,780))
+        try:
+            geom=b'geometry 35 112 1024 780'
+            data=term.until(geom)
+            if data.count(geom)<2:
+                term.until(geom)
+            self.assertEqual(self.command('end',SESSION).returncode,0)
+            self.assertEqual(term.p.wait(timeout=2),0)
+        finally:
+            term.detach()
+        wait_for(lambda:not Path('/proc/'+job).exists())
+        self.assertEqual(self.command('status').returncode,0)
+
+    def test_independent_tabs_and_normal_exit(self):
+        self.start()
+        one=Terminal(self.env)
+        two=Terminal(self.env,'f'*32)
+        try:
+            for term in (one,two):
+                term.until(b'READY> ')
+                term.send(b'stty -echo')
+                term.until(b'READY> ')
+            one.send(b'echo scoped-$$; exit')
+            out=one.until(b'scoped-')
+            self.assertEqual(one.p.wait(timeout=2),0)
+            two.send(b'echo other-$$-$TERM-$SSH_TTY')
+            result=two.until(b'READY> ')
+            self.assertIn(b'xterm-256color-/dev/pts/',result)
+            self.assertNotIn(b'scoped-',result)
+            self.assertNotIn(b'other-',out)
+            two.send(b'exit')
+            self.assertEqual(two.p.wait(timeout=2),0)
+        finally:
+            one.detach()
+            two.detach()
+        children=Path('/proc')/str(self.p.pid)/'task'/str(self.p.pid)/'children'
+        if children.exists():
+            wait_for(lambda:not children.read_text().strip())
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

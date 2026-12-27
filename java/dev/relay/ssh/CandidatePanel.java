@@ -1,0 +1,109 @@
+package dev.relay.ssh;
+
+import android.graphics.Typeface;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.*;
+import java.util.Arrays;
+import static dev.relay.ssh.Ui.*;
+
+/** The Chinese layout reuses the two shortcut rows, so QWERTY never jumps during composition. */
+final class CandidatePanel extends LinearLayout {
+    private static final String[] SYMBOLS={"，","。","？","！","、","：","；","…","「","」","（","）","《","》","“","”","—","·"};
+    private final Ui ui;
+    private final KeyHaptics haptics;
+    private final KeyboardView.Listener listener;
+    private final TextView composing,expand;
+    private final FrameLayout choices;
+    private String[] words = {};
+    private boolean expanded, punctuation;
+    private int barHeight;
+
+    CandidatePanel(Ui ui, KeyHaptics haptics, KeyboardView.Listener listener) {
+        super(ui);
+        this.ui=ui;this.haptics=haptics;this.listener=listener;
+        setOrientation(VERTICAL);
+        setClickable(true);
+        setBackgroundColor(0xff1a1a19);
+        LinearLayout first=ui.row();
+        composing=ui.name("",14,DIM);
+        composing.setEllipsize(TextUtils.TruncateAt.START);
+        ui.pad(composing,9,0);
+        ui.fill(first,composing);
+        ui.add(this,first,-1,23);
+        choices=new FrameLayout(ui);
+        LinearLayout row=ui.row();
+        ui.fill(row,choices);
+        expand=ui.link("⌄",()->{
+            haptics.press(this);
+            expanded=!expanded;
+            render(true);
+        });
+        expand.setTextSize(21);
+        expand.setTextColor(FG);
+        ui.add(row,expand,42,-1);
+        ui.fill(this,row);
+    }
+    boolean expanded(){return expanded;}
+    void collapse(){if(expanded){expanded=false;render(false);}}
+    void update(String text,String[] terms){
+        composing.setText(text.isEmpty()?"万象拼音":text);
+        boolean symbols=text.isEmpty()&&terms.length==0;
+        String[] items=symbols?SYMBOLS:terms;
+        if(Arrays.equals(items,words)&&symbols==punctuation&&!expanded)return;
+        punctuation=symbols;
+        words=items;
+        boolean moving=expanded;
+        expanded=false;
+        render(moving);
+    }
+    void resize(int height) {
+        if (barHeight==height)return;
+        barHeight=height;
+        getChildAt(0).getLayoutParams().height=Math.min(ui.dp(25),height/3);
+        composing.setTextSize(Math.min(14,Math.max(9,height/ui.getResources().getDisplayMetrics().density*.22f)));
+    }
+    private void render(boolean animate){
+        choices.removeAllViews();
+        expand.setText(expanded?"⌃":"⌄");
+        expand.setVisibility(words.length==0?INVISIBLE:VISIBLE);
+        expand.setContentDescription(expanded?"收起候选":"展开候选");
+        LinearLayout list=expanded?ui.col():ui.row();
+        if(expanded){
+            ScrollView scroll=ui.scroller(list);
+            choices.addView(scroll,new FrameLayout.LayoutParams(-1,-1));
+        }else{
+            HorizontalScrollView scroll=new HorizontalScrollView(ui);
+            scroll.setHorizontalScrollBarEnabled(false);
+            scroll.addView(list,new HorizontalScrollView.LayoutParams(-2,-1));
+            choices.addView(scroll,new FrameLayout.LayoutParams(-1,-1));
+        }
+        LinearLayout row=list;
+        int count=expanded?words.length:Math.min(12,words.length);
+        int cols=3;
+        if(expanded)for(String s:words)if(s.length()>5){cols=2;break;}
+        for(int i=0;i<count;i++){
+            if(expanded && i%cols==0){row=ui.row();ui.add(list,row,-1,48);}
+            String word=words[i];
+            int index=i;
+            boolean first=i==0&&!punctuation;
+            TextView key=ui.name(word,expanded?17:20,first?GREEN:FG);
+            key.setMinWidth(ui.dp(43));
+            key.setGravity(Gravity.CENTER);
+            ui.pad(key,expanded?5:10,0);
+            if(first)key.setTypeface(Typeface.DEFAULT_BOLD);
+            ui.action(key,()->{
+                haptics.press(this);
+                if(punctuation)listener.key(word,false,false,false);
+                else listener.choose(index,word);
+                collapse();
+            });
+            if(first)key.setBackground(ui.rounded(0xff2d392b,10));
+            if(expanded)ui.fill(row,key);else ui.add(row,key,-2,-1);
+        }
+        if(expanded&&count%cols!=0)for(int i=count%cols;i<cols;i++)ui.fill(row,new Space(ui));
+        if(animate)ui.enter(choices,expanded?12:-8,150);
+        requestLayout();
+    }
+}
