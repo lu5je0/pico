@@ -64,6 +64,7 @@ pub struct Settings {
     local: Local,
     pub safe_area: Insets,
     pub step_resize: bool,
+    pub local_persistence: bool,
     pub padding: f32,
     pub border: bool,
     pub servers: Vec<Profile>,
@@ -75,6 +76,7 @@ impl Default for Settings {
             local: Local::default(),
             safe_area: Insets::default(),
             step_resize: true,
+            local_persistence: true,
             padding: 0.,
             border: true,
             servers: Vec::new(),
@@ -355,6 +357,10 @@ impl Settings {
             prefs.insert("step_resize".into(), self.step_resize.into());
             changed = true;
         }
+        if self.local_persistence != shared.local_persistence {
+            prefs.insert("local_persistence".into(), self.local_persistence.into());
+            changed = true;
+        }
         if self.padding != shared.padding || self.border != shared.border {
             prefs.insert("padding".into(), self.padding.into());
             prefs.insert("border".into(), self.border.into());
@@ -407,7 +413,7 @@ impl Settings {
         token: &str,
     ) -> Result<()> {
         let mut all = self.handles();
-        if all.iter().any(|h| h.id == token) {
+        if all.iter().any(|h| h.profile == id && h.id == token) {
             return Ok(());
         }
         all.push(Handle {
@@ -418,9 +424,9 @@ impl Settings {
         });
         atomic(&state_path(), &serde_json::to_vec(&all)?)
     }
-    pub fn forget(&self, token: &str) -> Result<()> {
+    pub fn forget(&self, profile: &str, token: &str) -> Result<()> {
         let mut all = self.handles();
-        all.retain(|h| h.id != token);
+        all.retain(|h| h.profile != profile || h.id != token);
         atomic(&state_path(), &serde_json::to_vec(&all)?)
     }
 }
@@ -601,6 +607,23 @@ mod tests {
         assert!(shared.get("font_size").is_none());
         cfg.safe_area.right = f32::NAN;
         assert!(cfg.save_to(dir, &hosts).is_err());
+        Ok(())
+    }
+    #[test]
+    fn local_persistence_defaults_on_and_roundtrips() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let hosts = dir.join("servers.json");
+        fs::write(dir.join("settings.json"), r#"{"padding":3}"#)?;
+        let mut cfg = Settings::load_from(dir, &hosts)?;
+        assert!(cfg.local_persistence);
+        for enabled in [false, true] {
+            cfg.local_persistence = enabled;
+            cfg.save_to(dir, &hosts)?;
+            cfg = Settings::load_from(dir, &hosts)?;
+            assert_eq!(cfg.local_persistence, enabled);
+            assert_eq!(cfg.padding, 3.);
+        }
         Ok(())
     }
     #[test]

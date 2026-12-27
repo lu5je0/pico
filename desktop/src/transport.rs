@@ -46,6 +46,7 @@ pub enum Relay {
 pub enum Target {
     Local {
         cwd: Option<PathBuf>,
+        relay: Relay,
     },
     Ssh {
         host: SshHost,
@@ -114,6 +115,8 @@ mod credentials;
 pub use credentials::{askpass, clear_password, save_password};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod linux;
+mod local;
+pub use local::{discover_local, local_cli, stop_local};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod ssh;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

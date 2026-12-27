@@ -10,6 +10,7 @@ on:
       - 'desktop/**'
       - 'branding/**'
       - 'server/assets/relay/**'
+      - 'server/src/**'
       - 'shared/assets/**'
       - 'shared/pico-core/**'
       - 'third_party/gpui/**'

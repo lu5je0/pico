@@ -1,7 +1,7 @@
 //! One worker owns the PTY master, the SSH processes and their lifetime.
 //! The UI only enqueues input and wakes poll(2); it never waits on terminal I/O.
 use super::{
-    Event, Target,
+    Event, Relay, Target, local,
     transfer::{Filter, Scope},
 };
 use anyhow::{Context, Result, ensure};
@@ -84,7 +84,7 @@ impl Pty {
             .name("pico-pty".into())
             .spawn(move || {
                 let result = match target {
-                    Target::Local { cwd } => worker.local(cwd.as_deref()),
+                    Target::Local { cwd, relay } => worker.local(cwd.as_deref(), &relay),
                     Target::Ssh { host, jump, relay } => worker.ssh(&host, jump.as_ref(), &relay),
                 };
                 worker.state.local_pid.store(0, Ordering::Release);
@@ -190,7 +190,7 @@ pub(super) struct Worker {
     size: Size,
 }
 
-fn login_shell() -> PathBuf {
+pub(super) fn login_shell() -> PathBuf {
     if let Some(shell) = env::var_os("SHELL")
         .map(PathBuf::from)
         .filter(|s| s.is_absolute() && s.is_file())
@@ -421,7 +421,49 @@ impl Worker {
             .map_err(|_| anyhow::anyhow!("会话已关闭"))
     }
 
-    fn local(&mut self, cwd: Option<&Path>) -> Result<String> {
+    fn local(&mut self, cwd: Option<&Path>, relay: &Relay) -> Result<String> {
+        self.running()?;
+        match relay {
+            Relay::Off => {}
+            Relay::End(id) => {
+                local::stop_local(id)?;
+                return Ok("本地会话已结束".into());
+            }
+            Relay::Auto(id) | Relay::Resume(id) => {
+                let resuming = matches!(relay, Relay::Resume(_));
+                match local::attach(id, resuming, cwd, &self.size, true) {
+                    Ok(link) => {
+                        self.emit(Event::Persistent(id.clone()))?;
+                        if let Ok(rows) = local::discover_local() {
+                            if let Some(row) = rows.iter().find(|r| &r.id == id) {
+                                self.state
+                                    .local_pid
+                                    .store(row.pid as i32, Ordering::Release);
+                            }
+                            self.emit(Event::Sessions(rows))?;
+                        }
+                        link.socket.set_nonblocking(true)?;
+                        let mut stream = File::from(std::os::fd::OwnedFd::from(link.socket));
+                        self.pump(&mut stream, None, None, Scope::Viewport, link.tty.as_ref())?;
+                        return Ok("本地会话已结束".into());
+                    }
+                    Err(e) if resuming => return Err(e),
+                    Err(e) => {
+                        // Only new sessions may fall back. Never replace a missing PTY.
+                        self.emit(Event::Data(
+                            format!("\x1b[33m本地持久化不可用 · {e}，本次使用普通终端\x1b[0m\r\n")
+                                .into_bytes(),
+                        ))?;
+                    }
+                }
+            }
+            Relay::Install(_) => anyhow::bail!("本地持久化无需安装"),
+        }
+        self.running()?;
+        self.direct_shell(cwd)
+    }
+
+    fn direct_shell(&mut self, cwd: Option<&Path>) -> Result<String> {
         let shell = login_shell();
         let mut login = OsString::from("-");
         login.push(shell.file_name().context("本地登录 shell 路径无效")?);
@@ -470,6 +512,21 @@ impl Worker {
         socket: Option<&Path>,
         scope: Scope,
     ) -> Result<Option<ExitStatus>> {
+        self.pump(&mut tty.master, Some(&mut tty.process), socket, scope, None)
+    }
+
+    // A local persistent session replaces the PTY descriptor with a stream.
+    // Keep the same single poll loop, wakeups, bounded UI queue and filters.
+    fn pump(
+        &mut self,
+        io_fd: &mut File,
+        mut process: Option<&mut Process>,
+        socket: Option<&Path>,
+        scope: Scope,
+        _browser_pty: Option<&File>,
+    ) -> Result<Option<ExitStatus>> {
+        let persistent_local = process.is_none();
+        let mut frames = VecDeque::new();
         let mut decoder = super::viewport::Decoder::default();
         #[cfg(target_os = "linux")]
         let mut browser = super::browser::Browser::default();
@@ -502,15 +559,16 @@ impl Worker {
                 }
             }
             let paused = !deferred.is_empty();
+            let writes = !pending.is_empty() || !frames.is_empty();
             let mut fds = [
                 libc::pollfd {
-                    fd: if paused && pending.is_empty() {
+                    fd: if paused && !writes {
                         -1
                     } else {
-                        tty.master.as_raw_fd()
+                        io_fd.as_raw_fd()
                     },
                     events: (if paused { 0 } else { libc::POLLIN })
-                        | if pending.is_empty() { 0 } else { libc::POLLOUT },
+                        | if writes { libc::POLLOUT } else { 0 },
                     revents: 0,
                 },
                 libc::pollfd {
@@ -563,17 +621,30 @@ impl Worker {
                         Action::Cancel(id) => filter.cancel(id, &mut pending),
                         Action::Resize(size) => {
                             self.size = size;
-                            resize(&tty.master, &size)?;
+                            if persistent_local {
+                                local::queue_input(&mut frames, &mut pending);
+                                local::queue_resize(&mut frames, &size);
+                            } else {
+                                resize(io_fd, &size)?;
+                            }
                         }
                     }
                 }
             }
             // A newly queued key can be written immediately: the master is
             // nonblocking. POLLOUT handles partial writes on subsequent turns.
-            if !pending.is_empty() && (fds[1].revents != 0 || fds[0].revents & libc::POLLOUT != 0) {
-                match tty.master.write(pending.as_slices().0) {
+            let outgoing = if persistent_local {
+                local::queue_input(&mut frames, &mut pending);
+                &mut frames
+            } else {
+                &mut pending
+            };
+            if !outgoing.is_empty() && (fds[1].revents != 0 || fds[0].revents & libc::POLLOUT != 0)
+            {
+                match io_fd.write(outgoing.as_slices().0) {
+                    Ok(0) => anyhow::bail!("终端写入已关闭"),
                     Ok(n) => {
-                        pending.drain(..n);
+                        outgoing.drain(..n);
                     }
                     Err(e)
                         if e.kind() == io::ErrorKind::WouldBlock
@@ -585,16 +656,17 @@ impl Worker {
             if paused {
                 if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
                     pending.clear();
+                    frames.clear();
                 }
                 continue;
             }
             if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                match read_ready(&mut tty.master, &mut buf) {
+                match read_ready(io_fd, &mut buf) {
                     Ok(0) => {}
                     Ok(n) => {
                         #[cfg(target_os = "linux")]
                         if scope == Scope::Local {
-                            browser.feed(&tty.master, &buf[..n], |event| {
+                            browser.feed(io_fd, &buf[..n], |event| {
                                 filter.event(event, &mut pending);
                                 Ok(())
                             })?;
@@ -602,6 +674,13 @@ impl Worker {
                         }
                         if scope == Scope::Viewport {
                             decoder.feed(&buf[..n], |event| {
+                                #[cfg(target_os = "linux")]
+                                if let (Some(master), Event::Data(bytes)) = (_browser_pty, &event) {
+                                    return browser.feed(master, bytes, |frame| {
+                                        filter.event(frame, &mut pending);
+                                        Ok(())
+                                    });
+                                }
                                 filter.event(event, &mut pending);
                                 Ok(())
                             })?;
@@ -626,7 +705,14 @@ impl Worker {
                 thread::sleep(Duration::from_millis(3));
             }
             if ready == 0 || fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                if let Some(status) = tty.process.0.try_wait()? {
+                let status = if let Some(child) = &mut process {
+                    child.0.try_wait()?
+                } else {
+                    None
+                };
+                if status.is_some()
+                    || persistent_local && fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0
+                {
                     decoder.flush(|event| {
                         filter.event(event, &mut pending);
                         Ok(())
@@ -640,7 +726,7 @@ impl Worker {
                     for event in filter.drain() {
                         self.emit(event)?;
                     }
-                    return Ok(Some(status));
+                    return Ok(status);
                 }
             }
         }

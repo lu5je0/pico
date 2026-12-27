@@ -25,7 +25,7 @@ use gpui::{prelude::*, *};
 pub(crate) use icons::Icons;
 use layout::{Node, Tab, View};
 use menus::{Editor, Layer};
-use sessions::first_hop;
+use sessions::{LocalSessions, SessionSource, first_hop};
 use std::{collections::HashMap, path::PathBuf};
 
 struct Desktop {
@@ -45,6 +45,7 @@ struct Desktop {
     filter: String,
     hints: Vec<String>,
     drag: Option<Drag>,
+    local_sessions: LocalSessions,
     live: HashMap<String, Vec<RemoteSession>>,
     errors: HashMap<String, String>,
     querying: usize,
@@ -132,6 +133,7 @@ impl Desktop {
             filter: String::new(),
             hints: Vec::new(),
             drag: None,
+            local_sessions: LocalSessions::default(),
             live: HashMap::new(),
             errors: HashMap::new(),
             querying: 0,

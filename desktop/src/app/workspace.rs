@@ -22,25 +22,38 @@ impl Desktop {
                 }
                 Notice::Closed | Notice::Changed => {
                     let pane = p.read(cx);
+                    if matches!(e, Notice::Closed) && pane.is_local() {
+                        let status = pane.exit.as_deref().unwrap_or_default();
+                        if status == "本地会话已结束" || status.starts_with("本地 shell 已退出")
+                        {
+                            if let Some(id) = pane.session_id() {
+                                s.local_sessions.remove(id);
+                            }
+                            s.remove(p, w, cx);
+                            return;
+                        }
+                    }
                     if matches!(e, Notice::Closed)
-                        && (pane.is_local()
-                            || matches!(
-                                pane.exit.as_deref(),
-                                Some("远端会话已结束" | "SSH 会话已关闭")
-                            ))
+                        && !pane.is_local()
+                        && matches!(
+                            pane.exit.as_deref(),
+                            Some("远端会话已结束" | "SSH 会话已关闭")
+                        )
                     {
-                        let session = pane.id.as_ref().or_else(|| match &pane.target {
+                        let session = pane.session_id().or_else(|| match &pane.target {
                             Target::Ssh {
-                                relay: Relay::End(id) | Relay::Resume(id),
+                                relay: Relay::End(id),
                                 ..
-                            } => Some(id),
+                            } => Some(id.as_str()),
                             _ => None,
                         });
-                        if let Some(id) = session {
-                            for rows in s.live.values_mut() {
-                                rows.retain(|r| r.id != *id)
+                        if let (Some(profile), Some(id)) = (&pane.profile, session) {
+                            if let Some(route) = s.settings.profile(profile)
+                                && let Some(rows) = s.live.get_mut(&first_hop(route))
+                            {
+                                rows.retain(|r| r.id != id)
                             }
-                            if let Err(e) = s.settings.forget(id) {
+                            if let Err(e) = s.settings.forget(profile, id) {
                                 eprintln!("清除会话记录失败 · {e}")
                             }
                         }
@@ -55,8 +68,10 @@ impl Desktop {
                     }
                 }
                 Notice::Found(rows) => {
-                    if let Some(id) = p
-                        .read(cx)
+                    let pane = p.read(cx);
+                    if pane.is_local() {
+                        s.local_sessions.replace(rows.clone());
+                    } else if let Some(id) = pane
                         .profile
                         .as_ref()
                         .and_then(|id| s.settings.profile(id))
@@ -102,6 +117,21 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let relay = if self.settings.local_persistence {
+            Relay::Auto(transport::session_id())
+        } else {
+            Relay::Off
+        };
+        self.local_with_policy(cwd, split, relay, w, cx);
+    }
+    pub(super) fn local_with_policy(
+        &mut self,
+        cwd: Option<PathBuf>,
+        split: Option<bool>,
+        relay: Relay,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let label = std::env::var("HOSTNAME")
             .ok()
             .filter(|s| !s.is_empty())
@@ -111,7 +141,7 @@ impl Desktop {
                     .map(|s| s.trim().to_string())
             })
             .unwrap_or_else(|| "Shell".into());
-        let p = self.create(Target::Local { cwd }, None, label, w, cx);
+        let p = self.create(Target::Local { cwd, relay }, None, label, w, cx);
         if let Some(axis) = split {
             self.insert(p, axis, w, cx)
         } else {

@@ -1,13 +1,21 @@
 #ifndef RELAY_INTERNAL_H
 #define RELAY_INTERNAL_H
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
 #define _GNU_SOURCE
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <ghostty/vt.h>
 #include <poll.h>
+#ifdef __APPLE__
+#include <util.h>
+#else
 #include <pty.h>
+#endif
 #include <pwd.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -18,7 +26,9 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#ifdef __linux__
 #include <sys/prctl.h>
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -70,6 +80,10 @@ struct peer {
     unsigned head, queued;
     bool behind, viewport;
     bool skip_tail, pending_view;
+#ifdef PICO_LOCAL
+    /* Stream requests can span multiple poll cycles. */
+    unsigned received;
+#endif
 };
 struct session {
     char id[IDLEN];

@@ -1,4 +1,4 @@
-/* Relay SSH PTY host, Linux only. SOCK_SEQPACKET frames consist of a command
+/* The remote Linux SOCK_SEQPACKET frames consist of a command
  * byte, a 32-byte lowercase hex session id for A/R/E/J, and native winsize for A/R/J/W.
  * R resumes an existing session only. A creates a session if absent.
  * J appends a fixed-size destination and only creates new SSH sessions.
@@ -9,11 +9,15 @@
  * I lists sessions, Q returns JSON metadata, T+prefix stops a unique match,
  * X stops all sessions. P stages a jump password after V checks support.
  * U is reserved for the verified askpass child of a pending SSH process.
- * The server does not execute command strings supplied over the socket. */
+ * The desktop stream variant supports A/R/E/I/Q/T/X only. A and R require
+ * the viewport flag, followed only for A by the absolute working directory.
+ * Neither server executes command strings supplied over the socket. */
+#ifndef PICO_LOCAL
 static void reply(int p,char code) {
     if (send(peers[p].fd,&code,1,MSG_NOSIGNAL)!=1 || code!='K' || peers[p].slot<0)
         detach(p);
 }
+#endif
 
 static bool active(const struct session *s) {
     return s->pid>0 && s->fd>=0;
@@ -64,8 +68,12 @@ static void list_sessions(int p,bool json) {
         if (sizeof(buf)-len<3) { reply(p,'E'); return; }
         memcpy(buf+len,"]}\n",3); len+=3;
     }
+#ifdef PICO_LOCAL
+    finish_response(p,buf,(unsigned)len);
+#else
     send(peers[p].fd,buf,len,MSG_NOSIGNAL);
     detach(p);
+#endif
 }
 
 static void stop_session(int p,const char *prefix,size_t len) {
@@ -83,42 +91,68 @@ static void stop_session(int p,const char *prefix,size_t len) {
 }
 
 static void request(int p,const char *buf,ssize_t n) {
+#ifndef PICO_LOCAL
     if (buf[0]=='U') { askpass_request(p,buf+1,n-1); return; }
     if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V' || buf[0]=='Y' || buf[0]=='M' || buf[0]=='F')) {
         reply(p,'K'); return;
     }
+#endif
     if (n==1 && buf[0]=='I') { list_sessions(p,false); return; }
     if (buf[0]=='Q' && (n==1 || (n==2 && buf[1]==1))) { list_sessions(p,true); return; }
     if (buf[0]=='T') { stop_session(p,buf+1,n-1); return; }
     if (n==1 && buf[0]=='X') {
         for (int i=0;i<SLOTS;i++) {
+#ifndef PICO_LOCAL
             forget(&tickets[i]);
+#endif
             if (active(&sessions[i])) close_session(&sessions[i]);
         }
         reply(p,'K'); return;
     }
+#ifdef PICO_LOCAL
+    bool end=buf[0]=='E',resume=buf[0]=='R',jump=false;
+    const char *cwd=NULL;
+    const size_t header=1+IDLEN+sizeof(struct winsize)+1;
+    if (end ? n!=1+IDLEN : ((size_t)n<header || (unsigned char)buf[header-1]>1)) {
+        reply(p,'E'); return;
+    }
+    bool notify=!end && buf[header-1]==1;
+    if (buf[0]=='A') {
+        size_t len=(size_t)n-header;
+        cwd=buf+header;
+        if (!len || len>=PATH_MAX || cwd[0]!='/' || memchr(cwd,0,len)) {
+            reply(p,'E'); return;
+        }
+    } else if (!end && (!resume || (size_t)n!=header)) { reply(p,'E'); return; }
+    if (!valid_prefix(buf+1,IDLEN)) { reply(p,'E'); return; }
+#else
     bool end=buf[0]=='E',resume=buf[0]=='R',jump=buf[0]=='J';
     struct destination to;
     size_t expected=1+IDLEN+(end ? 0 : sizeof(struct winsize))+(jump ? sizeof(to) : 0);
     bool notify=!end && (size_t)n==expected+1 && buf[expected]==1;
     if ((!end && !resume && !jump && buf[0]!='A') || (size_t)n!=expected+notify ||
         !valid_prefix(buf+1,IDLEN)) { reply(p,'E'); return; }
+#endif
     struct winsize ws={0};
     if (!end) {
         memcpy(&ws,buf+1+IDLEN,sizeof(ws));
         if (!ws.ws_row || !ws.ws_col) { reply(p,'E'); return; }
     }
+#ifndef PICO_LOCAL
     if (jump) {
         memcpy(&to,buf+1+IDLEN+sizeof(ws),sizeof(to));
         if (!valid_destination(&to)) { reply(p,'E'); return; }
     }
+#endif
     int match=-1,free_slot=-1;
     for (int i=0;i<SLOTS;i++) {
         if (!sessions[i].pid) free_slot=i;
         else if (!memcmp(sessions[i].id,buf+1,IDLEN)) match=i;
     }
     if (end) {
+#ifndef PICO_LOCAL
         forget(lookup_ticket(buf+1));
+#endif
         if (match>=0 && sessions[match].fd>=0) close_session(&sessions[match]);
         reply(p,'K'); return;
     }
@@ -150,7 +184,11 @@ static void request(int p,const char *buf,ssize_t n) {
     } else {
         match=free_slot;
         if (match<0) { reply(p,'L'); return; }
+#ifdef PICO_LOCAL
+        if (!start_session(&sessions[match],buf+1,&ws,cwd)) { reply(p,'E'); return; }
+#else
         if (!start_session(&sessions[match],buf+1,&ws,jump?&to:NULL)) { reply(p,'E'); return; }
+#endif
     }
     peers[p].slot=match;
     peers[p].size=ws;

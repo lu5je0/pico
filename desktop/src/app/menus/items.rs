@@ -25,17 +25,64 @@ fn address(p: &Profile) -> String {
     addr
 }
 impl Desktop {
-    pub(in crate::app) fn has_sessions(&self) -> bool {
-        self.settings.servers.iter().any(|p| {
+    pub(in crate::app) fn session_dot(&self) -> Option<u32> {
+        let remote = self.settings.servers.iter().any(|p| {
             p.persistent
                 && self
                     .live
                     .get(&first_hop(p))
                     .is_some_and(|r| r.iter().any(|v| matches_route(p, v)))
-        })
+        });
+        if remote {
+            Some(sessions::REMOTE_DOT)
+        } else if !self.local_sessions.rows.is_empty() {
+            Some(sessions::LOCAL_DOT)
+        } else {
+            None
+        }
+    }
+    fn session_item(
+        &self,
+        source: SessionSource,
+        name: &str,
+        id: &str,
+        row: Option<&RemoteSession>,
+        cx: &App,
+    ) -> Item {
+        let action = if self
+            .open_session(&source, id, cx)
+            .is_some_and(|(_, v)| v.read(cx).exit.is_none())
+        {
+            "切换"
+        } else if row.is_some_and(|r| r.clients > 0) {
+            "加入"
+        } else {
+            "恢复"
+        };
+        let detail = match row {
+            Some(r) => {
+                let unit = if source == SessionSource::Local {
+                    "个窗口"
+                } else {
+                    "台"
+                };
+                format!("{} × {}   ·   {} {unit}在线", r.cols, r.rows, r.clients)
+            }
+            None => "本机记录".into(),
+        };
+        Item::new(
+            "shell",
+            format!("{name}   ·   {:.8}", id),
+            format!("{detail}    {action}"),
+            Op::Resume(source.clone(), id.into()),
+        )
+        .extra(Op::Stop(source, id.into()))
     }
     fn recovery(&self, cx: &App) -> Vec<Item> {
         let mut items = Vec::new();
+        for row in &self.local_sessions.rows {
+            items.push(self.session_item(SessionSource::Local, "本机", &row.id, Some(row), cx));
+        }
         let mut seen = std::collections::HashSet::new();
         let handles = self.settings.handles();
         for p in &self.settings.servers {
@@ -43,42 +90,24 @@ impl Desktop {
                 continue;
             }
             let key = first_hop(p);
-            let mut add = |id: &str, info: String, online: bool| {
-                if !seen.insert(id.to_owned()) {
-                    return;
+            let mut add = |id: &str, row: Option<&RemoteSession>| {
+                if seen.insert((key.clone(), id.to_owned())) {
+                    items.push(self.session_item(
+                        SessionSource::Ssh(p.id.clone()),
+                        &p.name,
+                        id,
+                        row,
+                        cx,
+                    ));
                 }
-                let action = if self
-                    .open_session(id, cx)
-                    .is_some_and(|(_, v)| v.read(cx).exit.is_none())
-                {
-                    "切换"
-                } else if !online {
-                    "恢复"
-                } else {
-                    "加入"
-                };
-                let title = format!("{}   ·   {}", p.name, &id[..8]);
-                items.push(
-                    Item::new(
-                        "shell",
-                        title,
-                        format!("{info}    {action}"),
-                        Op::Resume(p.id.clone(), id.into()),
-                    )
-                    .extra(Op::Stop(p.id.clone(), id.into())),
-                );
             };
             if let Some(rows) = self.live.get(&key) {
                 for row in rows.iter().filter(|r| matches_route(p, r)) {
-                    add(
-                        &row.id,
-                        format!("{} × {}   ·   {} 台在线", row.cols, row.rows, row.clients),
-                        row.clients != 0,
-                    )
+                    add(&row.id, Some(row))
                 }
             } else {
                 for h in handles.iter().filter(|h| h.profile == p.id) {
-                    add(&h.id, "本机记录".into(), false)
+                    add(&h.id, None)
                 }
             }
         }
@@ -93,7 +122,11 @@ impl Desktop {
                 rows.push(Item::new(
                     "history",
                     "恢复会话",
-                    if self.has_sessions() { "有会话" } else { "" },
+                    if self.session_dot().is_some() {
+                        "有会话"
+                    } else {
+                        ""
+                    },
                     Go(Layer::Sessions),
                 ));
                 rows.push(Item::new(
@@ -107,6 +140,12 @@ impl Desktop {
                     "管理服务器".to_owned(),
                     format!("{} 台", self.settings.servers.len()),
                     Go(Layer::Hosts),
+                ));
+                rows.push(Item::new(
+                    "shell",
+                    "本地终端持久化",
+                    mark(self.settings.local_persistence),
+                    LocalPersistence,
                 ));
                 rows.push(Item::new("shell", "快捷键", "Kitty", Go(Layer::Keys)));
                 rows.push(Item::new(
@@ -179,7 +218,15 @@ impl Desktop {
             }
             Layer::Delete(_) => rows.push(Item::new("close", "确认删除", "", Drop)),
             Layer::Install(_) => rows.push(Item::new("server", "安装并连接", "", Install)),
-            Layer::End(..) => rows.push(Item::new("close", "结束远端会话", "", End)),
+            Layer::End(source, _) => rows.push(Item::new(
+                "close",
+                match source {
+                    SessionSource::Local => "结束本地会话",
+                    SessionSource::Ssh(_) => "结束远端会话",
+                },
+                "",
+                End,
+            )),
             Layer::Appearance => {
                 rows.push(Item::new(
                     "plus",

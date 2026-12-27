@@ -55,6 +55,10 @@ static bool replayable(struct history *h) {
     const char *bad[]={"::TRZSZ:", "#DATA:", "#MD5:", "#CFG:", "#NAME:", "#NUM:", "#SUCC:",
         "#SIZE:", "#ACT:", "#FAIL:", "#fail:", "#EXIT:", NULL};
     if (h->overflow || h->skip==STRING || h->skip==ST) return false;
+#ifdef PICO_LOCAL
+    // All transfer markers contain '#' or 'Z', even before removing SGR.
+    if (!memchr(h->line,'#',h->len) && !memchr(h->line,'Z',h->len)) return true;
+#endif
     // Ignore styling when matching transfer markers split by an SGR change.
     char plain[LINE+1];
     unsigned len=0;
@@ -75,6 +79,19 @@ static char pop_history(struct history *h) {
 }
 
 static void discard_line(struct history *h) {
+#ifdef PICO_LOCAL
+    // Evict a complete, unstyled line without touching each byte. Wrapped
+    // lines or any possible colour carry still take the original path.
+    const char *start=h->ring+h->off;
+    unsigned span=h->used<KEEP-h->off?h->used:KEEP-h->off;
+    const char *end=memchr(start,'\n',span);
+    if (end && !memchr(start,27,(size_t)(end-start))) {
+        unsigned len=(unsigned)(end-start)+1;
+        h->off=(h->off+len)%KEEP;
+        h->used-=len;
+        return;
+    }
+#endif
     // A colour may span thousands of lines. Carry a bounded sequence of style
     // changes from evicted lines so the oldest retained line still has a style.
     while (h->used) {
@@ -99,8 +116,18 @@ static void save_line(struct history *h) {
         if (!safe) h->len=0; // redact the line without shifting the cursor
         unsigned need=h->len+2;
         while (h->used+need+h->carry_len>KEEP) discard_line(h);
+#ifdef PICO_LOCAL
+        unsigned pos=(h->off+h->used)%KEEP;
+        unsigned first=h->len<KEEP-pos?h->len:KEEP-pos;
+        memcpy(h->ring+pos,h->line,first);
+        if (first<h->len) memcpy(h->ring,h->line+first,h->len-first);
+        h->ring[(pos+h->len)%KEEP]='\r';
+        h->ring[(pos+h->len+1)%KEEP]='\n';
+        h->used+=need;
+#else
         for (unsigned i=0;i<need;i++)
             h->ring[(h->off+h->used++)%KEEP]=i<h->len?h->line[i]:(i==h->len?'\r':'\n');
+#endif
     }
     h->len=0; h->overflow=false;
 }
@@ -145,6 +172,19 @@ static size_t remember(struct history *h,const unsigned char *data,size_t n) {
         if (c=='\t') c=' ';
         if (c<32 || c==127 || h->overflow) continue;
         if (h->len==LINE) { h->overflow=true; continue; }
+#ifdef PICO_LOCAL
+        // Copy only literal ASCII, after the parser has accounted for
+        // controls, tabs, pending UTF-8 and the first safe splice point.
+        if (!h->utf && data[i]>=32 && data[i]<127) {
+            size_t limit=n-i<LINE-h->len?n-i:LINE-h->len;
+            size_t len=1;
+            while (len<limit && (unsigned)(data[i+len]-32)<95) len++;
+            memcpy(h->line+h->len,data+i,len);
+            h->len+=(unsigned)len;
+            i+=len-1;
+            continue;
+        }
+#endif
         if (c>=128 && c<192) {
             if (!h->utf) continue;
             if (h->len && (unsigned char)h->line[h->len-1]==194 && c<160) {

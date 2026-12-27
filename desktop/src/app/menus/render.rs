@@ -33,6 +33,11 @@ impl Desktop {
         let x = x.clamp(5., (width - size - 5.).max(5.));
         let rows = self.menu_items(cx);
         let info = match &self.overlay {
+            Layer::Sessions if self.local_sessions.stopping.is_some() => "正在结束本地会话…".into(),
+            Layer::Sessions if self.local_sessions.querying => "正在查询会话…".into(),
+            Layer::Sessions if self.local_sessions.failed => {
+                "本地会话查询失败，请刷新后重试".into()
+            }
             Layer::Sessions if self.querying > 0 => format!("正在查询 {} 台服务器…", self.querying),
             Layer::Sessions if !self.errors.is_empty() => format!(
                 "{} 台未能查询，请检查登录凭据和持久化服务",
@@ -42,7 +47,7 @@ impl Desktop {
                 "暂无可恢复的会话".to_string()
             }
             Layer::Sessions if !rows.is_empty() => {
-                "加入后共享画面和输入。右侧 × 可结束远端会话。".to_string()
+                "加入后共享画面和输入。右侧 × 可结束会话。".to_string()
             }
             Layer::Host
                 if self
@@ -72,7 +77,11 @@ impl Desktop {
                 .profile(id)
                 .map(|p| format!("删除 {} 的本机配置和密钥环密码？", p.name))
                 .unwrap_or_default(),
-            Layer::End(..) => "这会关闭所有已连接设备上的同一会话。".into(),
+            Layer::End(SessionSource::Local, token) => format!(
+                "这会结束本机 {} 的 Shell 及其中的程序，所有窗口都会断开。",
+                &token[..8]
+            ),
+            Layer::End(SessionSource::Ssh(_), _) => "这会关闭所有已连接设备上的同一会话。".into(),
             Layer::Appearance => "JetBrains Mono NL   ·   Gruvbox".into(),
             Layer::SafeArea => "调整整个终端区的留白，左右键微调".into(),
             Layer::Binding => "使用 Kitty 的 map 语法。清空并保存可取消映射。".into(),

@@ -33,6 +33,8 @@ fn main() {
         archive.display()
     );
 
+    println!("cargo:rerun-if-changed=native/local_server.c");
+    println!("cargo:rerun-if-changed=../server/src");
     println!("cargo:rerun-if-changed=native/vt.c");
     println!("cargo:rerun-if-changed=native/browser.inc");
     println!("cargo:rerun-if-changed={}", include.display());
@@ -46,6 +48,7 @@ fn main() {
     cc::Build::new()
         .opt_level(2)
         .file("native/vt.c")
+        .file("native/local_server.c")
         .include(include)
         .define("GHOSTTY_STATIC", None)
         .std("c11")

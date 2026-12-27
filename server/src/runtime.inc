@@ -1,6 +1,8 @@
 /* Process signals, command-line validation and same-UID Unix sockets. */
 static void stop(int sig) { (void)sig; stopping=1; }
+#ifndef PICO_LOCAL
 static void winch(int sig) { (void)sig; resized=1; }
+#endif
 static void on(int sig, void (*fn)(int)) {
     struct sigaction sa={.sa_handler=fn};
     sigemptyset(&sa.sa_mask);
@@ -20,6 +22,7 @@ static bool valid_prefix(const char *id,size_t len) {
     return true;
 }
 
+#ifndef PICO_LOCAL
 static bool valid_name(const char *value,size_t capacity,bool host) {
     if (!*value || *value=='-') return false;
     for (size_t i=0;i<capacity;i++) {
@@ -56,13 +59,21 @@ static bool destination_args(struct destination *to,const char *host,const char 
     struct in6_addr ip;
     return valid_destination(to) && (!bracketed || inet_pton(AF_INET6,to->host,&ip)==1);
 }
+#endif
 
 static bool same_user(int fd) {
+#ifdef __APPLE__
+    uid_t uid;
+    gid_t gid;
+    return !getpeereid(fd,&uid,&gid) && uid==getuid();
+#else
     struct ucred cr;
     socklen_t len=sizeof(cr);
     return !getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&cr,&len) && len==sizeof(cr) && cr.uid==getuid();
+#endif
 }
 
+#ifndef PICO_LOCAL
 static bool private_dir(const char *path) {
     struct stat st;
     return !lstat(path,&st) && S_ISDIR(st.st_mode) && st.st_uid==getuid() && (st.st_mode&0777)==0700;
@@ -105,3 +116,4 @@ static int connect_daemon(void) {
     }
     return fd;
 }
+#endif

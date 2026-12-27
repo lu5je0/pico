@@ -79,7 +79,7 @@ impl Desktop {
             .child(
                 Self::menu_button(self.overlay == Layer::Settings)
                     .relative()
-                    .when(self.has_sessions(), |d| {
+                    .when_some(self.session_dot(), |d, color| {
                         d.child(
                             div()
                                 .absolute()
@@ -87,7 +87,7 @@ impl Desktop {
                                 .right(px(2.))
                                 .size(px(6.))
                                 .rounded_full()
-                                .bg(rgb(0x9dd08e)),
+                                .bg(rgb(color)),
                         )
                     })
                     .on_click(cx.listener(|s, _, w, cx| s.popup(Layer::Settings, w, cx))),
@@ -109,7 +109,11 @@ impl Desktop {
                     dot: if p.exit.is_some() {
                         Some(0xfe6142)
                     } else if p.id.is_some() {
-                        Some(0x9dd08e)
+                        Some(if p.is_local() {
+                            sessions::LOCAL_DOT
+                        } else {
+                            sessions::REMOTE_DOT
+                        })
                     } else {
                         None
                     },

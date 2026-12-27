@@ -1,24 +1,6 @@
 /* Linux Relay Server. Keep the implementation in one translation unit so
  * Zig can inline the internal functions exactly as in the bundled release. */
-#include "relay.h"
-
-static volatile sig_atomic_t stopping, resized;
-static struct sockaddr_un addr = { .sun_family = AF_UNIX };
-static struct ticket tickets[SLOTS];
-static struct peer peers[PEERS];
-static unsigned char output[PEERS][OUTPUT];
-static struct session sessions[SLOTS];
-static uint64_t focus;
-
-static void detach(int p);
-static void reply(int p,char code);
-
-#include "runtime.inc"
-#include "credentials.inc"
-#include "screen.inc"
-#include "session.inc"
-#include "protocol.inc"
-#include "daemon.inc"
+#include "host.inc"
 #include "client.inc"
 
 static void usage(FILE *out) {

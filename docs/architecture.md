@@ -11,6 +11,7 @@
 | Linux PTY、OpenSSH、密钥环和发现 | [desktop/src/transport](../desktop/src/transport/) | 传输单测、回环 SSH |
 | 手机界面、连接、中文输入、文件传输 | [Android 源码](../android/src/main/java/dev/relay/ssh/) | [Android 主机测试](../android/README.md#主机测试) 与模拟器 |
 | Android 原生接口和词典 | [JNI](../android/src/main/cpp/) 与 [原生依赖](../android/native/) | 重建对应 ABI，检查 APK |
+| 桌面本机服务与管理命令 | [Unix 客户端](../desktop/src/transport/local.rs)、[本地入口](../desktop/native/local_server.c)、[共享 PTY 主机](../server/src/host.inc) | [本机隔离回归](../desktop/tests/local_sessions.py) |
 | 常驻进程、快照、共享输入、认证 | [server/src](../server/src/) | [server/tests](../server/tests/) |
 | 安装模板、能力探测、部署单元 | [server/assets/relay](../server/assets/relay/) | 安装测试与客户端兼容性 |
 | 版本说明、下载位置 | [releases/android](../releases/android/) | 发布脚本单测 |

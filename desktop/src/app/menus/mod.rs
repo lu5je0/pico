@@ -27,7 +27,7 @@ pub enum Layer {
     SafeArea,
     Delete(String),
     Install(String),
-    End(String, String),
+    End(SessionSource, String),
 }
 
 #[derive(Clone, Copy)]
@@ -79,8 +79,9 @@ enum Op {
     Inset(Side, f32),
     ResetInsets,
     StepResize,
-    Resume(String, String),
-    Stop(String, String),
+    LocalPersistence,
+    Resume(SessionSource, String),
+    Stop(SessionSource, String),
     End,
     Tab(usize),
     Hint(String),

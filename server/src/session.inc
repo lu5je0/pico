@@ -24,7 +24,9 @@ static void detach(int p) {
 }
 
 static void close_session(struct session *s) {
+#ifndef PICO_LOCAL
     forget(lookup_ticket(s->id));
+#endif
     if (s->vt) { ghostty_terminal_free(s->vt); s->vt=NULL; }
     s->owner=-1;
     for (int p=0;p<PEERS;p++) if (peers[p].slot==s-sessions) detach(p);
@@ -45,14 +47,20 @@ static void reap(void) {
     while ((pid=waitpid(-1,NULL,WNOHANG))>0) {
         for (int i=0;i<SLOTS;i++) if (sessions[i].pid==pid) {
             struct session *s=&sessions[i];
+#ifndef PICO_LOCAL
             forget(lookup_ticket(s->id));
+#endif
             s->exited=true;
             if (s->fd<0) memset(s,0,sizeof(*s));
         }
     }
 }
 
+#ifdef PICO_LOCAL
+static void exec_child(const char *cwd) {
+#else
 static void exec_child(struct destination *to,struct ticket *ticket) {
+#endif
     const char *shell=getenv("SHELL"), *home=getenv("HOME");
     struct passwd pw,*found=NULL;
     char storage[16384],arg[256];
@@ -60,15 +68,24 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
         if (!shell || *shell!='/') shell=pw.pw_shell;
         if (!home || *home!='/') home=pw.pw_dir;
     }
+#ifdef PICO_LOCAL
+    if (chdir(cwd) || setenv("PWD",cwd,1)) _exit(126);
+    unsetenv("SSH_TTY"); unsetenv("LINES"); unsetenv("COLUMNS");
+#ifdef __APPLE__
+    setenv("LANG","en_US.UTF-8",0);
+#endif
+#else
     if (home && *home=='/') { if (chdir(home)) _exit(126); }
     const char *tty=ttyname(0);
     if (tty) setenv("SSH_TTY",tty,1);
     /* The daemon's private socket mask is not a shell preference. */
     umask(0022);
+#endif
     setenv("TERM","xterm-256color",1);
     setenv("COLORTERM","truecolor",1);
     unsetenv("LISTEN_PID"); unsetenv("LISTEN_FDS"); unsetenv("NOTIFY_SOCKET");
     on(SIGPIPE,SIG_DFL); on(SIGINT,SIG_DFL); on(SIGTERM,SIG_DFL); on(SIGHUP,SIG_DFL);
+#ifndef PICO_LOCAL
     if (to) {
         if (ticket) {
             struct rlimit core={0,0};
@@ -102,6 +119,7 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
         perror("Relay SSH: unable to start ssh on the gateway");
         _exit(127);
     }
+#endif
     if (!shell || *shell!='/' || access(shell,X_OK)) shell="/bin/sh";
     if (setenv("SHELL",shell,1)) _exit(126);
     shell=getenv("SHELL");
@@ -110,6 +128,13 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
     _exit(127);
 }
 
+#ifdef PICO_LOCAL
+static bool start_session(struct session *s,const char *id,struct winsize *ws,const char *cwd) {
+    int master;
+    pid_t pid=forkpty(&master,NULL,NULL,ws);
+    if (!pid) exec_child(cwd);
+    if (pid<0) return false;
+#else
 static bool start_session(struct session *s,const char *id,struct winsize *ws,struct destination *to) {
     struct ticket *ticket=lookup_ticket(id);
     if (ticket && (!to || ticket->ssh || ticket->expires<=now() ||
@@ -123,10 +148,13 @@ static bool start_session(struct session *s,const char *id,struct winsize *ws,st
     if (!pid) exec_child(to,ticket);
     if (pid<0) { forget(ticket); return false; }
     if (ticket) ticket->ssh=pid;
+#endif
     memset(s,0,sizeof(*s));
     memcpy(s->id,id,IDLEN);
     s->pid=pid; s->fd=master; s->owner=-1; s->activity=time(NULL);
+#ifndef PICO_LOCAL
     if (to) s->to=*to;
+#endif
     if (fcntl(master,F_SETFD,FD_CLOEXEC) || fcntl(master,F_SETFL,O_NONBLOCK)) {
         close_session(s); return false;
     }

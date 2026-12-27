@@ -52,12 +52,7 @@ impl Desktop {
                 w,
                 cx,
             ),
-            Resume(id, token) => self.connect(
-                &self.settings.profile(&id).context("配置不存在")?.clone(),
-                Some(Relay::Resume(token)),
-                w,
-                cx,
-            ),
+            Resume(source, token) => self.resume_session(source, token, w, cx)?,
             Edit(None) => self.edit_host(None, w, cx),
             Duplicate => {
                 let mut p = self.editor.as_ref().unwrap().profile.clone().unwrap();
@@ -158,7 +153,7 @@ impl Desktop {
                 self.reload(cx)?;
                 self.popup(Layer::Keys, w, cx)
             }
-            Font(_) | Padding(_) | Inset(..) | ResetInsets | StepResize => {
+            Font(_) | Padding(_) | Inset(..) | ResetInsets | StepResize | LocalPersistence => {
                 let mut s = Settings::load()?;
                 match op {
                     Font(d) => s.font_size = (s.font_size + d).clamp(6., 40.),
@@ -169,6 +164,7 @@ impl Desktop {
                     }
                     ResetInsets => s.safe_area = config::Insets::default(),
                     StepResize => s.step_resize = !s.step_resize,
+                    LocalPersistence => s.local_persistence = !s.local_persistence,
                     _ => unreachable!(),
                 }
                 s.save()?;
@@ -176,14 +172,32 @@ impl Desktop {
                 if matches!(op, Font(_) | Padding(_)) {
                     self.zoom(self.settings.font_size, cx);
                 }
+                if matches!(op, LocalPersistence) {
+                    let enabled = self.settings.local_persistence;
+                    self.message = "仅影响新终端，原会话仍可恢复。".into();
+                    cx.defer(move |cx| {
+                        for win in cx
+                            .windows()
+                            .into_iter()
+                            .filter_map(|h| h.downcast::<Desktop>())
+                        {
+                            let _ = win.update(cx, |other, _, cx| {
+                                other.settings.local_persistence = enabled;
+                                cx.notify();
+                            });
+                        }
+                    });
+                }
             }
-            Stop(id, token) => self.popup(Layer::End(id, token), w, cx),
-            End => {
-                if let Layer::End(id, token) = &self.overlay {
+            Stop(source, token) => self.popup(Layer::End(source, token), w, cx),
+            End => match &self.overlay {
+                Layer::End(SessionSource::Local, token) => self.end_local(token.clone(), w, cx)?,
+                Layer::End(SessionSource::Ssh(id), token) => {
                     let p = self.settings.profile(id).context("配置不存在")?.clone();
                     self.connect(&p, Some(Relay::End(token.clone())), w, cx);
                 }
-            }
+                _ => {}
+            },
             Split(axis) => self.split(axis, w, cx),
             Close => self.close_tab(self.tab, w, cx),
             Tab(n) => {

@@ -366,10 +366,29 @@ impl Pane {
         .detach();
     }
 
+    /// The confirmed ID (or the explicit recovery request while attaching).
+    /// Auto requests can fall back to an ordinary shell, so their proposed
+    /// token alone never identifies a persistent session.
+    pub fn session_id(&self) -> Option<&str> {
+        self.id.as_deref().or_else(|| match &self.target {
+            Target::Local {
+                relay: Relay::Resume(id),
+                ..
+            }
+            | Target::Ssh {
+                relay: Relay::Resume(id),
+                ..
+            } => Some(id.as_str()),
+            _ => None,
+        })
+    }
     fn end_request(&self) -> bool {
         matches!(
             self.target,
-            Target::Ssh {
+            Target::Local {
+                relay: Relay::End(_),
+                ..
+            } | Target::Ssh {
                 relay: Relay::End(_),
                 ..
             }
@@ -379,20 +398,19 @@ impl Pane {
         if self.exit.is_none() || self.end_request() {
             return;
         }
-        if let Target::Ssh { relay, .. } = &mut self.target {
-            *relay = match self.id.take() {
-                None if matches!(relay, Relay::Resume(_))
-                    && self.exit.as_deref() != Some("远端会话已结束") =>
-                {
-                    relay.clone()
-                }
-                Some(id) if self.exit.as_deref() != Some("远端会话已结束") => {
-                    Relay::Resume(id)
-                }
-                _ if matches!(relay, Relay::Off) => Relay::Off,
-                _ => Relay::Auto(crate::transport::session_id()),
-            }
-        }
+        let ended = matches!(
+            self.exit.as_deref(),
+            Some("远端会话已结束" | "本地会话已结束")
+        );
+        let relay = match &mut self.target {
+            Target::Local { relay, .. } | Target::Ssh { relay, .. } => relay,
+        };
+        *relay = match self.id.take() {
+            None if matches!(relay, Relay::Resume(_)) && !ended => relay.clone(),
+            Some(id) if !ended => Relay::Resume(id),
+            _ if matches!(relay, Relay::Off) => Relay::Off,
+            _ => Relay::Auto(crate::transport::session_id()),
+        };
         self.vt = Terminal::new(self.grid.0, self.grid.1);
         self.vt
             .resize(self.grid.0, self.grid.1, self.grid.2, self.grid.3);
@@ -415,7 +433,13 @@ impl Pane {
         self.label.clone()
     }
     pub fn cwd(&self) -> Option<PathBuf> {
-        self.pty.as_ref().and_then(|p| p.cwd())
+        self.pty
+            .as_ref()
+            .and_then(|p| p.cwd())
+            .or_else(|| match &self.target {
+                Target::Local { cwd, .. } => cwd.clone(),
+                Target::Ssh { .. } => None,
+            })
     }
     pub fn app_cursor(&self) -> bool {
         self.vt.mode(1)

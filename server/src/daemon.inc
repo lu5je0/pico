@@ -7,6 +7,13 @@ static void peer_event(int p,short events) {
     if (events&(POLLERR|POLLNVAL)) { detach(p); return; }
     // Finish any partial PTY write before another client can take ownership.
     if ((events&POLLIN) && c->slot!=DRAINING && (!s || !s->inlen)) {
+#ifdef PICO_LOCAL
+        char *b=frames[p]+FRAME_HEADER;
+        ssize_t n=read_frame(p);
+        if (n<0 && retry()) return;
+        if (n<=0) { detach(p); return; }
+        if (!s) { request(p,b,n); return; }
+#else
         char b[1+BLOCK];
         if (!s) {
             ssize_t first=recv(fd,b,1,MSG_PEEK);
@@ -21,6 +28,7 @@ static void peer_event(int p,short events) {
             wipe(b,n);
             return;
         }
+#endif
         if (b[0]=='D' && n>1) {
             // Never coalesce bytes from two viewers under one PTY geometry.
             // Apply the writer's latest physical size BEFORE its first byte.
@@ -51,9 +59,18 @@ static void peer_event(int p,short events) {
         if (!c->queued) return;
         size_t len=c->queued>BLOCK?BLOCK:c->queued;
         if (len>OUTPUT-c->head) len=OUTPUT-c->head;
+#ifdef PICO_LOCAL
+        ssize_t n=send(fd,output[p]+c->head,len,0);
+#else
         ssize_t n=send(fd,output[p]+c->head,len,MSG_NOSIGNAL);
+#endif
         if (n<0 && retry()) return;
+#ifdef PICO_LOCAL
+        if (n<=0) { detach(p); return; }
+        len=(size_t)n;
+#else
         if (n!=(ssize_t)len) { detach(p); return; }
+#endif
         c->queued-=(unsigned)len;
         c->head=(c->head+len)%OUTPUT;
         if (c->slot==DRAINING && !c->queued) detach(p);
@@ -104,9 +121,31 @@ static void pty_event(struct session *s,short events) {
         unsigned char data[BLOCK];
         ssize_t n=read(s->fd,data,sizeof(data));
         if (n>0) {
+#ifdef PICO_LOCAL
+            // Drain only immediately available PTY bytes, at most one block
+            // per poll turn. Never wait to fill the buffer on an interactive echo.
+            while (n<(ssize_t)sizeof(data)) {
+                ssize_t next=read(s->fd,data+n,sizeof(data)-(size_t)n);
+                if (next<=0) break;
+                n+=next;
+            }
+            // The usual single owner can paint while the server updates
+            // its recovery mirror. Keep all splice/overrun cases on the
+            // shared broadcast path, and queue any partial write in order.
+            int p=s->owner;
+            if (p>=0 && !peers[p].queued && !peers[p].behind && !peers[p].skip_tail &&
+                !peers[p].pending_view && clients(s-sessions)==1) {
+                ssize_t wrote=send(peers[p].fd,data,(size_t)n,0);
+                if (wrote<0) wrote=0;
+                if (wrote<n) queue_bytes(p,data+wrote,(unsigned)(n-wrote));
+            } else p=-1;
+#endif
             if (s->vt) ghostty_terminal_vt_write(s->vt,data,(size_t)n);
             unsigned boundary=(unsigned)remember(&s->history,data,n);
             s->activity=time(NULL);
+#ifdef PICO_LOCAL
+            if (p>=0) return;
+#endif
             broadcast(s,data,(unsigned)n,boundary);
         } else if (n==0 || !retry()) {
             // A child may exit just after its last write. Drain pending output
@@ -123,11 +162,18 @@ static void pty_event(struct session *s,short events) {
     }
 }
 
+#ifdef PICO_LOCAL
+static int serve_loop(int fd) {
+    long long idle_since=0;
+#else
 static int serve(void) {
     int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
     if (fd<0 || bind(fd,(void*)&addr,sizeof(addr)) || chmod(addr.sun_path,0600) || listen(fd,PEERS)) return 1;
+#endif
     on(SIGPIPE,SIG_IGN); on(SIGINT,stop); on(SIGTERM,stop); on(SIGHUP,stop);
+#ifdef __linux__
     prctl(PR_SET_CHILD_SUBREAPER,1,0,0,0);
+#endif
     for (int i=0;i<PEERS;i++) peers[i]=(struct peer){.fd=-1,.slot=-1};
     unsigned turn=0;
     while (!stopping) {
@@ -142,7 +188,9 @@ static int serve(void) {
             fds[1+p]=(struct pollfd){peers[p].fd,events,0};
         }
         for (int i=0;i<SLOTS;i++) {
+#ifndef PICO_LOCAL
             if (tickets[i].secret && ts>=tickets[i].expires) forget(&tickets[i]);
+#endif
             struct session *s=&sessions[i];
             if (s->pid && s->fd<0 && s->terminate && ts>=s->terminate) {
                 kill(s->pid,SIGKILL); s->terminate=0;
@@ -150,6 +198,14 @@ static int serve(void) {
             short events=(active(s) && can_read(i)?POLLIN:0)|(s->inlen?POLLOUT:0);
             fds[1+PEERS+i]=(struct pollfd){s->pid && events?s->fd:-1,events,0};
         }
+#ifdef PICO_LOCAL
+        bool idle=true;
+        for (int p=0;p<PEERS && idle;p++) idle=peers[p].fd<0;
+        for (int i=0;i<SLOTS && idle;i++) idle=!sessions[i].pid;
+        if (!idle) idle_since=0;
+        else if (!idle_since) idle_since=ts;
+        else if (ts-idle_since>=60000) return 0;
+#endif
         if (poll(fds,1+PEERS+SLOTS,500)<0) { if (errno==EINTR) continue; break; }
         turn=(turn+1)%PEERS;
         for (int j=0;j<PEERS;j++) {
@@ -162,7 +218,11 @@ static int serve(void) {
             if (ev->revents && ev->fd==sessions[i].fd) pty_event(&sessions[i],ev->revents);
         }
         if (fds[0].revents&POLLIN) {
+#ifdef PICO_LOCAL
+            int c=nonblocking(accept(fd,NULL,NULL));
+#else
             int c=accept4(fd,NULL,NULL,SOCK_CLOEXEC|SOCK_NONBLOCK);
+#endif
             if (c<0) continue;
             int p=0;
             while (p<PEERS && peers[p].fd>=0) p++;
@@ -170,8 +230,10 @@ static int serve(void) {
             else peers[p]=(struct peer){.fd=c,.slot=-1,.deadline=now()+3000};
         }
     }
+#ifndef PICO_LOCAL
     close(fd); unlink(addr.sun_path);
     for (int i=0;i<SLOTS;i++) forget(&tickets[i]);
+#endif
     for (int i=0;i<SLOTS;i++) if (sessions[i].pid && sessions[i].fd>=0) close_session(&sessions[i]);
     return stopping?0:1;
 }
