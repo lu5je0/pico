@@ -117,11 +117,11 @@ public final class Ssh implements AutoCloseable {
             login(via ? endpoints[1] : endpoints[0], via);
             // Probe, install, resume and end always use the first authenticated host.
             // No Relay commands ever run on a target behind the gateway.
-            stage = "持久会话";
+            stage = "持久化会话";
             String sessionId = listener.prepareRelay(this::execute);
             if (closed.get()) return;
             if (sessionId == null && listener.resuming()) {
-                reason = "持久会话暂时无法恢复";
+                reason = "持久化会话暂时无法恢复";
                 return;
             }
             String attach = null;
@@ -129,7 +129,7 @@ public final class Ssh implements AutoCloseable {
                 if (listener.resuming()) attach=relayCommand("resume", sessionId);
                 else if (via) {
                     attach=jumpCommand(sessionId, endpoints[0]);
-                    if(attach==null){reason="跳板持久会话需要标准主机名和用户名";return;}
+                    if(attach==null){reason="跳板持久化会话需要标准主机名和用户名";return;}
                 } else attach=relayCommand("attach",sessionId);
             } else if (via) {
                 stage = "目标服务器";
