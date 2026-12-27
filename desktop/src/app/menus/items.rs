@@ -197,6 +197,41 @@ impl Desktop {
                     Padding(1.),
                 ));
                 rows.push(Item::new("down", "减少终端边距", "−1 px", Padding(-1.)));
+                rows.push(Item::new(
+                    "right",
+                    "安全区",
+                    "四边留白",
+                    Go(Layer::SafeArea),
+                ));
+                rows.push(Item::new(
+                    "settings",
+                    "步进缩放",
+                    mark(self.settings.step_resize),
+                    StepResize,
+                ));
+            }
+            Layer::SafeArea => {
+                let mut insets = self.settings.safe_area;
+                let unit = if cfg!(target_os = "macos") {
+                    "pt"
+                } else {
+                    "px"
+                };
+                for (side, icon, label) in [
+                    (Side::Top, "up", "上"),
+                    (Side::Right, "right", "右"),
+                    (Side::Bottom, "down", "下"),
+                    (Side::Left, "back", "左"),
+                ] {
+                    let value = *side.value(&mut insets);
+                    rows.push(Item::new(
+                        icon,
+                        label,
+                        format!("{value} {unit}"),
+                        Inset(side, 1.),
+                    ));
+                }
+                rows.push(Item::new("refresh", "四边清零", "", ResetInsets));
             }
             Layer::Keys => {
                 rows.push(Item::new("plus", "新增快捷键", "", Binding(String::new())));

@@ -25,6 +25,7 @@ impl Desktop {
                 }
                 Layer::End(..) => self.popup(Layer::Sessions, w, cx),
                 Layer::Binding => self.popup(Layer::Keys, w, cx),
+                Layer::SafeArea => self.popup(Layer::Appearance, w, cx),
                 _ => self.dismiss(w, cx),
             },
             Go(Layer::None) => self.dismiss(w, cx),
@@ -157,16 +158,24 @@ impl Desktop {
                 self.reload(cx)?;
                 self.popup(Layer::Keys, w, cx)
             }
-            Font(_) | Padding(_) => {
+            Font(_) | Padding(_) | Inset(..) | ResetInsets | StepResize => {
                 let mut s = Settings::load()?;
                 match op {
                     Font(d) => s.font_size = (s.font_size + d).clamp(6., 40.),
                     Padding(d) => s.padding = (s.padding + d).clamp(0., 32.),
+                    Inset(side, delta) => {
+                        let edge = side.value(&mut s.safe_area);
+                        *edge = (*edge + delta).clamp(0., 160.);
+                    }
+                    ResetInsets => s.safe_area = config::Insets::default(),
+                    StepResize => s.step_resize = !s.step_resize,
                     _ => unreachable!(),
                 }
                 s.save()?;
                 self.settings = s;
-                self.zoom(self.settings.font_size, cx);
+                if matches!(op, Font(_) | Padding(_)) {
+                    self.zoom(self.settings.font_size, cx);
+                }
             }
             Stop(id, token) => self.popup(Layer::End(id, token), w, cx),
             End => {

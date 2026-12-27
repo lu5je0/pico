@@ -45,21 +45,105 @@ fn zones(viewport: Size<Pixels>, inset: f32) -> [(ResizeEdge, Bounds<Pixels>); 1
     ]
 }
 
-pub(super) fn handles(viewport: Size<Pixels>, inset: f32) -> impl Iterator<Item = Div> {
-    zones(viewport, inset).into_iter().map(|(edge, bounds)| {
-        div()
-            .absolute()
-            .top(bounds.origin.y)
-            .left(bounds.origin.x)
-            .w(bounds.size.width)
-            .h(bounds.size.height)
-            .occlude()
-            .cursor(cursor(edge))
-            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                cx.stop_propagation();
-                w.start_window_resize(edge);
-            })
-    })
+type Hints = Option<(i32, i32, i32, i32)>;
+
+pub(super) fn handles(
+    viewport: Size<Pixels>,
+    inset: f32,
+    hints: Hints,
+) -> impl Iterator<Item = Div> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = hints;
+    zones(viewport, inset)
+        .into_iter()
+        .map(move |(edge, bounds)| {
+            div()
+                .absolute()
+                .top(bounds.origin.y)
+                .left(bounds.origin.x)
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+                .occlude()
+                .cursor(cursor(edge))
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                    cx.stop_propagation();
+                    #[cfg(target_os = "linux")]
+                    if gpui::guess_compositor() == "X11" {
+                        // Window managers read WM_NORMAL_HINTS at drag start.
+                        // Missing hints must never prevent native resizing.
+                        let _ = x11::apply(w, hints);
+                    }
+                    w.start_window_resize(edge);
+                })
+        })
+}
+
+#[cfg(target_os = "linux")]
+mod x11 {
+    use super::Hints;
+    use x11rb::{
+        connection::Connection,
+        properties::{WmClass, WmSizeHints},
+        protocol::xproto::{AtomEnum, ConnectionExt},
+    };
+
+    fn update(size: &mut WmSizeHints, hints: Hints) {
+        let grid = hints.filter(|&(cw, ch, _, _)| cw > 0 && ch > 0);
+        size.size_increment = grid.map(|(cw, ch, _, _)| (cw, ch));
+        size.base_size = grid.map(|(_, _, x, y)| (x.max(0), y.max(0)));
+    }
+
+    pub(super) fn apply(window: &gpui::Window, hints: Hints) -> anyhow::Result<()> {
+        // GPUI 0.2.2's X11 raw handle is unimplemented. Walk only the
+        // pointer's ancestor chain, including a possible WM frame.
+        let (conn, screen) = x11rb::connect(None)?;
+        let pid_atom = conn.intern_atom(true, b"_NET_WM_PID")?.reply()?.atom;
+        let mut id = conn.setup().roots[screen].root;
+        let expected = window.viewport_size();
+        let scale = window.scale_factor();
+        for _ in 0..12 {
+            id = conn.query_pointer(id)?.reply()?.child;
+            if id == 0 {
+                break;
+            }
+            let pid = conn
+                .get_property(false, id, pid_atom, AtomEnum::CARDINAL, 0, 1)?
+                .reply()?;
+            if pid.value32().and_then(|mut p| p.next()) != Some(std::process::id())
+                || !WmClass::get(&conn, id)?
+                    .reply()?
+                    .is_some_and(|v| v.class() == b"io.pico.desktop")
+            {
+                continue;
+            }
+            let g = conn.get_geometry(id)?.reply()?;
+            if (f32::from(expected.width) * scale - g.width as f32).abs() > 1.
+                || (f32::from(expected.height) * scale - g.height as f32).abs() > 1.
+            {
+                break;
+            }
+            let mut size = WmSizeHints::get_normal_hints(&conn, id)?
+                .reply()?
+                .unwrap_or_default();
+            update(&mut size, hints);
+            size.set_normal_hints(&conn, id)?.check()?;
+            break;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn increments_preserve_gpui_limits_and_can_be_removed() {
+        let mut size = WmSizeHints::new();
+        size.min_size = Some((480, 360));
+        update(&mut size, Some((17, 37, 9, 64)));
+        assert_eq!(size.size_increment, Some((17, 37)));
+        assert_eq!(size.base_size, Some((9, 64)));
+        update(&mut size, None);
+        assert_eq!(size.size_increment, None);
+        assert_eq!(size.base_size, None);
+        assert_eq!(size.min_size, Some((480, 360)));
+    }
 }
 
 #[cfg(test)]

@@ -8,8 +8,9 @@ use super::*;
 // The GPUI shader samples out to three standard deviations, not one CSS
 // blur radius. Keep the entire shadow, including its offset, inside the buffer.
 pub(super) const RAIL_LEFT: f32 = if cfg!(target_os = "macos") { 123. } else { 45. };
-const KEY_SIGMA: f32 = 12.;
-const KEY_OFFSET: f32 = 12.;
+pub(super) const BAR_HEIGHT: f32 = if cfg!(target_os = "macos") { 28. } else { 33. };
+const KEY_SIGMA: f32 = 18.;
+const KEY_OFFSET: f32 = 18.;
 pub const SHADOW_MARGIN: f32 = KEY_OFFSET + 3. * KEY_SIGMA;
 pub enum Drag {
     Tab {
@@ -131,10 +132,8 @@ impl Desktop {
 }
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sz = w.viewport_size();
-        let tiled = w.is_maximized()
-            || w.is_fullscreen()
-            || matches!(w.window_decorations(),Decorations::Client{tiling,..} if tiling.top||tiling.bottom||tiling.left||tiling.right);
+        let viewport = w.viewport_size();
+        let tiled = sizing::tiled(w);
         let floating = !cfg!(target_os = "macos") && !tiled && self.settings.border;
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
         let inset = if floating && wayland {
@@ -142,10 +141,24 @@ impl Render for Desktop {
         } else {
             0.
         };
-        let stroke = if floating { 1. } else { 0. };
+        let stroke: f32 = if floating { 1. } else { 0. };
         let radius: f32 = if floating { 10. } else { 0. };
+        let steps = self
+            .settings
+            .step_resize
+            .then(|| sizing::Steps::new(self.pt, &self.settings, w.scale_factor(), stroke));
+        #[cfg(target_os = "macos")]
+        mac::style(w, steps.map(|s| s.step()));
+        let sz = if inset > 0. && self.resized {
+            steps.map_or(viewport, |s| s.nearest(viewport, inset))
+        } else {
+            viewport
+        };
         let width = (f32::from(sz.width) - 2. * (inset + stroke)).max(100.);
-        let height = (f32::from(sz.height) - 2. * (inset + stroke) - 33.).max(1.);
+        let height = (f32::from(sz.height) - 2. * (inset + stroke) - BAR_HEIGHT).max(1.);
+        let safe = self.settings.safe_area;
+        let safe_width = (width - safe.left - safe.right).max(1.);
+        let safe_height = (height - safe.top - safe.bottom).max(1.);
         w.set_client_inset(px(inset));
         if self.tabs.is_empty() {
             return div().id("desktop");
@@ -155,30 +168,36 @@ impl Render for Desktop {
         let bar = self
             .bar(width, w, cx)
             .rounded_t(px((radius - 1.0_f32).max(0.)));
-        let deck = self.paint_tree(&self.tabs[self.tab].root, vec![], width, height, cx);
+        let deck = self.paint_tree(
+            &self.tabs[self.tab].root,
+            vec![],
+            safe_width,
+            safe_height,
+            cx,
+        );
+        let surface_size = size(sz.width - px(2. * inset), sz.height - px(2. * inset));
         let mut surface = div()
             .relative()
             .flex()
             .flex_col()
-            .size_full()
+            .flex_shrink_0()
+            .w(surface_size.width)
+            .h(surface_size.height)
             .bg(rgb(terminal::PAPER))
             .rounded(px(radius))
-            .when(floating, |d| d.border_1().border_color(rgb(0x535452)))
+            .when(floating, |d| d.p(px(stroke)))
             .when(inset > 0., |d| {
-                d.shadow(vec![
-                    BoxShadow {
-                        color: rgba(0x0000003c).into(),
-                        offset: point(px(0.), px(KEY_OFFSET)),
-                        blur_radius: px(KEY_SIGMA),
-                        spread_radius: px(0.),
-                    },
-                    BoxShadow {
-                        color: rgba(0x0000001f).into(),
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(6.),
-                        spread_radius: px(0.),
-                    },
-                ])
+                d.shadow(vec![BoxShadow {
+                    color: rgba(if w.is_window_active() {
+                        0x000000b3
+                    } else {
+                        0x00000066
+                    })
+                    .into(),
+                    offset: point(px(0.), px(KEY_OFFSET)),
+                    blur_radius: px(KEY_SIGMA),
+                    spread_radius: px(0.),
+                }])
             })
             .overflow_hidden()
             .child(bar)
@@ -189,6 +208,10 @@ impl Render for Desktop {
                     .min_w_0()
                     .flex_1()
                     .w_full()
+                    .pt(px(safe.top))
+                    .pr(px(safe.right))
+                    .pb(px(safe.bottom))
+                    .pl(px(safe.left))
                     .overflow_hidden()
                     .child(deck),
             );
@@ -211,9 +234,63 @@ impl Render for Desktop {
             // root from the hover set. Catch releases there as well.
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_drag))
             .child(surface)
+            .when(floating, |d| {
+                // AppKit puts a thin dark keyline *outside* its light rim.
+                // Keep both outside the content so the last cell never loses a pixel.
+                let scale = w.scale_factor();
+                let rim = px(scale.round().max(1.) / scale);
+                let line = px(1. / scale);
+                let active = w.is_window_active();
+                d.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, w, _| {
+                            let edge =
+                                |r: Bounds<Pixels>, radius: f32, thickness: Pixels, color: u32| {
+                                    quad(
+                                        r,
+                                        px(radius),
+                                        rgba(0),
+                                        thickness,
+                                        rgba(color),
+                                        BorderStyle::Solid,
+                                    )
+                                };
+                            if inset > 0. {
+                                w.paint_quad(edge(
+                                    bounds.dilate(line),
+                                    radius + f32::from(line),
+                                    line,
+                                    if active { 0x000000ee } else { 0x000000c0 },
+                                ));
+                            }
+                            // The active Kitty rim samples #4d4e4d over its
+                            // titlebar and #3b3b3b over the terminal.
+                            let mut title = bounds;
+                            title.size.height = px(BAR_HEIGHT + stroke);
+                            let mut body = bounds;
+                            body.origin.y = title.bottom();
+                            body.size.height -= title.size.height;
+                            for (clip, tint) in [
+                                (title, if active { 0x4d4e4dff } else { 0x424242ff }),
+                                (body, if active { 0x3b3b3bff } else { 0x393939ff }),
+                            ] {
+                                w.with_content_mask(Some(ContentMask { bounds: clip }), |w| {
+                                    w.paint_quad(edge(bounds, radius, rim, tint))
+                                });
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top(px(inset))
+                    .left(px(inset))
+                    .w(surface_size.width)
+                    .h(surface_size.height),
+                )
+            })
             .when(
                 !cfg!(target_os = "macos") && !tiled && self.drag.is_none(),
-                |d| d.children(resize::handles(sz, inset)),
+                |d| d.children(resize::handles(sz, inset, steps.map(|s| s.hints()))),
             )
             .map(|d| match self.drag {
                 // Keep the cursor stable even if a fast drag outruns layout

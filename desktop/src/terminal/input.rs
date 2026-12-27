@@ -21,14 +21,17 @@ impl Pane {
     }
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let text = text.replace('\x1b', "").replace("\r\n", "\n");
-            let text = if self.vt.mode(2004) {
-                format!("\x1b[200~{text}\x1b[201~")
-            } else {
-                text.replace('\n', "\r")
-            };
-            self.send(text.as_bytes(), cx)
+            self.paste_text(&text, cx)
         }
+    }
+    pub(super) fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.replace('\x1b', "").replace("\r\n", "\n");
+        let text = if self.vt.mode(2004) {
+            format!("\x1b[200~{text}\x1b[201~")
+        } else {
+            text.replace('\n', "\r")
+        };
+        self.send(text.as_bytes(), cx)
     }
     pub fn visible(&mut self) -> String {
         let f = self.frame.get_or_insert_with(|| self.vt.frame());

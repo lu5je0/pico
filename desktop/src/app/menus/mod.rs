@@ -24,10 +24,31 @@ pub enum Layer {
     Keys,
     Binding,
     Appearance,
+    SafeArea,
     Delete(String),
     Install(String),
     End(String, String),
 }
+
+#[derive(Clone, Copy)]
+enum Side {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl Side {
+    fn value(self, insets: &mut config::Insets) -> &mut f32 {
+        match self {
+            Self::Top => &mut insets.top,
+            Self::Right => &mut insets.right,
+            Self::Bottom => &mut insets.bottom,
+            Self::Left => &mut insets.left,
+        }
+    }
+}
+
 pub struct Editor {
     fields: Vec<Entity<Field>>,
     profile: Option<Profile>,
@@ -55,6 +76,9 @@ enum Op {
     Apply,
     Font(f32),
     Padding(f32),
+    Inset(Side, f32),
+    ResetInsets,
+    StepResize,
     Resume(String, String),
     Stop(String, String),
     End,
@@ -162,6 +186,17 @@ impl Desktop {
         }
         let rows = self.menu_items(cx);
         let n = rows.len().max(1);
+        if let Some(Op::Inset(side, _)) = rows.get(self.selected).map(|row| &row.op) {
+            let delta = match k.key.as_str() {
+                "left" | "-" => Some(-1.),
+                "right" | "+" | "=" => Some(1.),
+                _ => None,
+            };
+            if let Some(delta) = delta {
+                self.perform(Op::Inset(*side, delta), w, cx);
+                return true;
+            }
+        }
         match k.key.as_str() {
             "down" | "tab" => self.selected = (self.selected + 1) % n,
             "up" => self.selected = (self.selected + n - 1) % n,

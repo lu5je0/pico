@@ -10,6 +10,14 @@ fn main() {
         "The bundled desktop libghostty targets glibc Linux and macOS on x86_64 and aarch64"
     );
 
+    if os == "macos" {
+        println!("cargo:rerun-if-changed=native/window.m");
+        cc::Build::new()
+            .file("native/window.m")
+            .flag("-fobjc-arc")
+            .compile("pico_window");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+    }
     let desktop = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let ghostty = desktop.join("../third_party/ghostty");
     let include = ghostty.join("include");

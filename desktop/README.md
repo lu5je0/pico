@@ -1,6 +1,6 @@
 # pico
 
-Linux 和 macOS 的原生终端和 SSH 客户端。GPUI 绘制窗口和标签栏，libghostty-vt 解析终端，OpenSSH 负责连接、登录和指纹验证。默认使用 Kitty 的 Gruvbox 配色、12.5 pt 的 JetBrainsMonoNL Nerd Font Mono 和零终端边距。
+Linux 和 macOS 的原生终端和 SSH 客户端。GPUI 绘制窗口和标签栏，libghostty-vt 解析终端，OpenSSH 负责连接、登录和指纹验证。默认使用 Kitty 的 Gruvbox 配色、JetBrainsMonoNL Nerd Font Mono 和零终端边距。
 
 ## 开始使用
 
@@ -53,6 +53,22 @@ map alt+t no_op
 | 本机恢复记录 | ~/.local/state/pico/sessions.json | XDG_STATE_HOME |
 
 可以将整个配置目录链接到自己的 dotfiles 仓库。服务器资料、密码和会话记录独立存放。使用 PICO_CONFIG_DIR 指定临时测试根目录时，三类文件都会留在该目录。
+
+## 窗口与本机设置
+
+在「外观 → 安全区」里可以分别调整终端四边的留白。安全区作用于整个终端区，原有的终端边距则单独作用于每个分屏。步进缩放默认开启，调整窗口后按最接近的整行、整列对齐。全屏、平铺和最大化时使用所有可用空间。Wayland 由合成器管理外部窗口尺寸，pico 在阴影区域内调整可见窗口边缘。
+
+可以在 `~/.config/pico/local.conf` 中覆盖这台电脑的字号、留白和步进缩放。每一行都可以省略，留白单位为逻辑像素，依次是上、右、下、左。
+
+```conf
+font_size 14.5
+safe_area 0 0 0 0
+step_resize yes
+```
+
+这个文件优先于同目录的 `settings.json`。在外观菜单里修改本机覆盖项时只回写本机的值。共享 dotfiles 时请忽略 `local.conf`。未指定字号时，Linux 默认 12.5 pt，macOS 默认 14 pt。
+
+把文件或文件夹拖到指定分屏，会按顺序粘贴带 Shell 转义的本机绝对路径。不会读取文件内容、上传文件或自动发送回车。SSH 终端收到的仍是本机路径。含换行或控制字符的文件名会使整次拖放取消。
 
 ## 文件传输与图片
 

@@ -90,8 +90,7 @@ impl Pane {
         self.repaint.begin_paint();
         let zoom = w.scale_factor().max(1.);
         let snap = |n: f32| (n * zoom).round() / zoom;
-        let fs = self.pt * 96. / 72.;
-        let (cw, ch) = (snap(fs * 0.6).max(1.), snap(fs * 1.34).max(1.));
+        let (fs, cw, ch) = super::geometry::cell_metrics(self.pt, zoom);
         let cols = (f32::from(area.size.width) / cw).floor().clamp(2., 512.) as u16;
         let rows = (f32::from(area.size.height) / ch).floor().clamp(1., 512.) as u16;
         let dims = (
@@ -243,7 +242,21 @@ impl Pane {
                 match span.kind {
                     CursorKind::Preedit => {}
                     CursorKind::Outline => {
-                        w.paint_quad(outline(r, rgb(0x928374), BorderStyle::Solid));
+                        // Four solid pixel-aligned strips keep a hollow, full-height
+                        // cursor even at fractional scale, without covering the glyph.
+                        let scale = w.scale_factor();
+                        let t = px((scale.round().max(1.) / scale).min(cw / 2.).min(ch / 2.));
+                        for (x, y, dx, dy) in [
+                            (r.left(), r.top(), r.size.width, t),
+                            (r.left(), r.bottom() - t, r.size.width, t),
+                            (r.left(), r.top() + t, t, r.size.height - 2. * t),
+                            (r.right() - t, r.top() + t, t, r.size.height - 2. * t),
+                        ] {
+                            w.paint_quad(fill(
+                                Bounds::new(point(x, y), size(dx, dy)),
+                                rgb(0xecdbb2),
+                            ));
+                        }
                     }
                     kind => {
                         if kind == CursorKind::Beam {
@@ -395,7 +408,14 @@ impl Render for Pane {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::up))
-            .on_mouse_move(cx.listener(Self::moved))
+            // GPUI models file drags as left-button motion. Keep those events
+            // out of mouse-reporting programs until a drop is accepted.
+            .on_mouse_move(cx.listener(|p, e, w, cx| {
+                if !cx.has_active_drag() {
+                    p.moved(e, w, cx);
+                }
+            }))
+            .on_drop(cx.listener(Self::drop_files))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .child(
                 canvas(

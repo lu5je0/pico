@@ -69,6 +69,8 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     let _ = separate;
     let first = profile.map_or(First::Local(cwd), First::Ssh);
+    #[cfg(target_os = "macos")]
+    app::mac::prepare();
     Application::new().with_assets(Icons).run(move |cx| {
         if let Err(e) = cx
             .text_system()

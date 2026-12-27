@@ -36,8 +36,9 @@ impl Desktop {
                 let axis = *vertical;
                 let frac = *fraction;
                 let span = if axis { width } else { height };
-                let a = (span - 1.) * frac;
-                let b = (span - 1.) - a;
+                let separator = if cfg!(target_os = "macos") { 0.5 } else { 1. };
+                let a = (span - separator) * frac;
+                let b = (span - separator) - a;
                 let mut lp = path.clone();
                 lp.push(false);
                 let mut rp = path.clone();
@@ -101,9 +102,9 @@ impl Desktop {
                     )
                     .child(div().flex_shrink_0().bg(rgb(0x504945)).map(|d| {
                         if axis {
-                            d.w(px(1.)).h_full()
+                            d.w(px(separator)).h_full()
                         } else {
-                            d.h(px(1.)).w_full()
+                            d.h(px(separator)).w_full()
                         }
                     }))
                     .child(div().flex_1().min_w_0().min_h_0().size_full().child(second))

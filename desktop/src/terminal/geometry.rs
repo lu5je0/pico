@@ -1,9 +1,30 @@
 //! Project terminal cells onto the local or shared viewport.
 /// Split unused space between the two edges instead of accumulating it at
 /// the right/bottom. Quantize only the origin, in physical display pixels.
+pub(crate) fn cell_metrics(pt: f32, scale: f32) -> (f32, f32, f32) {
+    cell_for(pt, scale, cfg!(target_os = "macos"))
+}
+
+fn cell_for(pt: f32, scale: f32, mac: bool) -> (f32, f32, f32) {
+    // AppKit uses points directly, Linux uses 96 logical pixels per inch.
+    let fs = if mac { pt } else { pt * 96. / 72. };
+    let snap = |v: f32| {
+        let physical = v * scale;
+        (if mac {
+            physical.ceil()
+        } else {
+            physical.round()
+        })
+        .max(1.)
+            / scale
+    };
+    (fs, snap(fs * 0.6), snap(fs * if mac { 1.32 } else { 1.34 }))
+}
+
 pub(super) fn centered_origin(start: f32, available: f32, used: f32, scale: f32) -> f32 {
     let unused = (available - used).max(0.);
-    ((start + unused / 2.) * scale).round() / scale
+    // Kitty puts the odd spare pixel on the trailing side.
+    ((start * scale).round() + ((unused * scale).round() / 2.).floor()) / scale
 }
 
 pub(super) fn mouse_coord(offset: f32, cell: f32, count: u16, units: u16) -> u32 {
@@ -22,6 +43,11 @@ pub(super) fn preview_scale(
 #[cfg(test)]
 mod viewport_tests {
     #[test]
+    fn mac_grid_at_retina_scale() {
+        assert_eq!(super::cell_for(14.5, 2., true), (14.5, 9., 19.5));
+        assert_eq!(super::centered_origin(28., 816., 799.5, 2.), 36.);
+    }
+    #[test]
     fn centers_each_split_independently() {
         let scale = 5. / 3.;
         // 84 complete 17px columns, five spare pixels at either edge.
@@ -30,7 +56,7 @@ mod viewport_tests {
             assert_eq!((x * scale).round(), start + 5.);
         }
         assert_eq!(super::centered_origin(3., 100., 100., 1.), 3.);
-        assert_eq!(super::centered_origin(7., 55., 44., 1.), 13.);
+        assert_eq!(super::centered_origin(7., 55., 44., 1.), 12.);
         assert_eq!(super::centered_origin(7., 5., 22., 1.), 7.);
     }
     #[test]

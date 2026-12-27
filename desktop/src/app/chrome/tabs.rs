@@ -5,6 +5,9 @@ use crate::app::{
     motion::{GAP, Label, MAX_WIDTH, PLUS_WIDTH},
 };
 
+const MAC: bool = cfg!(target_os = "macos");
+const H: f32 = if MAC { 24. } else { 28. };
+const MIN_TAB: f32 = if MAC { 60. } else { 70. };
 impl Desktop {
     fn tool(name: &'static str, n: f32, width: f32, lit: bool) -> Stateful<Div> {
         div()
@@ -14,7 +17,7 @@ impl Desktop {
             .justify_center()
             .flex_shrink_0()
             .w(px(width))
-            .h(px(28.))
+            .h(px(H))
             .rounded(px(6.))
             .when(lit, |d| d.bg(rgb(0x525352)))
             .cursor_pointer()
@@ -32,11 +35,11 @@ impl Desktop {
             - super::RAIL_LEFT
             - PLUS_WIDTH
             - if cfg!(target_os = "macos") { 12. } else { 98. })
-        .max(70.);
-        let capacity = (((space + GAP) / (70. + GAP)).floor() as usize)
+        .max(MIN_TAB);
+        let capacity = (((space + GAP) / (MIN_TAB + GAP)).floor() as usize)
             .max(1)
             .min(count);
-        let tw = ((space + GAP) / capacity as f32 - GAP).clamp(70., MAX_WIDTH);
+        let tw = ((space + GAP) / capacity as f32 - GAP).clamp(MIN_TAB, MAX_WIDTH);
         if self.tab < self.tab_start {
             self.tab_start = self.tab
         }
@@ -56,12 +59,12 @@ impl Desktop {
             .flex()
             .flex_shrink_0()
             .w_full()
-            .h(px(33.))
+            .h(px(BAR_HEIGHT))
             .pl(px(super::RAIL_LEFT - 40.))
             .pr(px(5.))
             .items_center()
             .bg(rgb(bg))
-            .text_size(px(14.))
+            .text_size(px(if MAC { 12. } else { 14. }))
             .line_height(px(20.))
             .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, w, cx| {
                 let dy = e.delta.pixel_delta(px(20.)).y;
@@ -71,20 +74,25 @@ impl Desktop {
                 }
             }))
             .child(
-                Self::tool("panel", 21., 35., self.overlay == Layer::Settings)
-                    .relative()
-                    .when(self.has_sessions(), |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(3.))
-                                .right(px(2.))
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(rgb(0x9dd08e)),
-                        )
-                    })
-                    .on_click(cx.listener(|s, _, w, cx| s.popup(Layer::Settings, w, cx))),
+                Self::tool(
+                    "panel",
+                    if MAC { 18. } else { 21. },
+                    35.,
+                    self.overlay == Layer::Settings,
+                )
+                .relative()
+                .when(self.has_sessions(), |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(3.))
+                            .right(px(2.))
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(rgb(0x9dd08e)),
+                    )
+                })
+                .on_click(cx.listener(|s, _, w, cx| s.popup(Layer::Settings, w, cx))),
             )
             .child(div().w(px(5.)).flex_shrink_0());
         let labels = (self.tab_start..self.tab_start + capacity)
@@ -155,14 +163,14 @@ impl Desktop {
             let chip = div()
                 .id(("tab", key))
                 .absolute()
-                .top(px(2.5))
+                .top(px((BAR_HEIGHT - H) * 0.5))
                 .left(px(x))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(7.))
+                .rounded(px(if MAC { 6. } else { 7. }))
                 .w(px(tick.width))
-                .h(px(28.))
+                .h(px(H))
                 .overflow_hidden()
                 .opacity(tick.opacity)
                 .bg(rgb(tick.bg))
@@ -224,7 +232,7 @@ impl Desktop {
                     div()
                         .id(("close", key))
                         .absolute()
-                        .top(px(4.))
+                        .top(px((H - 20.) / 2.))
                         .right(px(4.))
                         .size(px(20.))
                         .rounded_full()
@@ -242,7 +250,7 @@ impl Desktop {
                         })
                         .child(icon(
                             "close",
-                            11.5,
+                            if MAC { 10. } else { 11.5 },
                             if active { 0xc2c2c3 } else { 0x909195 },
                         )),
                 );
@@ -251,17 +259,17 @@ impl Desktop {
         let add = div()
             .id("plus")
             .absolute()
-            .top(px(2.5))
+            .top(px((BAR_HEIGHT - H) * 0.5))
             .left(px(strip.plus))
             .w(px(PLUS_WIDTH))
-            .h(px(28.))
+            .h(px(H))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(7.))
+            .rounded(px(if MAC { 6. } else { 7. }))
             .cursor_pointer()
             .bg(rgba(0xffffff00 | (strip.tint * 31.) as u32))
-            .child(icon("plus", 20., 0xacadac))
+            .child(icon("plus", if MAC { 16. } else { 20. }, 0xacadac))
             .on_hover(cx.listener(|s, over: &bool, _, cx| {
                 s.motion.plus_hover = *over;
                 cx.notify()
@@ -299,7 +307,7 @@ impl Desktop {
             bar = bar.child(
                 div()
                     .id(("win", i))
-                    .h(px(28.))
+                    .h(px(H))
                     .w(px(28.))
                     .flex_shrink_0()
                     .flex()

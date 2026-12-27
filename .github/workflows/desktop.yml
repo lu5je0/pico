@@ -66,6 +66,15 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libssl-dev libclang-dev
 
+      # Match Kitty's classic AppKit controls when the macOS 15 runner
+      # has a pre-Tahoe SDK. Newer Xcode also works for source builds.
+      - name: Select the classic AppKit SDK when available
+        if: runner.os == 'macOS'
+        run: |
+          if [[ -d /Applications/Xcode_16.4.app/Contents/Developer ]]; then
+            echo 'DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer' >> "$GITHUB_ENV"
+          fi
+
       - name: Build from the locked desktop manifest
         run: bash desktop/build.sh
 

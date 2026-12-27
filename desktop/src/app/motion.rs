@@ -3,9 +3,21 @@
 use std::time::{Duration, Instant};
 
 const DURATION: Duration = Duration::from_millis(180);
-pub const GAP: f32 = 14. / 3.;
-pub const PLUS_WIDTH: f32 = 98. / 3.;
-pub const MAX_WIDTH: f32 = 700. / 3.;
+pub const GAP: f32 = if cfg!(target_os = "macos") {
+    4.
+} else {
+    14. / 3.
+};
+pub const PLUS_WIDTH: f32 = if cfg!(target_os = "macos") {
+    28.
+} else {
+    98. / 3.
+};
+pub const MAX_WIDTH: f32 = if cfg!(target_os = "macos") {
+    200.
+} else {
+    700. / 3.
+};
 
 #[derive(Clone, Copy)]
 struct Tween {

@@ -34,7 +34,8 @@ impl Rail {
     pub fn inside(&self, p: Point<Pixels>) -> bool {
         let x = f32::from(p.x) - self.inset;
         let y = f32::from(p.y) - self.inset;
-        (-7. ..=40.).contains(&y) && (-7. ..=self.width + 7.).contains(&x)
+        (-7. ..=super::chrome::BAR_HEIGHT + 7.).contains(&y)
+            && (-7. ..=self.width + 7.).contains(&x)
     }
 
     fn slot(&self, p: Point<Pixels>, count: usize) -> usize {

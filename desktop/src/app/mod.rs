@@ -4,9 +4,12 @@ mod chrome;
 mod commands;
 mod icons;
 mod layout;
+#[cfg(target_os = "macos")]
+pub(crate) mod mac;
 mod menus;
 mod motion;
 mod sessions;
+mod sizing;
 mod tab_drop;
 mod workspace;
 
@@ -47,6 +50,8 @@ struct Desktop {
     querying: usize,
     tab_start: usize,
     rail: tab_drop::Rail,
+    resize_task: Option<Task<()>>,
+    resized: bool,
     motion: motion::Motion,
 }
 pub(crate) enum First {
@@ -69,17 +74,28 @@ fn create_window(first: First, cx: &mut App) -> Result<WindowHandle<Desktop>> {
     } else {
         0.
     };
-    let bounds = Bounds::centered(None, size(px(1113. + margin), px(883. + margin)), cx);
+    let bounds = if cfg!(target_os = "macos") {
+        // Integral origins prevent NSWindow from rounding both outer edges outwards.
+        let mut b = Bounds::centered(None, size(px(1021.), px(816. + chrome::BAR_HEIGHT)), cx);
+        b.origin = b.origin.map(|v| v.floor());
+        b
+    } else {
+        Bounds::centered(None, size(px(1113. + margin), px(883. + margin)), cx)
+    };
     let options = WindowOptions {
         titlebar: cfg!(target_os = "macos").then(|| TitlebarOptions {
             title: None,
             appears_transparent: true,
-            traffic_light_position: Some(point(px(12.), px(10.))),
+            traffic_light_position: None,
         }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(480.), px(360.))),
         window_decorations: Some(WindowDecorations::Client),
-        window_background: WindowBackgroundAppearance::Transparent,
+        window_background: if cfg!(target_os = "macos") {
+            WindowBackgroundAppearance::Opaque
+        } else {
+            WindowBackgroundAppearance::Transparent
+        },
         app_id: Some("io.pico.desktop".into()),
         ..Default::default()
     };
@@ -121,6 +137,8 @@ impl Desktop {
             querying: 0,
             tab_start: 0,
             rail: Default::default(),
+            resize_task: None,
+            resized: false,
             motion: motion::Motion::default(),
         };
         match first {
@@ -171,7 +189,14 @@ impl Desktop {
             if bounds == last {
                 return;
             }
+            let changed = last.0 != bounds.0
+                && last.1 == bounds.1
+                && last.2 == bounds.2
+                && last.3 == bounds.3;
             last = bounds;
+            if changed {
+                s.schedule_resize(w, cx);
+            }
             if let Some(tab) = s.tabs.get(s.tab) {
                 for view in tab.root.leaves() {
                     view.update(cx, |p, cx| p.invalidate_grid(cx));

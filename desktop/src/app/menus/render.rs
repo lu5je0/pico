@@ -19,6 +19,7 @@ impl Desktop {
             Layer::Keys => ("快捷键", 5., 500.),
             Layer::Binding => ("编辑快捷键", 5., 500.),
             Layer::Appearance => ("外观", 5., 290.),
+            Layer::SafeArea => ("安全区", 5., 290.),
             Layer::Move => ("移到其他标签", 74., 300.),
             Layer::Swap => ("交换分屏", 74., 300.),
             Layer::Hints => ("选择路径", 74., 470.),
@@ -73,6 +74,7 @@ impl Desktop {
                 .unwrap_or_default(),
             Layer::End(..) => "这会关闭所有已连接设备上的同一会话。".into(),
             Layer::Appearance => "JetBrains Mono NL   ·   Gruvbox".into(),
+            Layer::SafeArea => "调整整个终端区的留白，左右键微调".into(),
             Layer::Binding => "使用 Kitty 的 map 语法。清空并保存可取消映射。".into(),
             Layer::Keys => config::directory().join("keys.conf").display().to_string(),
             _ if rows.is_empty() => "没有匹配项".into(),
@@ -86,6 +88,7 @@ impl Desktop {
                 | Layer::Keys
                 | Layer::Binding
                 | Layer::Appearance
+                | Layer::SafeArea
                 | Layer::Install(_)
                 | Layer::Delete(_)
                 | Layer::End(..)
@@ -107,7 +110,7 @@ impl Desktop {
             .id(ElementId::Name(SharedString::from(title)))
             .absolute()
             .left(px(x))
-            .top(px(37.))
+            .top(px(crate::app::chrome::BAR_HEIGHT + 4.))
             .w(px(size))
             .max_h(px((height - 12.).max(52.)))
             .flex()
@@ -195,6 +198,46 @@ impl Desktop {
                 .bg(rgb(0x434442)),
         );
         for (idx, r) in rows.into_iter().enumerate() {
+            if let Op::Inset(side, _) = r.op {
+                let adjust = |id: &'static str, label: &'static str, delta: f32| {
+                    div()
+                        .id((id, idx))
+                        .size(px(27.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(0x515250)))
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.selected = idx;
+                            s.perform(Op::Inset(side, delta), w, cx);
+                        }))
+                };
+                menu = menu.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .when(idx == self.selected, |d| d.bg(rgb(0x3c3e3d)))
+                        .px(px(10.))
+                        .h(px(35.))
+                        .child(icon(r.icon, 15., 0xb8bcb8))
+                        .child(div().pl(px(10.)).flex_1().child(r.name))
+                        .child(adjust("decrease", "−", -1.))
+                        .child(
+                            div()
+                                .w(px(72.))
+                                .text_center()
+                                .text_size(px(13.))
+                                .child(r.detail),
+                        )
+                        .child(adjust("increase", "+", 1.)),
+                );
+                continue;
+            }
             let alert = matches!(r.op, Op::Drop | Op::End | Op::Go(Layer::Delete(_)));
             let color = if alert { 0xf1a28f } else { 0xe1e1dc };
             let detail = r.detail;

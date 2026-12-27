@@ -1,6 +1,7 @@
 //! A pane owns one VT, its PTY and the latest frame. Session events are
 //! applied on the UI thread in the order emitted by the transport.
-mod geometry;
+mod file_drop;
+pub(crate) mod geometry;
 mod input;
 mod mouse;
 mod render;
