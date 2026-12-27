@@ -18,8 +18,8 @@ android {
         applicationId = "dev.relay.ssh"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.1.12"
+        versionCode = 14
+        versionName = "0.1.13"
         buildConfigField("String", "UPDATE_BASE", "\"$releases/latest/download/\"")
         buildConfigField("String", "MODEL_BASE", "\"$releases/download/wanxiang/\"")
     }

@@ -194,9 +194,9 @@ public final class KeyboardView extends FrameLayout {
                 symbols ? chars("~`_+=|\\<>?", "", false) : chars("asdfghjkl", "_/:;()~'\"", false),
                 bottomLetters,
                 {fn("Symbols", symbols ? "ABC" : "123").style(108, 17),
-                 (ime ? new Key(",", "，", "。") : new Key(".", ".", "中")).style(50, 23),
+                 ime ? fn("English", "中/英").style(57, 14) : new Key(".", ".", "中").style(57, 23),
                  new Key("Space").style(212, 23),
-                 ime ? fn("English","中/英").style(57,14) : new Key(",", ",", ".").style(57, 23),
+                 (ime ? new Key(",", "，", "。") : new Key(",", ",", ".")).style(50, 23),
                  ime?fn("Confirm","确定").style(115,17):new Key("Enter").style(115, 24)}
         };
         arrange(getWidth(), getHeight());

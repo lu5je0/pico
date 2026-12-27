@@ -1252,7 +1252,7 @@ public final class MainActivity extends Ui {
         add(sheetBody,keys,-1,48);
         gap(sheetBody,22);line(sheetBody,0);gap(sheetBody,14);
         add(sheetBody,heading("快捷操作",15),-1,30);
-        TextView tips=text("上滑字母输入数字或符号。A 上滑输入 _。上滑空格左侧的句点键使用万象拼音，点「中/英」切回。空格或确定选首项。\n按住字母、符号、空格或方向键可连续输入，松手即停。点按修饰键组合下一键，长按锁定。^B 发送 Ctrl+B。\n双指缩放终端，长按选取可见文字。",14,FG);
+        TextView tips=text("上滑字母输入数字或符号。A 上滑输入 _。上滑空格左侧的句点键使用万象拼音，点同一位置的「中/英」切回。空格或确定选首项。\n按住字母、符号、空格或方向键可连续输入，松手即停。点按修饰键组合下一键，长按锁定。^B 发送 Ctrl+B。\n双指缩放终端，长按选取可见文字。",14,FG);
         tips.setLineSpacing(dp(4),1f);
         add(sheetBody,tips,-1,-2);
         gap(sheetBody,12);
