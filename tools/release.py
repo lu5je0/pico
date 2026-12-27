@@ -11,10 +11,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "dev.relay.ssh"
+GRADLE = Path("android/build.gradle.kts")
+ANDROID_RELEASES = Path("releases/android")
 
 
 def make_release(root=ROOT, aapt=None):
-    gradle = (root / "build.gradle.kts").read_text(encoding="utf-8")
+    gradle = (root / GRADLE).read_text(encoding="utf-8")
 
     def setting(key, value_pattern):
         match = re.search(rf"^\s*{key}\s*=\s*{value_pattern}\s*$", gradle, re.MULTILINE)
@@ -32,7 +34,7 @@ def make_release(root=ROOT, aapt=None):
         aapt = Path(sdk) / "build-tools" / tools / "aapt"
 
     apk = root / "dist" / f"RelaySSH-{version}.apk"
-    notes = (root / "releases" / f"{version}.txt").read_text(encoding="utf-8").strip()
+    notes = (root / ANDROID_RELEASES / "notes" / f"{version}.txt").read_text(encoding="utf-8").strip()
     if not notes or len(notes) > 10000:
         raise ValueError("更新说明不能为空或超过 10000 字")
     badging = subprocess.check_output([aapt, "dump", "badging", apk], text=True)

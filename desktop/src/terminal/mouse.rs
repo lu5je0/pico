@@ -1,0 +1,165 @@
+//! Mouse reporting and local selections share the same coordinate mapping.
+use super::geometry::mouse_coord;
+use super::*;
+
+impl Pane {
+    fn index(&self, pt: Point<Pixels>) -> usize {
+        let x = (f32::from(pt.x - self.bounds.left()) / self.cell.0)
+            .floor()
+            .clamp(0., self.canvas_size().0 as f32 - 1.) as usize;
+        let y = (f32::from(pt.y - self.bounds.top()) / self.cell.1)
+            .floor()
+            .clamp(0., self.canvas_size().1 as f32 - 1.) as usize;
+        y * self.canvas_size().0 as usize + x
+    }
+    pub(super) fn tracks_mouse(&self) -> bool {
+        self.vt.mode(1000) || self.vt.mode(1002) || self.vt.mode(1003)
+    }
+    fn report(&self, pt: Point<Pixels>, button: u8, up: bool, mods: Modifiers) -> bool {
+        if !self.tracks_mouse() {
+            return false;
+        }
+        let (cols, rows) = self.canvas_size();
+        let pixels = self.vt.mode(1016);
+        // Coordinates are relative to the PTY surface, excluding all chrome,
+        // padding and shadow. SGR 1016 is one-based in physical pixels.
+        let x = mouse_coord(
+            (pt.x - self.bounds.left()).into(),
+            self.cell.0,
+            cols,
+            if pixels { self.grid.2 } else { 1 },
+        );
+        let y = mouse_coord(
+            (pt.y - self.bounds.top()).into(),
+            self.cell.1,
+            rows,
+            if pixels { self.grid.3 } else { 1 },
+        );
+        let flags = 8 * u8::from(mods.alt) + 16 * u8::from(mods.control);
+        if pixels || self.vt.mode(1006) {
+            let end = if up { 'm' } else { 'M' };
+            self.raw(format!("\x1b[<{};{x};{y}{end}", button + flags).as_bytes());
+        } else {
+            self.raw(&[
+                27,
+                91,
+                77,
+                32 + flags + if up { 3 } else { button },
+                (x + 32).min(255) as u8,
+                (y + 32).min(255) as u8,
+            ]);
+        }
+        true
+    }
+    pub(super) fn down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(w);
+        cx.emit(Notice::Focus);
+        let code = match e.button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            _ => 2,
+        };
+        if !e.modifiers.shift && self.report(e.position, code, false, e.modifiers) {
+            self.dragging = false;
+            return;
+        }
+        if code != 0 {
+            self.paste(cx);
+            return;
+        }
+        let idx = self.index(e.position);
+        self.dragging = true;
+        self.selection = Some((idx, idx));
+        if e.click_count >= 2 {
+            let f = self.frame.get_or_insert_with(|| self.vt.frame());
+            let width = f.cols as usize;
+            let l = idx / width * width;
+            let r = l + width - 1;
+            let (mut a, mut b) = (idx, idx);
+            if e.click_count == 2 {
+                let word = |i: usize| {
+                    f.cells
+                        .get(i)
+                        .is_some_and(|c| !c.text.trim().is_empty() || c.flags & 16 != 0)
+                };
+                while a > l && word(a - 1) {
+                    a -= 1
+                }
+                while b < r && word(b + 1) {
+                    b += 1
+                }
+            } else {
+                a = l;
+                b = r
+            }
+            self.selection = Some((a, b));
+            self.dragging = false;
+        }
+        cx.notify()
+    }
+    pub(super) fn moved(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dragging && e.dragging() {
+            if let Some((start, _)) = self.selection {
+                self.selection = Some((start, self.index(e.position)));
+                cx.notify()
+            }
+        } else if !e.modifiers.shift
+            && (!self.previewing() || e.pressed_button.is_some())
+            && (self.vt.mode(1003) || e.pressed_button.is_some() && self.vt.mode(1002))
+        {
+            let motion = match e.pressed_button {
+                Some(MouseButton::Left) => 32,
+                Some(MouseButton::Middle) => 33,
+                Some(MouseButton::Right) => 34,
+                _ => 35,
+            };
+            self.report(e.position, motion, false, e.modifiers);
+        }
+    }
+    pub(super) fn up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let code = match e.button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            _ => 2,
+        };
+        if !self.dragging && !e.modifiers.shift {
+            self.report(e.position, code, true, e.modifiers);
+        }
+        if self.dragging && self.selection.is_some_and(|(a, b)| a == b) {
+            self.selection = None;
+        }
+        self.dragging = false;
+        cx.notify()
+    }
+    pub(super) fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let d = f32::from(e.delta.pixel_delta(px(self.cell.1)).y) / self.cell.1;
+        if e.modifiers.control && !self.tracks_mouse() {
+            if d != 0. {
+                cx.emit(Notice::Zoom(d.signum()))
+            }
+            return;
+        }
+        self.wheel += d;
+        let n = self.wheel.trunc() as i32;
+        self.wheel -= n as f32;
+        if n == 0 {
+            return;
+        }
+        let count = n.unsigned_abs().min(80);
+        let btn = if n > 0 { 64 } else { 65 };
+        if !e.modifiers.shift && self.report(e.position, btn, false, e.modifiers) {
+            for _ in 1..count {
+                self.report(e.position, btn, false, e.modifiers);
+            }
+        } else if self.vt.mode(1049) || self.vt.mode(47) {
+            for _ in 0..count {
+                self.raw(if n > 0 { b"\x1b[A" } else { b"\x1b[B" })
+            }
+        } else {
+            self.vt.scroll(n);
+            self.selection = None;
+            self.frame = None;
+            cx.notify()
+        }
+    }
+}

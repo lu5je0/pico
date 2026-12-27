@@ -18,10 +18,12 @@ import publish_model as model
 class ModelTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "android").mkdir()
+        (self.root / "releases/android/notes").mkdir(parents=True)
         self.app = "https://transfer.example:8443/d/app_id/"
         self.base = "https://transfer.example:8443/d/model_id/"
-        (self.root / "update-url.txt").write_text(self.app)
-        self.config = self.root / "model-url.txt"
+        (self.root / "releases/android/update-url.txt").write_text(self.app)
+        self.config = self.root / "releases/android/model-url.txt"
         self.source = self.root / "source.gram"
         self.notice = self.root / "notice.md"
         self.notice.write_text("模型授权说明\n", encoding="utf-8")
@@ -45,7 +47,7 @@ class ModelTest(unittest.TestCase):
 
     def transfer(self, cmd, **kwargs):
         self.assertEqual(cmd[:8], ["transfer", "--yes", "--entry", "none", "--expire", "never",
-                                   "--bundle-name", "PawSSH 万象模型"])
+                                   "--bundle-name", "pico 万象模型"])
         self.assertEqual(kwargs["env"]["TRANSFER_HOST"], "https://transfer.example:8443")
         self.assertTrue(os.isatty(kwargs["stdin"]))
         self.assertEqual(cmd[8:-1], ["--update", "model_id"] if self.config.exists() else [])
@@ -72,7 +74,7 @@ class ModelTest(unittest.TestCase):
     def test_create_then_update_same_directory(self):
         self.publish(create=True)
         self.assertEqual(self.config.read_text(), self.base + "\n")
-        self.assertEqual((self.root / "update-url.txt").read_text(), self.app)
+        self.assertEqual((self.root / "releases/android/update-url.txt").read_text(), self.app)
         info = json.loads(self.files["model.json"])
         self.assertEqual(set(info), {"version_code", "version_name", "signature", "size", "sha256"})
         digest = hashlib.sha256(self.raw).hexdigest()

@@ -1,0 +1,110 @@
+//! Render the workspace tree and its draggable dividers.
+use super::*;
+
+impl Desktop {
+    pub(super) fn paint_tree(
+        &self,
+        node: &Node,
+        path: Vec<bool>,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            Node::Leaf(v) => div()
+                .relative()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(v.clone())
+                .into_any_element(),
+            Node::Split {
+                vertical,
+                fraction,
+                left,
+                right,
+            } => {
+                let axis = *vertical;
+                let frac = *fraction;
+                let span = if axis { width } else { height };
+                let a = (span - 1.) * frac;
+                let b = (span - 1.) - a;
+                let mut lp = path.clone();
+                lp.push(false);
+                let mut rp = path.clone();
+                rp.push(true);
+                let first = self.paint_tree(
+                    left,
+                    lp,
+                    if axis { a } else { width },
+                    if axis { height } else { a },
+                    cx,
+                );
+                let second = self.paint_tree(
+                    right,
+                    rp,
+                    if axis { b } else { width },
+                    if axis { height } else { b },
+                    cx,
+                );
+                let divider = div()
+                    .id(("divider", right.leaves()[0].entity_id()))
+                    .absolute()
+                    .map(|d| {
+                        if axis {
+                            d.left(px(a - 3.))
+                                .w(px(7.))
+                                .h_full()
+                                .cursor(CursorStyle::ResizeLeftRight)
+                        } else {
+                            d.top(px(a - 3.))
+                                .h(px(7.))
+                                .w_full()
+                                .cursor(CursorStyle::ResizeUpDown)
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                            s.drag = Some(Drag::Divider {
+                                path: path.clone(),
+                                vertical: axis,
+                                initial: frac,
+                                span,
+                                at: f32::from(if axis { e.position.x } else { e.position.y }),
+                            });
+                            cx.stop_propagation();
+                        }),
+                    );
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .when(!axis, |d| d.flex_col())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .map(|d| {
+                                if axis {
+                                    d.h_full().w(px(a))
+                                } else {
+                                    d.w_full().h(px(a))
+                                }
+                            })
+                            .child(first),
+                    )
+                    .child(div().flex_shrink_0().bg(rgb(0x504945)).map(|d| {
+                        if axis {
+                            d.w(px(1.)).h_full()
+                        } else {
+                            d.h(px(1.)).w_full()
+                        }
+                    }))
+                    .child(div().flex_1().min_w_0().min_h_0().size_full().child(second))
+                    .child(divider)
+                    .into_any_element()
+            }
+        }
+    }
+}

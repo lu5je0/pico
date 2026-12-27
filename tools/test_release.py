@@ -13,13 +13,14 @@ class ReleaseTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        (self.root / "android").mkdir()
+        (self.root / "releases/android/notes").mkdir(parents=True)
         (self.root / "dist").mkdir()
-        (self.root / "releases").mkdir()
-        self.gradle = self.root / "build.gradle.kts"
+        self.gradle = self.root / "android/build.gradle.kts"
         self.gradle.write_text('versionName = "0.1.2"\nversionCode = 3\nbuildToolsVersion = "36.0.0"\n')
         self.apk = self.root / "dist" / "RelaySSH-0.1.2.apk"
         self.apk.write_bytes(b"apk data")
-        self.notes = self.root / "releases" / "0.1.2.txt"
+        self.notes = self.root / "releases/android/notes" / "0.1.2.txt"
         self.notes.write_text("新增检查更新。\n", encoding="utf-8")
         self.badging = "package: name='dev.relay.ssh' versionCode='3' versionName='0.1.2' sdkVersion='26'\n"
 

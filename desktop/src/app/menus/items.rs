@@ -1,0 +1,264 @@
+//! Build the current menu and merge saved handles with live session lists.
+use super::*;
+
+fn matches_route(p: &Profile, row: &RemoteSession) -> bool {
+    if p.jump.is_none() {
+        return row.host.is_empty();
+    }
+    let a = &p.address;
+    a.host
+        .trim_matches(['[', ']'])
+        .eq_ignore_ascii_case(row.host.trim_matches(['[', ']']))
+        && (if a.port == 0 { 22 } else { a.port }) == row.port
+        && a.user == row.user
+}
+fn mark(on: bool) -> &'static str {
+    if on { "已开启" } else { "关闭" }
+}
+fn address(p: &Profile) -> String {
+    let a = &p.address;
+    let mut addr = a.host.clone();
+    if !a.user.is_empty() {
+        addr = format!("{}@{addr}", a.user)
+    }
+    if a.port > 0 && a.port != 22 {
+        addr = format!("{addr}:{}", a.port)
+    }
+    addr
+}
+impl Desktop {
+    pub(in crate::app) fn has_sessions(&self) -> bool {
+        self.settings.servers.iter().any(|p| {
+            p.persistent
+                && self
+                    .live
+                    .get(&first_hop(p))
+                    .is_some_and(|r| r.iter().any(|v| matches_route(p, v)))
+        })
+    }
+    fn recovery(&self, cx: &App) -> Vec<Item> {
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let handles = self.settings.handles();
+        for p in &self.settings.servers {
+            if !p.persistent {
+                continue;
+            }
+            let key = first_hop(p);
+            let mut add = |id: &str, info: String, online: bool| {
+                if !seen.insert(id.to_owned()) {
+                    return;
+                }
+                let action = if self
+                    .open_session(id, cx)
+                    .is_some_and(|(_, v)| v.read(cx).exit.is_none())
+                {
+                    "切换"
+                } else if !online {
+                    "恢复"
+                } else {
+                    "加入"
+                };
+                let title = format!("{}   ·   {}", p.name, &id[..8]);
+                items.push(
+                    Item::new(
+                        "shell",
+                        title,
+                        format!("{info}    {action}"),
+                        Op::Resume(p.id.clone(), id.into()),
+                    )
+                    .extra(Op::Stop(p.id.clone(), id.into())),
+                );
+            };
+            if let Some(rows) = self.live.get(&key) {
+                for row in rows.iter().filter(|r| matches_route(p, r)) {
+                    add(
+                        &row.id,
+                        format!("{} × {}   ·   {} 台在线", row.cols, row.rows, row.clients),
+                        row.clients != 0,
+                    )
+                }
+            } else {
+                for h in handles.iter().filter(|h| h.profile == p.id) {
+                    add(&h.id, "本机记录".into(), false)
+                }
+            }
+        }
+        items
+    }
+    pub(super) fn menu_items(&self, cx: &App) -> Vec<Item> {
+        use Op::*;
+        let mut rows = vec![];
+
+        match &self.overlay {
+            Layer::Settings => {
+                rows.push(Item::new(
+                    "history",
+                    "恢复会话",
+                    if self.has_sessions() { "有会话" } else { "" },
+                    Go(Layer::Sessions),
+                ));
+                rows.push(Item::new(
+                    "plus",
+                    "连接服务器",
+                    "右键 ＋",
+                    Go(Layer::Servers(25)),
+                ));
+                rows.push(Item::new(
+                    "server",
+                    "管理服务器".to_owned(),
+                    format!("{} 台", self.settings.servers.len()),
+                    Go(Layer::Hosts),
+                ));
+                rows.push(Item::new("shell", "快捷键", "Kitty", Go(Layer::Keys)));
+                rows.push(Item::new(
+                    "settings",
+                    "外观",
+                    format!("{} pt", self.settings.font_size),
+                    Go(Layer::Appearance),
+                ));
+                rows.push(Item::new("refresh", "重新加载配置", "Ctrl B   R", Reload));
+            }
+            Layer::Sessions => {
+                rows = self.recovery(cx);
+            }
+            Layer::Hosts | Layer::Servers(_) => {
+                for p in &self.settings.servers {
+                    let detail = self
+                        .settings
+                        .via(p)
+                        .map(|v| format!("经 {}", v.name))
+                        .unwrap_or_else(|| address(p));
+                    let mut r = Item::new("server", &p.name, detail, Connect(p.id.clone()));
+                    if self.overlay == Layer::Hosts {
+                        r.op = Edit(Some(p.id.clone()))
+                    } else {
+                        r.extra = Some(Edit(Some(p.id.clone())))
+                    }
+                    rows.push(r);
+                }
+                rows.push(Item::new("plus", "添加服务器", "", Edit(None)));
+            }
+            Layer::Host => {
+                let e = self.editor.as_ref().unwrap();
+                let p = e.profile.as_ref().unwrap();
+                let exists = self.settings.profile(&p.id).is_some();
+                rows.push(Item::new(
+                    "right",
+                    "跳板机",
+                    self.settings
+                        .via(p)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("直连"),
+                    Jump,
+                ));
+                rows.push(Item::new("history", "持久化", mark(p.persistent), Persist));
+                if !p.address.credential.is_empty() {
+                    rows.push(Item::new(
+                        "close",
+                        "清除已保存的密码",
+                        if e.clear { "保存后清除" } else { "保留" },
+                        Clear,
+                    ))
+                }
+                rows.push(Item::new("check", "保存", "Enter", Save(false)));
+                rows.push(Item::new("shell", "保存并连接", "", Save(true)));
+                if exists {
+                    rows.push(Item::new("copy", "复制服务器", "", Duplicate));
+                    rows.push(Item::new(
+                        "server",
+                        "安装或升级持久化服务",
+                        "已保存的配置",
+                        Go(Layer::Install(p.id.clone())),
+                    ));
+                    rows.push(Item::new(
+                        "close",
+                        "删除服务器",
+                        "",
+                        Go(Layer::Delete(p.id.clone())),
+                    ));
+                }
+            }
+            Layer::Delete(_) => rows.push(Item::new("close", "确认删除", "", Drop)),
+            Layer::Install(_) => rows.push(Item::new("server", "安装并连接", "", Install)),
+            Layer::End(..) => rows.push(Item::new("close", "结束远端会话", "", End)),
+            Layer::Appearance => {
+                rows.push(Item::new(
+                    "plus",
+                    "增大字号",
+                    format!("{} pt", self.settings.font_size),
+                    Font(0.5),
+                ));
+                rows.push(Item::new("down", "减小字号", "−0.5 pt", Font(-0.5)));
+                rows.push(Item::new(
+                    "plus",
+                    "增加终端边距",
+                    format!("{} px", self.settings.padding),
+                    Padding(1.),
+                ));
+                rows.push(Item::new("down", "减少终端边距", "−1 px", Padding(-1.)));
+                rows.push(Item::new(
+                    "settings",
+                    "圆角边框和阴影",
+                    mark(self.settings.border),
+                    Border,
+                ));
+            }
+            Layer::Keys => {
+                rows.push(Item::new("plus", "新增快捷键", "", Binding(String::new())));
+                for line in keys::mappings(&self.key_text) {
+                    let mut it = line.split_whitespace().skip(1);
+                    let binding = it.next().unwrap_or("");
+                    rows.push(Item::new(
+                        "edit",
+                        binding,
+                        it.collect::<Vec<_>>().join(" "),
+                        Binding(line.clone()),
+                    ))
+                }
+            }
+            Layer::Binding => rows.push(Item::new("check", "保存快捷键", "Enter", Apply)),
+            Layer::TabMenu => {
+                rows.push(Item::new("close", "关闭标签", "", Close));
+                rows.push(Item::new("shell", "左右分屏", "Ctrl B   %", Split(true)));
+                rows.push(Item::new("shell", "上下分屏", "Ctrl B   \"", Split(false)));
+                rows.push(Item::new("history", "恢复会话", "", Go(Layer::Sessions)));
+            }
+            Layer::Tabs | Layer::Move => {
+                for (n, t) in self.tabs.iter().enumerate() {
+                    if n == self.tab && self.overlay == Layer::Move {
+                        continue;
+                    }
+                    rows.push(Item::new(
+                        if n == self.tab { "check" } else { "shell" },
+                        t.active.read(cx).title(),
+                        (n + 1).to_string(),
+                        Tab(n),
+                    ))
+                }
+            }
+            Layer::Swap => {
+                for v in self.tabs[self.tab].root.leaves() {
+                    if v != self.active() {
+                        rows.push(Item::new("shell", v.read(cx).title(), "", Swap(v)))
+                    }
+                }
+            }
+            Layer::Hints => {
+                for hint in &self.hints {
+                    rows.push(Item::new("right", hint, "", Hint(hint.clone())))
+                }
+            }
+            Layer::None => {}
+        }
+        if !self.filter.is_empty() {
+            let needle = self.filter.to_lowercase();
+            rows.retain(|r| {
+                format!("{} {}", r.name, r.detail)
+                    .to_lowercase()
+                    .contains(&needle)
+            })
+        }
+        rows
+    }
+}

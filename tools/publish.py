@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from release import PACKAGE, ROOT, make_release, write_manifest
+from release import ANDROID_RELEASES, GRADLE, PACKAGE, ROOT, make_release, write_manifest
 
 
 def bundle_id(base):
@@ -26,7 +26,7 @@ def bundle_id(base):
 def stage(root, directory):
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
     version = re.search(r'buildToolsVersion\s*=\s*"([A-Za-z0-9._-]+)"',
-                        (root / "build.gradle.kts").read_text(encoding="utf-8"))
+                        (root / GRADLE).read_text(encoding="utf-8"))
     if not sdk or not version:
         raise ValueError("找不到 Android Build Tools，请使用项目的 Nix 开发环境")
     tools = Path(sdk) / "build-tools" / version[1]
@@ -86,7 +86,7 @@ def upload(base, directory):
 
 
 def publish(root=ROOT):
-    base = (root / "update-url.txt").read_text(encoding="utf-8").strip()
+    base = (root / ANDROID_RELEASES / "update-url.txt").read_text(encoding="utf-8").strip()
     bundle_id(base)
     with (root / "dist" / ".publish.lock").open("a") as lock, tempfile.TemporaryDirectory() as tmp:
         fcntl.flock(lock, fcntl.LOCK_EX)

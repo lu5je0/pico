@@ -1,5 +1,5 @@
 {
-  description = "PawSSH Android build environment";
+  description = "pico Android build environment";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 

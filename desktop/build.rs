@@ -10,8 +10,9 @@ fn main() {
     );
 
     let desktop = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let include = desktop.join("../native/ghostty/include");
-    let lib = desktop.join(format!("native/{arch}-linux-gnu"));
+    let ghostty = desktop.join("../third_party/ghostty");
+    let include = ghostty.join("include");
+    let lib = ghostty.join(format!("{arch}-linux-gnu"));
     let archive = lib.join("libghostty-vt.a");
     assert!(
         archive.is_file(),

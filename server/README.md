@@ -39,7 +39,7 @@ systemctl --user status relay-ssh.service
 
 ## 探测与升级
 
-`version` 只显示磁盘上客户端程序的版本。用户服务仍可能运行着较早的程序。客户端使用 [probe.sh](../assets/relay/probe.sh) 校验磁盘文件的 SHA-256，并通过套接字检查运行中的服务。`list --json` 检查共享能力，`resize-status` 确认后台支持按输入端切换尺寸，`modes-status` 确认后台支持恢复鼠标等输入模式。1.3.1 仍可使用共享和视口通知。要启用 1.3.2 的模式恢复，需在旧会话结束后执行安装，使运行中的后台也完成升级。
+`version` 只显示磁盘上客户端程序的版本。用户服务仍可能运行着较早的程序。客户端使用 [probe.sh](assets/relay/probe.sh) 校验磁盘文件的 SHA-256，并通过套接字检查运行中的服务。`list --json` 检查共享能力，`resize-status` 确认后台支持按输入端切换尺寸，`modes-status` 确认后台支持恢复鼠标等输入模式。1.3.1 仍可使用共享和视口通知。要启用 1.3.2 的模式恢复，需在旧会话结束后执行安装，使运行中的后台也完成升级。
 
 | 结果 | 客户端可据此判断 |
 | --- | --- |
@@ -50,7 +50,7 @@ systemctl --user status relay-ssh.service
 | `RELAY_INSTALL` | 模板未识别程序、服务不可达或尚未安装。未知文件不会被探测脚本执行 |
 | `RELAY_PENDING` | 安装器已更新磁盘文件，旧服务尚未安全切换 |
 
-[install.sh](../assets/relay/install.sh) 和探测脚本都是客户端填充的模板。直接从仓库执行模板不会安装正确的版本。安装器校验架构和受管文件标记，检查已有服务单元与程序摘要，遇到符号链接、冲突文件或被修改的旧程序会拒绝覆盖。
+[install.sh](assets/relay/install.sh) 和探测脚本都是客户端填充的模板。直接从仓库执行模板不会安装正确的版本。安装器校验架构和受管文件标记，检查已有服务单元与程序摘要，遇到符号链接、冲突文件或被修改的旧程序会拒绝覆盖。
 
 **升级前查看所有会话，包括已断开的会话。** 安装器先原子替换文件。只有获取目录锁、旧服务响应正常、旧版文本列表明确为空时，才自动重启不兼容的旧服务。若收到 `RELAY_PENDING`，请先保存工作，与其他接入端协调，正常退出所有会话，再重试安装。缺少 `flock`、服务无响应或列表格式异常时，安装器不会据此认定空闲。仅断开手机或关闭客户端仍会保留会话。
 
@@ -121,16 +121,36 @@ JSON 顶层的 `version` 是清单格式版本 1，`sessions` 是数组。每项
 
 交互式命令的退出码 0 表示服务端关闭连接，1 表示请求或通信失败，2 表示会话冲突或正在关闭，3 表示外层 PTY 挂断或收到中断信号，4 表示没有匹配会话，64 表示参数错误。这里只报告 Relay Server 的状态，不能据此推断内层 SSH 登录是否成功。
 
+## 目录与职责
+
+[入口程序](src/relay-server.c) 负责参数解析、运行状态和命令分派。[内部头文件](src/relay.h) 定义共享的数据结构和资源上限。各模块通过 `.inc` 文件组成同一个 C 编译单元，保留静态函数的可见范围和原有编译优化。构建时只需编译入口程序一次。
+
+| 文件 | 职责 |
+| --- | --- |
+| [runtime.inc](src/runtime.inc) | 信号、时间、目标参数校验、运行目录和 Unix 套接字 |
+| [credentials.inc](src/credentials.inc) | 一次性密码的锁定、传递、清除和 askpass 身份校验 |
+| [session.inc](src/session.inc) | PTY、登录 Shell、内层 SSH 子进程、窗口尺寸与会话生命周期 |
+| [screen.inc](src/screen.inc) | libghostty 终端状态、回放过滤、光标与模式恢复、视口通知和每端的输出队列 |
+| [protocol.inc](src/protocol.inc) | 本地协议说明、会话列表、请求校验和命令处理 |
+| [daemon.inc](src/daemon.inc) | 守护进程的事件循环、输入端接管、输出广播和慢端同步 |
+| [client.inc](src/client.inc) | 外层终端的原始模式、窗口变化和套接字代理 |
+| [assets/relay](assets/relay) | 两种 Linux 架构的发布程序、安装与探测模板、systemd 用户服务 |
+| [tests](tests) | 服务端及安装器的测试实现 |
+
 ## 构建与回归
 
-从项目根目录执行。已提供两种 Linux 架构的静态库。需要重建 libghostty-vt 时先运行 `bash native/ghostty/rebuild.sh --linux-only`，不需要 Android NDK。服务端使用 Zig 0.17.1、`file` 和 GNU binutils。
+从项目根目录执行。仓库已提供两种 Linux 架构的静态库，头文件和库位于 [third_party/ghostty](../third_party/ghostty)。如需重建 libghostty-vt，运行 `bash third_party/ghostty/rebuild.sh --linux-only`，无需 Android NDK。服务端使用 Zig 0.17.1、`file` 和 GNU binutils，可用 `ZIG` 指定编译器路径。
+
+仅验证当前代码时，使用 `--check` 在临时目录重建两个架构的程序，再逐字节比对发布文件。这样可以发现会影响客户端 SHA-256 探测的改动，同时保留现有发布文件。
 
 ```sh
-bash tools/build-server.sh
-python3 -I tools/test_relay_server.py
-python3 -I tools/test_relay_install.py
+bash tools/build-server.sh --check
+python3 -I server/tests/test_relay_sessions.py
+python3 -I server/tests/test_relay_installation.py
 ```
 
-构建生成 `assets/relay/relay-server-x86_64` 和 `assets/relay/relay-server-aarch64`。终端测试运行本机架构的程序，使用独立的临时用户目录、运行目录、Unix 套接字和真实 PTY。它覆盖共享输入、三端尺寸切换、预览通知、慢端同步、重连时切换及关闭鼠标模式、跳板参数、元数据、权限和退出行为。安装测试只调用临时模拟的 `systemctl`，不触碰本机用户服务。
+需要保留试编译结果时，用 `bash tools/build-server.sh --output DIR` 指定其他输出目录。无参数运行 `bash tools/build-server.sh` 会更新 `server/assets/relay/relay-server-x86_64` 和 `server/assets/relay/relay-server-aarch64`，用于下一次打包。更新发布程序时应同步检查旧版本摘要和能力探测的兼容性。
+
+原有的 `tools/test_relay_server.py` 和 `tools/test_relay_install.py` 继续作为兼容入口，支持直接运行和 `unittest discover -s tools`。终端测试运行本机架构的程序，使用独立的临时用户目录、运行目录、Unix 套接字和真实 PTY。它覆盖共享输入、三端尺寸切换、预览通知、慢端同步、重连时切换及关闭鼠标模式、跳板参数、元数据、权限和退出行为。安装测试只调用临时模拟的 `systemctl`，不触碰本机用户服务。
 
 真实 OpenSSH 回环测试需要 `ssh` 和安装了 `asyncssh` 的 Python 环境。用该环境的 Python 执行同一条终端测试命令即可。测试只在本机回环地址启动临时 SSH 端点，使用临时主机密钥和随机测试密码，核对拒绝指纹、首次确认、密码错误和重连回放。不具备依赖时该项会显示跳过。

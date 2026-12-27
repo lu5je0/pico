@@ -8,7 +8,7 @@ import tempfile
 
 import asyncssh
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1] / 'android'
 LOOPBACK = '127.0.0.1'
 SID = '0123456789abcdef' * 2
 RELAY = 'exec "$HOME/.local/bin/relay-server" '
@@ -145,5 +145,5 @@ async def main(out):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(['javac', '--release', '17', '-Xlint:all', '-cp', 'libs/*', '-d', tmp,
-                        'java/dev/relay/ssh/Ssh.java', 'tools/SshTest.java'], cwd=ROOT, check=True)
+                        'src/main/java/dev/relay/ssh/Ssh.java', 'tests/SshTest.java'], cwd=ROOT, check=True)
         asyncio.run(main(Path(tmp)))

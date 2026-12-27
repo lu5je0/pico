@@ -1,0 +1,117 @@
+//! Keyboard dispatch and configuration reload.
+use super::*;
+
+impl Desktop {
+    pub(super) fn reload(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let next = Settings::load()?;
+        let keys = config::shortcuts()?;
+        self.key_text = keys;
+        self.keys = KeyMap::from_config(&self.key_text);
+        self.settings = next;
+        self.zoom(self.settings.font_size, cx);
+        Ok(())
+    }
+    pub(super) fn on_key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if self.overlay != Layer::None {
+            if self.menu_key(key, w, cx) {
+                cx.stop_propagation()
+            }
+            return;
+        }
+        let v = self.active();
+        let command = self.keys.press(key);
+        self.prefix = false;
+        if command.is_none()
+            && key.modifiers.is_subset_of(&Modifiers::shift())
+            && key
+                .key_char
+                .as_ref()
+                .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        {
+            return; // GPUI delivers committed text through EntityInputHandler, including IME input.
+        }
+        cx.stop_propagation();
+        let action =
+            command.unwrap_or_else(|| Action::Send(keys::encode(key, v.read(cx).app_cursor())));
+        let n = self.tabs.len();
+        match action {
+            Action::Prefix => self.prefix = true,
+            Action::NewTab => self.local(v.read(cx).cwd(), None, w, cx),
+            Action::NewWindow => open(First::Local(v.read(cx).cwd()), cx),
+            Action::ClosePane => self.remove(&v, w, cx),
+            Action::NextTab => self.switch((self.tab + 1) % n, w, cx),
+            Action::PreviousTab => self.switch((self.tab + n - 1) % n, w, cx),
+            Action::GotoTab(i) => self.switch(
+                if i < 0 {
+                    n - 1
+                } else {
+                    (i - 1).max(0) as usize
+                },
+                w,
+                cx,
+            ),
+            Action::NextPane => {
+                self.tabs[self.tab].active = self.tabs[self.tab].next();
+                self.dismiss(w, cx)
+            }
+            Action::MovePane => {
+                let other = self.tabs[self.tab].next();
+                self.tabs[self.tab].root.swap(&v, &other);
+            }
+            Action::ResetSizes => self.tabs[self.tab].root.equalize(),
+            Action::SplitVertical => self.split(true, w, cx),
+            Action::SplitHorizontal => self.split(false, w, cx),
+            Action::DetachPane => {
+                if self.tabs[self.tab].root.leaves().len() > 1 {
+                    self.tabs[self.tab].remove(&v);
+                    self.add_tab(v, w, cx)
+                }
+            }
+            Action::DetachWindow => {
+                if n > 1 || self.tabs[self.tab].root.leaves().len() > 1 {
+                    self.remove(&v, w, cx);
+                    open(First::Pane(v), cx);
+                }
+            }
+            Action::MoveToTab => self.popup(Layer::Move, w, cx),
+            Action::SwapPane => self.popup(Layer::Swap, w, cx),
+            Action::TabPicker => self.popup(Layer::Tabs, w, cx),
+            Action::Hints => {
+                self.hints = v
+                    .update(cx, |p, _| p.visible())
+                    .split_whitespace()
+                    .map(|s| s.trim_matches(['"', '\'', ',', ';', ':', '(', ')']))
+                    .filter(|s| s.contains('/') || s.contains('.'))
+                    .map(str::to_owned)
+                    .take(99)
+                    .collect();
+                self.popup(Layer::Hints, w, cx);
+            }
+            Action::Settings => self.popup(Layer::Settings, w, cx),
+            Action::Reload => {
+                if let Err(e) = self.reload(cx) {
+                    self.popup(Layer::Settings, w, cx);
+                    self.message = e.to_string()
+                }
+            }
+            Action::Copy => v.update(cx, |p, cx| p.copy(cx)),
+            Action::Paste => v.update(cx, |p, cx| p.paste(cx)),
+            Action::FontIncrease => self.zoom(self.pt + 1., cx),
+            Action::FontDecrease => self.zoom(self.pt - 1., cx),
+            Action::FontReset => self.zoom(self.settings.font_size, cx),
+            Action::EnableIme => {
+                w.blur();
+                v.read(cx).focus_handle(cx).focus(w);
+            }
+            Action::Send(data) => {
+                if v.read(cx).exit.is_some() && key.key == "enter" {
+                    v.update(cx, |p, cx| p.restart(cx))
+                } else {
+                    v.update(cx, |p, cx| p.send(&data, cx))
+                }
+            }
+        }
+        cx.notify()
+    }
+}

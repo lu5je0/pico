@@ -1,0 +1,182 @@
+//! Application state and window lifetime. The workspace owns its pane
+//! subscriptions, while session discovery and menus operate on that state.
+mod chrome;
+mod commands;
+mod icons;
+mod layout;
+mod menus;
+mod motion;
+mod sessions;
+mod workspace;
+
+use crate::{
+    config::{self, Profile, Settings},
+    keys::{self, Action, KeyMap},
+    terminal::{self, Notice, Pane},
+    transport::{self, Relay, RemoteSession, Target},
+};
+use anyhow::Result;
+use chrome::Drag;
+use gpui::{prelude::*, *};
+pub(crate) use icons::Icons;
+use layout::{Node, Tab, View};
+use menus::{Editor, Layer};
+use sessions::first_hop;
+use std::{collections::HashMap, path::PathBuf};
+
+struct Desktop {
+    tabs: Vec<Tab>,
+    tab: usize,
+    subscriptions: HashMap<EntityId, Subscription>,
+    settings: Settings,
+    keys: KeyMap,
+    key_text: String,
+    pt: f32,
+    overlay: Layer,
+    focus: FocusHandle,
+    editor: Option<Editor>,
+    message: String,
+    selected: usize,
+    prefix: bool,
+    filter: String,
+    hints: Vec<String>,
+    drag: Option<Drag>,
+    live: HashMap<String, Vec<RemoteSession>>,
+    errors: HashMap<String, String>,
+    querying: usize,
+    tab_start: usize,
+    motion: motion::Motion,
+}
+pub(crate) enum First {
+    Local(Option<PathBuf>),
+    Ssh(String),
+    Pane(View),
+}
+pub(crate) fn open(first: First, cx: &mut App) {
+    let margin = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        2. * chrome::SHADOW_MARGIN
+    } else {
+        0.
+    };
+    let bounds = Bounds::centered(None, size(px(1113. + margin), px(883. + margin)), cx);
+    let options = WindowOptions {
+        titlebar: None,
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(480.), px(360.))),
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Transparent,
+        app_id: Some("io.pico.desktop".into()),
+        ..Default::default()
+    };
+    if let Err(err) = cx.open_window(options, move |w, cx| {
+        cx.new(|cx| Desktop::new(first, w, cx))
+    }) {
+        eprintln!("无法打开 pico 窗口 · {err:#}");
+        if cx.windows().is_empty() {
+            std::process::exit(1)
+        }
+    }
+}
+
+impl Desktop {
+    fn new(first: First, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut message = String::new();
+        let settings = Settings::load().unwrap_or_else(|e| {
+            message = format!("{e:#}");
+            Settings::default()
+        });
+        let key_text = config::shortcuts().unwrap_or_else(|e| {
+            message = e.to_string();
+            String::new()
+        });
+        let mut s = Self {
+            tabs: vec![],
+            tab: 0,
+            subscriptions: HashMap::new(),
+            pt: settings.font_size,
+            settings,
+            keys: KeyMap::from_config(&key_text),
+            key_text,
+            overlay: Layer::None,
+            focus: cx.focus_handle(),
+            editor: None,
+            message: String::new(),
+            selected: 0,
+            prefix: false,
+            filter: String::new(),
+            hints: Vec::new(),
+            drag: None,
+            live: HashMap::new(),
+            errors: HashMap::new(),
+            querying: 0,
+            tab_start: 0,
+            motion: motion::Motion::default(),
+        };
+        match first {
+            First::Pane(p) => {
+                s.watch(&p, w, cx);
+                s.add_tab(p, w, cx)
+            }
+            First::Local(cwd) => s.local(cwd, None, w, cx),
+            First::Ssh(name) => {
+                if let Some(p) = s
+                    .settings
+                    .servers
+                    .iter()
+                    .find(|p| p.name == name || p.id == name)
+                    .cloned()
+                {
+                    s.connect(&p, None, w, cx)
+                } else {
+                    s.local(None, None, w, cx);
+                    message = format!("未找到服务器 {name}");
+                }
+            }
+        }
+        if !message.is_empty() {
+            s.popup(Layer::Settings, w, cx);
+            s.message = message
+        }
+        s.refresh_sessions(cx);
+        // A stationary terminal might not emit output for hours. Invalidate
+        // its visible panes on compositor configure, including scale changes.
+        let mut last = (
+            w.viewport_size(),
+            w.scale_factor(),
+            w.is_maximized(),
+            w.is_fullscreen(),
+        );
+        cx.observe_window_bounds(w, move |s, w, cx| {
+            let bounds = (
+                w.viewport_size(),
+                w.scale_factor(),
+                w.is_maximized(),
+                w.is_fullscreen(),
+            );
+            if bounds == last {
+                return;
+            }
+            last = bounds;
+            if let Some(tab) = s.tabs.get(s.tab) {
+                for view in tab.root.leaves() {
+                    view.update(cx, |p, cx| p.invalidate_grid(cx));
+                }
+            }
+            cx.notify();
+            w.refresh();
+            // Repaint once after the compositor has committed the new surface.
+            w.on_next_frame(|w, _| w.refresh());
+        })
+        .detach();
+        cx.observe_window_activation(w, |s, w, cx| {
+            if !w.is_window_active() {
+                s.keys.reset();
+                s.prefix = false;
+                s.drag = None;
+            }
+            cx.notify();
+        })
+        .detach();
+        s
+    }
+}

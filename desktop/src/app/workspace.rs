@@ -1,0 +1,194 @@
+//! Pane lifetime, tab selection and split operations.
+use super::*;
+
+impl Desktop {
+    pub(super) fn active(&self) -> View {
+        self.tabs[self.tab].active.clone()
+    }
+    pub(super) fn find(&self, view: &View) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|t| t.root.leaves().contains(view))
+    }
+    pub(super) fn watch(&mut self, p: &View, w: &mut Window, cx: &mut Context<Self>) {
+        let subscription = cx.subscribe_in(p, w, |s, p, e, w, cx| {
+            let Some(index) = s.find(p) else { return };
+            match e {
+                Notice::Focus => {
+                    s.tabs[index].active = p.clone();
+                    s.tab = index;
+                    s.keys.reset();
+                    s.prefix = false;
+                }
+                Notice::Closed | Notice::Changed => {
+                    let pane = p.read(cx);
+                    if matches!(e, Notice::Closed)
+                        && (pane.is_local()
+                            || matches!(
+                                pane.exit.as_deref(),
+                                Some("远端会话已结束" | "SSH 会话已关闭")
+                            ))
+                    {
+                        let session = pane.id.as_ref().or_else(|| match &pane.target {
+                            Target::Ssh {
+                                relay: Relay::End(id) | Relay::Resume(id),
+                                ..
+                            } => Some(id),
+                            _ => None,
+                        });
+                        if let Some(id) = session {
+                            for rows in s.live.values_mut() {
+                                rows.retain(|r| r.id != *id)
+                            }
+                            if let Err(e) = s.settings.forget(id) {
+                                eprintln!("清除会话记录失败 · {e}")
+                            }
+                        }
+                        s.remove(p, w, cx);
+                        return;
+                    }
+                    if let (Some(profile), Some(id), Target::Ssh { host, jump, .. }) =
+                        (&pane.profile, &pane.id, &pane.target)
+                        && let Err(e) = s.settings.remember(profile, host, jump, id)
+                    {
+                        eprintln!("保存会话失败 · {e}")
+                    }
+                }
+                Notice::Found(rows) => {
+                    if let Some(id) = p
+                        .read(cx)
+                        .profile
+                        .as_ref()
+                        .and_then(|id| s.settings.profile(id))
+                        .map(first_hop)
+                    {
+                        s.live.insert(id.clone(), rows.clone());
+                        s.errors.remove(&id);
+                    }
+                }
+                Notice::Zoom(d) => s.zoom(s.pt + *d, cx),
+            }
+            cx.notify()
+        });
+        self.subscriptions.insert(p.entity_id(), subscription);
+    }
+    pub(super) fn create(
+        &mut self,
+        target: Target,
+        profile: Option<String>,
+        name: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> View {
+        let v = cx.new(|cx| Pane::new(target, profile, name, self.pt, self.settings.padding, cx));
+        self.watch(&v, w, cx);
+        v
+    }
+    pub(super) fn add_tab(&mut self, p: View, w: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.push(Tab::new(p));
+        self.switch(self.tabs.len() - 1, w, cx);
+    }
+    pub(super) fn switch(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tab = index;
+        self.dismiss(w, cx);
+    }
+    pub(super) fn local(
+        &mut self,
+        cwd: Option<PathBuf>,
+        split: Option<bool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = std::env::var("HOSTNAME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::fs::read_to_string("/etc/hostname")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_else(|| "Shell".into());
+        let p = self.create(Target::Local { cwd }, None, label, w, cx);
+        if let Some(axis) = split {
+            self.insert(p, axis, w, cx)
+        } else {
+            self.add_tab(p, w, cx)
+        }
+    }
+    pub(super) fn insert(&mut self, v: View, axis: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let t = &mut self.tabs[self.tab];
+        t.root.split(&t.active, &v, axis);
+        t.active = v;
+        self.dismiss(w, cx);
+    }
+    pub(super) fn remove(&mut self, view: &View, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.find(view) else { return };
+        self.subscriptions.remove(&view.entity_id());
+        if self.tabs[i].remove(view) {
+            self.tabs.remove(i);
+            if i < self.tab {
+                self.tab -= 1
+            }
+        }
+        if self.tabs.is_empty() {
+            w.remove_window();
+            return;
+        }
+        self.switch(self.tab.min(self.tabs.len() - 1), w, cx)
+    }
+    pub(super) fn close_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        for v in self.tabs[i].root.leaves() {
+            self.subscriptions.remove(&v.entity_id());
+        }
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            w.remove_window();
+            return;
+        }
+        if i < self.tab {
+            self.tab -= 1
+        }
+        self.switch(self.tab.min(self.tabs.len() - 1), w, cx)
+    }
+    pub(super) fn split(&mut self, axis: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let v = self.active();
+        if let Some(p) = v
+            .read(cx)
+            .profile
+            .as_deref()
+            .and_then(|id| self.settings.profile(id))
+            .cloned()
+        {
+            let policy = if p.persistent {
+                Relay::Auto(transport::session_id())
+            } else {
+                Relay::Off
+            };
+            if let Ok(t) = self.settings.target(&p, policy) {
+                let next = self.create(t, Some(p.id), p.name, w, cx);
+                self.insert(next, axis, w, cx)
+            }
+        } else {
+            self.local(v.read(cx).cwd(), Some(axis), w, cx)
+        }
+    }
+    pub(super) fn zoom(&mut self, new: f32, cx: &mut Context<Self>) {
+        self.pt = new.clamp(6., 40.);
+        for tab in &self.tabs {
+            for view in tab.root.leaves() {
+                view.update(cx, |p, cx| {
+                    p.pt = self.pt;
+                    p.padding = self.settings.padding;
+                    cx.notify()
+                })
+            }
+        }
+        cx.notify()
+    }
+}

@@ -15,9 +15,11 @@ class PublishTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        (self.root / "android").mkdir()
+        (self.root / "releases/android/notes").mkdir(parents=True)
         self.base = "https://transfer.example:21443/d/test_ID/"
-        (self.root / "update-url.txt").write_text(self.base)
-        (self.root / "build.gradle.kts").write_text('buildToolsVersion = "36.0.0"')
+        (self.root / "releases/android/update-url.txt").write_text(self.base)
+        (self.root / "android/build.gradle.kts").write_text('buildToolsVersion = "36.0.0"')
         self.dist = self.root / "dist"
         self.dist.mkdir()
         self.data = b"signed APK fixture"

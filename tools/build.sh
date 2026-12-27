@@ -13,7 +13,8 @@ if [[ -f local.properties ]]; then
     sdk=$local_sdk
   fi
 fi
-tools_version=$(sed -n 's/.*buildToolsVersion = "\([^"]*\)".*/\1/p' build.gradle.kts)
+config=android/build.gradle.kts
+tools_version=$(sed -n 's/.*buildToolsVersion = "\([^"]*\)".*/\1/p' "$config")
 tools="$sdk/build-tools/$tools_version"
 if [[ ! -x "$tools/aapt2" || ! -x "$tools/apksigner" ]]; then
   echo '找不到 Android Build Tools。请用 nix develop ./tools/android -c bash tools/build.sh 构建。' >&2
@@ -37,16 +38,25 @@ if [[ ! -f .signing/relay.jks || ! -f .signing/signing.properties ]]; then
   )
 fi
 
-if [[ $# == 0 ]]; then set -- assembleRelease; fi
-./gradlew "-Pandroid.aapt2FromMavenOverride=$tools/aapt2" "$@"
-case " $* " in
-  *" assembleRelease "*|*" :assembleRelease "*|*" assemble "*|*" build "*) ;;
-  *) exit 0 ;;
-esac
-apk=$(find build/outputs/apk/release -maxdepth 1 -name '*-release.apk' -print -quit)
+if [[ $# == 0 ]]; then set -- :android:assembleRelease; fi
+args=()
+release=false
+for arg in "$@"; do
+  case "$arg" in
+    # Keep the old root task names accepted by existing build commands.
+    assembleRelease|:assembleRelease|assemble|build) arg=":android:${arg#:}" ;;
+  esac
+  case "$arg" in
+    :android:assembleRelease|:android:assemble|:android:build) release=true ;;
+  esac
+  args+=("$arg")
+done
+./gradlew "-Pandroid.aapt2FromMavenOverride=$tools/aapt2" "${args[@]}"
+if [[ "$release" != true ]]; then exit 0; fi
+apk=$(find android/build/outputs/apk/release -maxdepth 1 -name '*-release.apk' -print -quit)
 [[ -n "$apk" ]] || { echo '找不到签名 APK。' >&2; exit 1; }
 "$tools/apksigner" verify --verbose "$apk"
-version=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' build.gradle.kts)
+version=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' "$config")
 mkdir -p dist
 out="dist/RelaySSH-$version.apk"
 cp "$apk" "$out"

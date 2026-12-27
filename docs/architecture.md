@@ -1,0 +1,55 @@
+# pico 架构与维护指南
+
+一个仓库维护两个独立客户端和一个可选的 Linux 用户服务。客户端直接使用 SSH。新建持久化会话时，SSH 在托管主机上运行 `relay-server` 客户端，后者通过当前用户的 Unix 套接字与常驻进程通信。普通连接只探测服务，安装入口才会写入程序和 systemd 单元。
+
+## 在哪里改
+
+| 需求 | 负责的目录 | 验证入口 |
+| --- | --- | --- |
+| 桌面窗口、标签、分屏、设置 | [desktop/src/app](../desktop/src/app/) | 桌面测试与实际窗口 |
+| 网格绘制、鼠标、输入法、VT | [desktop/src/terminal](../desktop/src/terminal/) 和 [C 桥](../desktop/native/vt.c) | 字符、图片和坐标单测 |
+| Linux PTY、OpenSSH、密钥环和发现 | [desktop/src/transport](../desktop/src/transport/) | 传输单测、回环 SSH |
+| 手机界面、连接、中文输入、文件传输 | [Android 源码](../android/src/main/java/dev/relay/ssh/) | [Android 主机测试](../android/README.md#主机测试) 与模拟器 |
+| Android 原生接口和词典 | [JNI](../android/src/main/cpp/) 与 [原生依赖](../android/native/) | 重建对应 ABI，检查 APK |
+| 常驻进程、快照、共享输入、认证 | [server/src](../server/src/) | [server/tests](../server/tests/) |
+| 安装模板、能力探测、部署单元 | [server/assets/relay](../server/assets/relay/) | 安装测试与客户端兼容性 |
+| 版本说明、下载位置 | [releases/android](../releases/android/) | 发布脚本单测 |
+| 跨端字体及其许可 | [shared/assets](../shared/assets/) | 成品资源校验 |
+
+## 客户端边界
+
+桌面程序的 [main.rs](../desktop/src/main.rs) 负责命令行参数、密码助手和 GPUI 引导。窗口拥有标签和分屏树，每个终端面板独立拥有一个 VT、一条 PTY 连接和一份可绘制画面。窗口只处理菜单和会话动作。网络、凭据请求和子进程读写在后台执行，终端按收到的顺序消费事件。扩展到其他平台时，优先替换 [Linux 进程管理](../desktop/src/transport/linux.rs)、凭据后端和原生库构建目标，复用键位、分屏与终端几何计算。
+
+Android 是独立的 Gradle `:android` 模块。运行代码位于 `src/main`，主机回归测试位于 `android/tests`。Java 与 JNI、Rime 的边界及各自构建步骤见 [模块说明](../android/README.md)。桌面和手机只共享协议与不可变资源。两端配置、密钥和会话引用各自独立保存。
+
+## 尺寸、输入和重连
+
+1. 每台设备独立报告物理窗口能容纳的列数、行数和像素尺寸。托管端以最近输入者为准，在写入新输入前切换 PTY 尺寸。
+2. 新加入的设备用服务端网格显示快照和实时输出。预览缩放仅影响绘制与坐标换算。预览端不会自动回复终端查询，防止抢占输入权。
+3. 修改视口消息时，同时检查 [服务端协议](../server/README.md)、[Rust 流解析](../desktop/src/transport/viewport.rs) 和 [Android 流解析](../android/src/main/java/dev/relay/ssh/RelayViewport.java)。覆盖消息被分在不同数据包、非法尺寸、同尺寸切换操作方和旧服务回退。
+4. 一次性转交目标密码仅用于用户新建的持久化跳板会话。主机指纹验证和用户登录不依赖终端输出字符串。查找、预览或恢复时不应再次转交目标密码。
+
+## 共享资源和发布
+
+[third_party/ghostty](../third_party/ghostty/) 保存同一版本的头文件、许可、重建脚本和静态库。Android 用 ABI 命名的归档，Linux 服务端用 musl 归档，桌面用 GNU 归档。切换依赖时请分别检查三个目标的 ABI。
+
+Android Gradle 将 `android/src/main/assets`、`shared/assets` 和 `server/assets` 合并为一个 assets 根。桌面编译时直接嵌入同一份字体、服务端程序、探测模板及安装单元。修改服务端后先重建并检查两个架构，再编译两端。
+
+保留 Android 应用 ID、签名、旧更新文件名、模型签名域、已有密钥环记录和现有 OSC 协议标识。改名不会自动迁移这些兼容协议。不要把本机密钥、密码、服务器列表或恢复记录加入版本库。已发布 APK 的版本号和摘要保持不变。重新构建后即使只有 Git 元数据变化，也需使用新版本号才能再次发布。
+
+## 本地检查
+
+以下命令在仓库根目录逐项运行。签名、NDK、JDK、Zig 与 Python 依赖要求见各模块的说明文档。
+
+```sh
+(cd desktop && nix develop "path:$PWD/dev" -c cargo test --locked -j 2)
+python3 -B -m unittest discover -s tools -p 'test_*.py'
+bash tools/check-ssh-deps.sh
+python3 -B tools/test-ssh.py
+python3 -B tools/test-recovery.py
+bash tools/trzsz-test.sh
+bash tools/build-server.sh --check
+python3 -B tools/check-artifacts.py
+```
+
+最后一步读取本地 `dist`，检查 APK、清单、JNI 和两端嵌入资源。单端开发时可以只传 `--desktop dist/pico` 或 `--apk dist/pico-<版本>.apk`。这些检查不会部署服务或上传文件。

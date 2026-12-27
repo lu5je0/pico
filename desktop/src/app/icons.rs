@@ -1,0 +1,48 @@
+//! Inline vector assets shared by the tab bar and menus.
+use gpui::{prelude::*, *};
+use std::borrow::Cow;
+
+pub struct Icons;
+impl AssetSource for Icons {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        let shape = match path {
+            "panel.svg" => return Ok(Some(Cow::Borrowed(include_bytes!("../../assets/panel.svg")))),
+            "settings.svg" => {
+                "M10 2h4l.8 2.7 2 .9 2.5-1.3 2.4 3-1.8 2.1.5 2.2 2.2 1.3-1 3.7-2.7.2-1.5 1.7.3 2.7-3.5 1.5-1.9-2.1h-2.1l-1.9 2-3.4-1.8.6-2.6-1.4-1.7-2.8-.4-.7-3.6 2.3-1.3.5-2.1-1.6-2.3 2.4-2.7 2.6 1.2 2-.9Z M15.7 12a3.7 3.7 0 1 1-7.4 0 3.7 3.7 0 0 1 7.4 0"
+            }
+            "history.svg" => "M3 5v6h6 M3 11a9 9 0 1 1 2 7 M12 7v5l4 2",
+            "plus.svg" => "M5 12h14 M12 5v14",
+            "close.svg" => "M5 5l14 14 M5 19L19 5",
+            "down.svg" => "M5 9l7 6 7-6",
+            "minimize.svg" => "M5 9.2l7 5.6 7-5.6",
+            "maximize.svg" => "M5 14.8l7-5.6 7 5.6",
+            "up.svg" => "M5 15l7-6 7 6",
+            "server.svg" => {
+                "M4 3h16a1 1 0 0 1 1 1v6H3V4a1 1 0 0 1 1-1Z M3 14h18v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z M7 6.5h1 M7 17.5h1"
+            }
+            "shell.svg" => "M4 5l7 7-7 7 M13 19h7",
+            "right.svg" => "M9 5l7 7-7 7",
+            "back.svg" => "M14 5l-7 7 7 7",
+            "check.svg" => "M4 12l5 5L20 6",
+            "edit.svg" => "M4 16L17 3l4 4L8 20l-5 1z M14 6l4 4",
+            "refresh.svg" => {
+                "M20 3v6h-6 M4 21v-6h6 M20 9a8.5 8.5 0 0 0-15-3 M4 15a8.5 8.5 0 0 0 15 3"
+            }
+            "copy.svg" => "M9 8h12v13H9z M6 16H3V3h12v2",
+            _ => return Ok(None),
+        };
+        let data = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path d="{shape}" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+        );
+        Ok(Some(Cow::Owned(data.into_bytes())))
+    }
+    fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(vec![])
+    }
+}
+pub fn icon(name: &'static str, n: f32, color: u32) -> Svg {
+    svg()
+        .path(format!("{name}.svg"))
+        .size(px(n))
+        .text_color(rgb(color))
+}

@@ -22,11 +22,26 @@ use std::{
 mod discovery;
 pub use discovery::discover;
 
-const PROBE: &str = include_str!("../../../assets/relay/probe.sh");
-const INSTALL: &str = include_str!("../../../assets/relay/install.sh");
-const UNIT: &[u8] = include_bytes!("../../../assets/relay/relay-ssh.service");
-const X86: &[u8] = include_bytes!("../../../assets/relay/relay-server-x86_64");
-const ARM: &[u8] = include_bytes!("../../../assets/relay/relay-server-aarch64");
+const PROBE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../server/assets/relay/probe.sh"
+));
+const INSTALL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../server/assets/relay/install.sh"
+));
+const UNIT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../server/assets/relay/relay-ssh.service"
+));
+const X86: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../server/assets/relay/relay-server-x86_64"
+));
+const ARM: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../server/assets/relay/relay-server-aarch64"
+));
 const ENDED: &str = "远端会话已结束";
 const LIST: &str = r#"exec "$HOME/.local/bin/relay-server" list --json"#;
 

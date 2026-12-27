@@ -1,0 +1,67 @@
+# pico Android
+
+[功能与操作](../docs/android.md) · [版本发布](../docs/releasing.md)
+
+`:android` 是 Gradle 应用模块，支持 Android 8.0 及以上的 arm64-v8a、x86_64 设备。包名保持 `dev.relay.ssh`。以下命令均从仓库根目录运行。
+
+## 构建
+
+```sh
+nix develop ./tools/android -c bash tools/build.sh --max-workers=2 :android:assembleRelease
+```
+
+工具链和依赖已在本地缓存时，可离线运行原有入口。
+
+```sh
+nix develop --offline ./tools/android -c bash tools/build.sh --offline --max-workers=2 assembleRelease
+```
+
+[构建脚本](../tools/build.sh) 使用根目录的 Gradle Wrapper 和 `.signing/`，从 `android/build/outputs/apk/release/` 读取签名包，验证签名后生成 `dist/pico-<版本>.apk`、兼容旧更新地址的 `dist/RelaySSH-<版本>.apk` 和 `dist/latest.json`。构建不会上传文件。已安装应用的覆盖升级需要原签名，迁移开发环境时请保留完整的 `.signing/`。
+
+在 [build.gradle.kts](build.gradle.kts) 中维护版本号、SDK 版本和依赖。更新地址、模型地址和各版本说明位于 [releases/android](../releases/android/)。APK、服务端和离线词典的日常构建互相独立。
+
+## 代码入口
+
+Java 源文件位于 [src/main/java/dev/relay/ssh](src/main/java/dev/relay/ssh/)。
+
+| 改动内容 | 主要文件 |
+| --- | --- |
+| 服务器、标签和界面 | `MainActivity`、`Ui`、`Profiles` |
+| SSH 握手、跳板和凭据 | `Ssh`、`NativePrompts`、`Profiles` |
+| 持久化安装与会话发现 | `RelayInstaller`、`SessionDirectory`、`RelaySessions` |
+| 共享尺寸、终端画面、图形 | `RelayViewport`、`TerminalView`、`Vt`、`KittyGraphics` |
+| 输入、震动、词典和模型 | `KeyboardView`、`KeyHaptics`、`CandidatePanel`、`RimeEngine`、`GrammarModel` |
+| 文件传输和应用更新 | `Trzsz`、`TransferFiles`、`ReleaseSource`、`UpdatePanel` |
+
+## 资源和原生库
+
+Gradle 同时打包三处资源，并保持 APK 内的路径稳定。
+
+| 源目录 | 内容 |
+| --- | --- |
+| [src/main/assets](src/main/assets/) | 万象拼音、Rime 和 SSH 依赖许可 |
+| [shared/assets](../shared/assets/) | 共享字体、字体与 libghostty 许可 |
+| [server/assets](../server/assets/) | `relay/` 下的 Linux 服务端、安装和探测脚本 |
+
+应用直接打包 [src/main/jniLibs](src/main/jniLibs/) 下的成品库。仅修改 [JNI 桥接代码](src/main/cpp/) 或更新对应依赖时，需要在 Linux x86_64 上配置 Android NDK r28c 并重建相关库。
+
+```sh
+export ANDROID_NDK_HOME=/path/to/android-ndk-r28c
+bash tools/build-native.sh
+bash tools/build-rime-jni.sh
+```
+
+两个入口共用 [native/build-jni.sh](native/build-jni.sh)，默认按顺序处理两个 ABI，可传 `x86_64` 或 `arm64-v8a` 单独重建。终端桥接库使用 [third_party/ghostty](../third_party/ghostty/) 中的头文件和静态库。中文输入桥接库通过 C API 加载 `librime.so`。完整重建步骤见 [Rime 引擎](native/rime/README.md) 和 [万象词典](native/wanxiang/README.md)。
+
+## 主机测试
+
+测试代码位于 [tests](tests/)，由脚本临时编译，不进入 APK。准备 JDK 17 或更高版本、Python 3 和 `asyncssh`、`bcrypt`。恢复与传输测试使用 Gradle 缓存中的 `org.json`，也可用 `JSON_JAR` 指向本地 JAR。文件传输测试还需要 `trz` 和 `tsz`。
+
+```sh
+bash tools/check-ssh-deps.sh
+python3 -B tools/test-ssh.py
+python3 -B tools/test-recovery.py
+bash tools/trzsz-test.sh
+```
+
+前两组 SSH 测试通过本机回环验证身份认证、主机指纹、跳板路由、PTY、共享恢复和预览。文件传输测试使用临时目录。三者均无需手机、模拟器或个人服务器。

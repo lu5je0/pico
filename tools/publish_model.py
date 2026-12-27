@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""独立发布 PawSSH 万象模型。仅首次使用 --create，后续沿用 model-url.txt。"""
+"""独立发布 pico 万象模型。仅首次使用 --create，后续沿用 model-url.txt。"""
 import argparse
 import base64
 import fcntl
@@ -16,7 +16,7 @@ import tempfile
 from urllib.request import Request, build_opener
 
 from publish import NoRedirect, bundle_id, fetch
-from release import ROOT, write_manifest
+from release import ANDROID_RELEASES, ROOT, write_manifest
 
 MODEL = "wanxiang-lts-zh-hans.gram"
 LIMIT = 512 * 1024 * 1024
@@ -98,7 +98,7 @@ def destination(app, base):
 
 def check_version(root, current, previous):
     if not isinstance(previous, dict) or previous.keys() != current.keys():
-        raise ModelError("目标目录缺少有效的 PawSSH 模型清单")
+        raise ModelError("目标目录缺少有效的 pico 模型清单")
     signature(root, previous, verify=True)
     if previous["version_code"] > current["version_code"]:
         raise ModelError("拒绝降级万象模型")
@@ -108,7 +108,7 @@ def check_version(root, current, previous):
 
 def upload(app, base, directory):
     host = app.split("/d/")[0]
-    cmd = ["transfer", "--yes", "--entry", "none", "--expire", "never", "--bundle-name", "PawSSH 万象模型"]
+    cmd = ["transfer", "--yes", "--entry", "none", "--expire", "never", "--bundle-name", "pico 万象模型"]
     if base:
         cmd.extend(["--update", bundle_id(destination(app, base))])
     # transfer 在非终端 stdin 下会忽略文件参数。固定上传站点，避免使用其他站点的同名目录。
@@ -148,8 +148,8 @@ def verify_uploaded(base, directory, current):
 
 
 def publish(source, code, version, notice, create=False, root=ROOT):
-    path = root / "model-url.txt"
-    with (root / "update-url.txt").open(encoding="utf-8") as app_config, tempfile.TemporaryDirectory() as tmp:
+    path = root / ANDROID_RELEASES / "model-url.txt"
+    with (root / ANDROID_RELEASES / "update-url.txt").open(encoding="utf-8") as app_config, tempfile.TemporaryDirectory() as tmp:
         fcntl.flock(app_config, fcntl.LOCK_EX)
         app = app_config.read().strip()
         bundle_id(app)
@@ -166,7 +166,7 @@ def publish(source, code, version, notice, create=False, root=ROOT):
         verify_uploaded(new_base, directory, current)
         if create:
             # 整体写入且禁止覆盖其他进程刚创建的配置。
-            with tempfile.NamedTemporaryFile(mode="w", dir=root, encoding="utf-8") as config:
+            with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8") as config:
                 config.write(new_base + "\n")
                 config.flush()
                 os.fsync(config.fileno())

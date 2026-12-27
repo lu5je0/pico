@@ -1,0 +1,291 @@
+//! GPUI overlay presentation and pointer interactions.
+use super::*;
+use crate::app::icons::icon;
+
+impl Desktop {
+    pub(in crate::app) fn render_overlay(
+        &mut self,
+        width: f32,
+        height: f32,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (title, x, size) = match &self.overlay {
+            Layer::Settings => ("pico", 5., 272.),
+            Layer::Hosts => ("服务器", 5., 366.),
+            Layer::Servers(x) => ("连接服务器", *x as f32 - 20., 382.),
+            Layer::Host => ("服务器配置", 5., 415.),
+            Layer::Sessions => ("恢复会话", 5., 456.),
+            Layer::Keys => ("快捷键", 5., 500.),
+            Layer::Binding => ("编辑快捷键", 5., 500.),
+            Layer::Appearance => ("外观", 5., 290.),
+            Layer::Move => ("移到其他标签", 74., 300.),
+            Layer::Swap => ("交换分屏", 74., 300.),
+            Layer::Hints => ("选择路径", 74., 470.),
+            Layer::TabMenu => ("当前标签", 74., 265.),
+            Layer::Delete(_) => ("删除服务器", 5., 320.),
+            Layer::Install(_) => ("安装持久化服务", 5., 365.),
+            Layer::End(..) => ("结束会话", 5., 365.),
+            _ => ("切换标签", 74., 320.),
+        };
+        let size = f32::min(size, width - 14.);
+        let x = x.clamp(5., (width - size - 5.).max(5.));
+        let rows = self.menu_items(cx);
+        let info = match &self.overlay {
+            Layer::Sessions if self.querying > 0 => format!("正在查询 {} 台服务器…", self.querying),
+            Layer::Sessions if !self.errors.is_empty() => format!(
+                "{} 台未能查询，请检查登录凭据和持久化服务",
+                self.errors.len()
+            ),
+            Layer::Sessions if rows.is_empty() && self.filter.is_empty() => {
+                "暂无可恢复的会话".to_string()
+            }
+            Layer::Sessions if !rows.is_empty() => {
+                "加入后共享画面和输入。右侧 × 可结束远端会话。".to_string()
+            }
+            Layer::Host
+                if self
+                    .editor
+                    .as_ref()
+                    .unwrap()
+                    .profile
+                    .as_ref()
+                    .unwrap()
+                    .jump
+                    .is_some() =>
+            {
+                "持久化服务运行在跳板机上".into()
+            }
+            Layer::Install(id) => self
+                .settings
+                .profile(id)
+                .map(|p| {
+                    format!(
+                        "将在 {} 的 ~/.local/bin 安装程序，通过 systemd 用户服务运行。",
+                        self.settings.via(p).unwrap_or(p).name
+                    )
+                })
+                .unwrap_or_default(),
+            Layer::Delete(id) => self
+                .settings
+                .profile(id)
+                .map(|p| format!("删除 {} 的本机配置和密钥环密码？", p.name))
+                .unwrap_or_default(),
+            Layer::End(..) => "这会关闭所有已连接设备上的同一会话。".into(),
+            Layer::Appearance => "JetBrains Mono NL   ·   Gruvbox".into(),
+            Layer::Binding => "使用 Kitty 的 map 语法。清空并保存可取消映射。".into(),
+            Layer::Keys => config::directory().join("keys.conf").display().to_string(),
+            _ if rows.is_empty() => "没有匹配项".into(),
+            _ => String::new(),
+        };
+        let back = matches!(
+            self.overlay,
+            Layer::Hosts
+                | Layer::Sessions
+                | Layer::Host
+                | Layer::Keys
+                | Layer::Binding
+                | Layer::Appearance
+                | Layer::Install(_)
+                | Layer::Delete(_)
+                | Layer::End(..)
+        );
+        let button = |name: &'static str, op: Op| {
+            div()
+                .id(name)
+                .size(px(25.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x4a4b49)))
+                .child(icon(name, 15., 0xd1d1ce))
+                .on_click(cx.listener(move |s, _, w, cx| s.perform(op.clone(), w, cx)))
+        };
+        let mut menu = div()
+            .id(ElementId::Name(SharedString::from(title)))
+            .absolute()
+            .left(px(x))
+            .top(px(37.))
+            .w(px(size))
+            .max_h(px((height - 12.).max(52.)))
+            .flex()
+            .flex_col()
+            .occlude()
+            .overflow_y_scroll()
+            .p(px(6.))
+            .bg(rgb(0x2d2e2d))
+            .text_color(rgb(0xe4e5e2))
+            .border_1()
+            .border_color(rgb(0x555654))
+            .shadow_lg()
+            .rounded(px(10.))
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .px(px(4.))
+                    .h(px(32.))
+                    .items_center()
+                    .flex_shrink_0()
+                    .when(back, |d| d.child(button("back", Op::Back)))
+                    .child(
+                        div()
+                            .pl(px(5.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(rgb(0xb8c69c))
+                            .child(self.filter.clone()),
+                    )
+                    .when(self.overlay == Layer::Sessions, |d| {
+                        d.child(button("refresh", Op::Refresh))
+                    })
+                    .child(button("close", Op::Go(Layer::None))),
+            );
+        for (msg, col) in [(info, 0xafb2ae), (self.message.clone(), 0xf2b483)] {
+            if !msg.is_empty() {
+                menu = menu.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .text_size(px(12.))
+                        .text_color(rgb(col))
+                        .child(msg),
+                )
+            }
+        }
+        if let Some(editor) = &self.editor {
+            for (i, field) in editor.fields.iter().enumerate() {
+                menu = menu.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .p(px(4.))
+                        .h(px(41.))
+                        .when(editor.profile.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .w(px(65.))
+                                    .pl(px(6.))
+                                    .text_size(px(13.))
+                                    .text_color(rgb(0xc9c9c5))
+                                    .child(["名称", "地址", "用户名", "端口", "私钥", "密码"][i]),
+                            )
+                        })
+                        .child(div().flex_1().min_w_0().h_full().child(field.clone())),
+                )
+            }
+        }
+        menu = menu.child(
+            div()
+                .flex_shrink_0()
+                .mx(px(5.))
+                .my(px(4.))
+                .h(px(1.))
+                .bg(rgb(0x434442)),
+        );
+        for (idx, r) in rows.into_iter().enumerate() {
+            let alert = matches!(r.op, Op::Drop | Op::End | Op::Go(Layer::Delete(_)));
+            let color = if alert { 0xf1a28f } else { 0xe1e1dc };
+            let detail = r.detail;
+            let op = r.op;
+            let mut strip = div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .h(px(35.))
+                .child(
+                    div()
+                        .id(("entry", idx))
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .items_center()
+                        .gap(px(10.))
+                        .rounded(px(6.))
+                        .px(px(10.))
+                        .cursor_pointer()
+                        .when(
+                            idx == self.selected && self.editor.is_none() && !alert,
+                            |d| d.bg(rgb(0x3c3e3d)),
+                        )
+                        .hover(|d| d.bg(rgb(0x4b4c4a)))
+                        .on_click(cx.listener(move |s, _, w, cx| s.perform(op.clone(), w, cx)))
+                        .child(icon(r.icon, 15., if alert { color } else { 0xb8bcb8 }))
+                        .child(
+                            div()
+                                .text_color(rgb(color))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(r.name),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(size * 0.51))
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(0xb6b9b5))
+                                .child(detail),
+                        ),
+                );
+            if let Some(extra) = r.extra {
+                let name = if matches!(extra, Op::Stop(..)) {
+                    "close"
+                } else {
+                    "edit"
+                };
+                strip = strip.child(
+                    div()
+                        .id(("extra", idx))
+                        .size(px(29.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(0x484946)))
+                        .child(icon(name, 15., 0xbebfba))
+                        .on_click(cx.listener(move |s, _, w, cx| s.perform(extra.clone(), w, cx))),
+                );
+            }
+            menu = menu.child(strip);
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, w, cx| {
+                            s.perform(Op::Go(Layer::None), w, cx);
+                            cx.stop_propagation()
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|s, _, w, cx| {
+                            s.perform(Op::Go(Layer::None), w, cx);
+                            cx.stop_propagation()
+                        }),
+                    ),
+            )
+            .child(menu)
+            .into_any_element()
+    }
+}

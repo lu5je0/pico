@@ -10,7 +10,7 @@
 enum { BOLD=1, ITALIC=2, UNDERLINE=4, STRIKE=8, SPACER=16, WIDE=32, MAX_REPLY=1024*1024 };
 enum { MAX_IMAGE_BYTES=24*1024*1024, MAX_IMAGE_SIDE=8192, MAX_PLACEMENTS=2048 };
 
-// Shared layout with src/vt.rs. Most graphemes fit inline. Longer UTF-8
+// Shared layout with src/terminal/vt.rs. Most graphemes fit inline. Longer UTF-8
 // sequences are owned by the cell and replaced when its row changes.
 typedef struct {
     uint32_t fg, bg;
@@ -23,14 +23,15 @@ typedef struct {
     uint16_t cols, rows, x, y;
     uint8_t shape;
     bool pending_wrap;
+    // dimensions() caps the grid at 1024 rows.
+    uint64_t dirty[16], image_generation;
 } FrameInfo;
 
 typedef struct {
     uint64_t generation;
-    const uint8_t *pixels;
     uint32_t id;
     int32_t x, y, z;
-    uint32_t width, height, image_width, image_height, sx, sy, sw, sh, channels;
+    uint32_t width, height, sx, sy, sw, sh;
 } ImageInfo;
 
 typedef struct {
@@ -329,6 +330,7 @@ static bool render_row(PawVt *v, RenderCell *out, const GhosttyRenderStateColors
 const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
     uint16_t cols = v->size.columns, rows = v->size.rows;
     *info = (FrameInfo){.cols=cols, .rows=rows, .x=UINT16_MAX};
+    if (rows > sizeof(info->dirty) * 8) return NULL;
     size_t count = (size_t)cols * rows;
     if (count != v->count) {
         RenderCell *next = calloc(count, sizeof(*next));
@@ -338,6 +340,10 @@ const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
         v->count = count;
         v->redraw = true;
     }
+    // A failed update must force a full refresh next time. Rust has not
+    // consumed any of the rows partially updated by an unsuccessful call.
+    bool redraw = v->redraw;
+    v->redraw = true;
     if (ghostty_render_state_update(v->render, v->terminal) != GHOSTTY_SUCCESS) return NULL;
     GhosttyRenderStateCursor cursor = GHOSTTY_INIT_SIZED(GhosttyRenderStateCursor);
     GhosttyRenderStateColors colors = GHOSTTY_INIT_SIZED(GhosttyRenderStateColors);
@@ -347,6 +353,8 @@ const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
         width != cols || height != rows ||
         ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_CURSOR, &cursor) != GHOSTTY_SUCCESS ||
         ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors) != GHOSTTY_SUCCESS ||
+        ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION,
+                                 &info->image_generation) != GHOSTTY_SUCCESS ||
         ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &v->row) != GHOSTTY_SUCCESS)
         return NULL;
     ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &info->pending_wrap);
@@ -359,20 +367,19 @@ const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
         info->shape = cursor.visual_style == GHOSTTY_CURSOR_STYLE_BAR ? 1 :
                       cursor.visual_style == GHOSTTY_CURSOR_STYLE_UNDERLINE ? 2 : 0;
     }
-    if (v->redraw) {
+    if (redraw) {
         GhosttyRenderStateDirty all = GHOSTTY_RENDER_STATE_DIRTY_FULL;
         if (ghostty_render_state_set(v->render, GHOSTTY_RENDER_STATE_OPT_DIRTY, &all) != GHOSTTY_SUCCESS)
             return NULL;
     }
     uint16_t y, rendered = 0;
     while (ghostty_render_state_row_iterator_next_dirty(v->row, &y)) {
-        if (y >= rows || !render_row(v, v->cache + (size_t)y * cols, &colors)) {
-            v->redraw = true;
+        if (y >= rows || !render_row(v, v->cache + (size_t)y * cols, &colors))
             return NULL;
-        }
+        info->dirty[y / 64] |= UINT64_C(1) << (y % 64);
         rendered++;
     }
-    if ((v->redraw && rendered != rows) || ghostty_render_state_clean(v->render) != GHOSTTY_SUCCESS)
+    if ((redraw && rendered != rows) || ghostty_render_state_clean(v->render) != GHOSTTY_SUCCESS)
         return NULL;
     v->redraw = false;
     return v->cache;
@@ -397,9 +404,6 @@ bool paw_vt_next_image(PawVt *v, ImageInfo *i) {
         IDATA(PIXEL_WIDTH), IDATA(PIXEL_HEIGHT), IDATA(SOURCE_X), IDATA(SOURCE_Y),
         IDATA(SOURCE_WIDTH), IDATA(SOURCE_HEIGHT)
     };
-    GhosttyKittyGraphics graphics = NULL;
-    if (ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics) != GHOSTTY_SUCCESS ||
-        !graphics) return false;
     while (v->images_left && ghostty_render_state_image_iterator_next(v->images)) {
         v->images_left--;
         GhosttyImageProtocol protocol;
@@ -412,30 +416,53 @@ bool paw_vt_next_image(PawVt *v, ImageInfo *i) {
             continue;
         int64_t x = (int64_t)col * v->size.cell_width + dx;
         int64_t y = (int64_t)row * v->size.cell_height + dy;
-        if (!i->width || !i->height || !i->sw || !i->sh ||
+        if (!i->width || !i->height || !valid_image(i->sw, i->sh) ||
             i->width > 32768 || i->height > 32768 ||
             x >= (int64_t)v->size.columns * v->size.cell_width ||
             y >= (int64_t)v->size.rows * v->size.cell_height ||
             x + i->width <= 0 || y + i->height <= 0) continue;
-        GhosttyKittyGraphicsImage image = ghostty_kitty_graphics_image(graphics, i->id);
-        GhosttyKittyImageFormat format;
-        GhosttyString data = {0};
-        if (!image ||
-            ghostty_kitty_graphics_image_get(image, GDATA(WIDTH), &i->image_width) != GHOSTTY_SUCCESS ||
-            ghostty_kitty_graphics_image_get(image, GDATA(HEIGHT), &i->image_height) != GHOSTTY_SUCCESS ||
-            ghostty_kitty_graphics_image_get(image, GDATA(FORMAT), &format) != GHOSTTY_SUCCESS ||
-            ghostty_kitty_graphics_image_get(image, GDATA(PIXELS), &data) != GHOSTTY_SUCCESS ||
-            !valid_image(i->image_width, i->image_height) ||
-            (uint64_t)i->sx + i->sw > i->image_width || (uint64_t)i->sy + i->sh > i->image_height)
-            continue;
-        i->channels = format == GHOSTTY_KITTY_IMAGE_FORMAT_RGBA ? 4 :
-                      format == GHOSTTY_KITTY_IMAGE_FORMAT_RGB ? 3 : 0;
-        if (!i->channels || !data.ptr || (size_t)i->image_width*i->image_height*i->channels != data.len)
-            continue;
-        i->pixels = data.ptr;
         i->x = (int32_t)x;
         i->y = (int32_t)y;
         return true;
     }
     return false;
+}
+
+// Called only on a texture cache miss. Validate the entire transfer before
+// writing. On success dst[0..len] is fully initialized in GPUI's BGRA order.
+bool paw_vt_copy_bgra(PawVt *v, const ImageInfo *i, uint8_t *restrict dst,
+                      size_t len, bool *opaque) {
+    GhosttyKittyGraphics graphics = NULL;
+    if (ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics) != GHOSTTY_SUCCESS ||
+        !graphics || !valid_image(i->sw, i->sh) || len != (size_t)i->sw*i->sh*4) return false;
+    GhosttyKittyGraphicsImage image = ghostty_kitty_graphics_image(graphics, i->id);
+    GhosttyKittyImageFormat format;
+    GhosttyString data = {0};
+    uint32_t width, height;
+    if (!image ||
+        ghostty_kitty_graphics_image_get(image, GDATA(WIDTH), &width) != GHOSTTY_SUCCESS ||
+        ghostty_kitty_graphics_image_get(image, GDATA(HEIGHT), &height) != GHOSTTY_SUCCESS ||
+        ghostty_kitty_graphics_image_get(image, GDATA(FORMAT), &format) != GHOSTTY_SUCCESS ||
+        ghostty_kitty_graphics_image_get(image, GDATA(PIXELS), &data) != GHOSTTY_SUCCESS ||
+        !valid_image(width, height) ||
+        (uint64_t)i->sx + i->sw > width || (uint64_t)i->sy + i->sh > height) return false;
+    size_t channels = format == GHOSTTY_KITTY_IMAGE_FORMAT_RGBA ? 4 :
+                      format == GHOSTTY_KITTY_IMAGE_FORMAT_RGB ? 3 : 0;
+    if (!channels || !data.ptr || (size_t)width * height * channels != data.len) return false;
+    uint8_t alpha = 255;
+    for (uint32_t row = 0; row < i->sh; row++) {
+        const uint8_t *src = data.ptr + ((size_t)(i->sy + row) * width + i->sx) * channels;
+        if (channels == 4) {
+            for (uint32_t x = 0; x < i->sw; x++, dst += 4, src += 4) {
+                dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = src[3];
+                alpha &= src[3];
+            }
+        } else {
+            for (uint32_t x = 0; x < i->sw; x++, dst += 4, src += 3) {
+                dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = 255;
+            }
+        }
+    }
+    *opaque = alpha == 255;
+    return true;
 }

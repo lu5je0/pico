@@ -1,0 +1,167 @@
+/* Relay SSH PTY host, Linux only. SOCK_SEQPACKET frames consist of a command
+ * byte, a 32-byte lowercase hex session id for A/R/E/J, and native winsize for A/R/J/W.
+ * R resumes an existing session only. A creates a session if absent.
+ * J appends a fixed-size destination and only creates new SSH sessions.
+ * Y probes resize notifications, M probes input mode restoration.
+ * A/R/J accept an optional trailing byte 1
+ * for per-client viewport OSC. Classic clients receive the original stream.
+ * After 'K' the server sends terminal output; client packets are D+bytes or W.
+ * I lists sessions, Q returns JSON metadata, T+prefix stops a unique match,
+ * X stops all sessions. P stages a jump password after V checks support.
+ * U is reserved for the verified askpass child of a pending SSH process.
+ * The server does not execute command strings supplied over the socket. */
+static void reply(int p,char code) {
+    if (send(peers[p].fd,&code,1,MSG_NOSIGNAL)!=1 || code!='K' || peers[p].slot<0)
+        detach(p);
+}
+
+static bool active(const struct session *s) {
+    return s->pid>0 && s->fd>=0;
+}
+
+/* Grow the displayed prefix only when two live sessions share it. The
+ * daemon rechecks uniqueness at stop time, independently of this snapshot. */
+static int short_id(const struct session *s) {
+    int len=PREFIX;
+    for (int i=0;i<SLOTS;i++) {
+        const struct session *other=&sessions[i];
+        if (s==other || !active(other)) continue;
+        while (len<IDLEN && !memcmp(s->id,other->id,len)) len++;
+    }
+    return len;
+}
+
+static void list_sessions(int p,bool json) {
+    // valid_destination permits only a safe ASCII subset in host/user. The
+    // initial zeroed destination represents direct logins. Never expose text.
+    char buf[LIST_SIZE];
+    size_t len=(size_t)snprintf(buf,sizeof(buf),"%s",json?
+        "K{\"version\":1,\"sessions\":[" : "KID\tPID\tSTATE\tROWS\tCOLS\n");
+    bool first=true;
+    for (int i=0;i<SLOTS;i++) {
+        const struct session *s=&sessions[i];
+        if (!active(s)) continue;
+        struct winsize ws={0};
+        ioctl(s->fd,TIOCGWINSZ,&ws);
+        unsigned count=clients(i);
+        int n;
+        if (json) {
+            n=snprintf(buf+len,sizeof(buf)-len,
+                       "%s{\"id\":\"%.*s\",\"pid\":%ld,\"clients\":%u,\"rows\":%u,\"cols\":%u,"
+                       "\"host\":\"%s\",\"user\":\"%s\",\"port\":%d,\"last_activity\":%lld}",
+                       first?"":",",IDLEN,s->id,(long)s->pid,count,(unsigned)ws.ws_row,
+                       (unsigned)ws.ws_col,s->to.host,s->to.user,atoi(s->to.port),(long long)s->activity);
+        } else {
+            n=snprintf(buf+len,sizeof(buf)-len,"%.*s\t%ld\t%s\t%u\t%u\n",
+                       short_id(s),s->id,(long)s->pid,count?"attached":"detached",
+                       (unsigned)ws.ws_row,(unsigned)ws.ws_col);
+        }
+        if (n<0 || (size_t)n>=sizeof(buf)-len) { reply(p,'E'); return; }
+        len+=(size_t)n;
+        first=false;
+    }
+    if (json) {
+        if (sizeof(buf)-len<3) { reply(p,'E'); return; }
+        memcpy(buf+len,"]}\n",3); len+=3;
+    }
+    send(peers[p].fd,buf,len,MSG_NOSIGNAL);
+    detach(p);
+}
+
+static void stop_session(int p,const char *prefix,size_t len) {
+    if (!valid_prefix(prefix,len)) { reply(p,'E'); return; }
+    struct session *match=NULL;
+    for (int i=0;i<SLOTS;i++) {
+        struct session *s=&sessions[i];
+        if (!active(s) || memcmp(prefix,s->id,len)) continue;
+        if (match) { reply(p,'M'); return; }
+        match=s;
+    }
+    if (!match) { reply(p,'N'); return; }
+    close_session(match);
+    reply(p,'K');
+}
+
+static void request(int p,const char *buf,ssize_t n) {
+    if (buf[0]=='U') { askpass_request(p,buf+1,n-1); return; }
+    if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V' || buf[0]=='Y' || buf[0]=='M')) {
+        reply(p,'K'); return;
+    }
+    if (n==1 && buf[0]=='I') { list_sessions(p,false); return; }
+    if (buf[0]=='Q' && (n==1 || (n==2 && buf[1]==1))) { list_sessions(p,true); return; }
+    if (buf[0]=='T') { stop_session(p,buf+1,n-1); return; }
+    if (n==1 && buf[0]=='X') {
+        for (int i=0;i<SLOTS;i++) {
+            forget(&tickets[i]);
+            if (active(&sessions[i])) close_session(&sessions[i]);
+        }
+        reply(p,'K'); return;
+    }
+    bool end=buf[0]=='E',resume=buf[0]=='R',jump=buf[0]=='J';
+    struct destination to;
+    size_t expected=1+IDLEN+(end ? 0 : sizeof(struct winsize))+(jump ? sizeof(to) : 0);
+    bool notify=!end && (size_t)n==expected+1 && buf[expected]==1;
+    if ((!end && !resume && !jump && buf[0]!='A') || (size_t)n!=expected+notify ||
+        !valid_prefix(buf+1,IDLEN)) { reply(p,'E'); return; }
+    struct winsize ws={0};
+    if (!end) {
+        memcpy(&ws,buf+1+IDLEN,sizeof(ws));
+        if (!ws.ws_row || !ws.ws_col) { reply(p,'E'); return; }
+    }
+    if (jump) {
+        memcpy(&to,buf+1+IDLEN+sizeof(ws),sizeof(to));
+        if (!valid_destination(&to)) { reply(p,'E'); return; }
+    }
+    int match=-1,free_slot=-1;
+    for (int i=0;i<SLOTS;i++) {
+        if (!sessions[i].pid) free_slot=i;
+        else if (!memcmp(sessions[i].id,buf+1,IDLEN)) match=i;
+    }
+    if (end) {
+        forget(lookup_ticket(buf+1));
+        if (match>=0 && sessions[match].fd>=0) close_session(&sessions[match]);
+        reply(p,'K'); return;
+    }
+    if (resume && (match<0 || !active(&sessions[match]) || sessions[match].exited)) {
+        reply(p,'N'); return;
+    }
+    // Reserve connection slots for status, list, end and stop commands.
+    unsigned total=0;
+    for (int i=0;i<PEERS;i++) if (peers[i].slot>=0) total++;
+    if (total>=PEERS-4) { reply(p,'L'); return; }
+    bool existing=match>=0;
+    if (existing) {
+        struct session *s=&sessions[match];
+        /* R explicitly shares a session. Keep the old A/J guard against
+         * accidental collisions and changing the target of an existing ID. */
+        if (jump || (s->to.host[0] && !resume) || s->fd<0 || s->exited) {
+            reply(p,'B'); return;
+        }
+        for (int i=0;i<PEERS;i++) if (peers[i].slot==match) {
+            char byte;
+            if (!recv(peers[i].fd,&byte,1,MSG_PEEK|MSG_DONTWAIT)) detach(i);
+        }
+        unsigned count=clients(match);
+        if (count && !resume) { reply(p,'B'); return; }
+        if (count>=MAX_CLIENTS) { reply(p,'L'); return; }
+        // Only a lone reattachment resizes. Joining a live session starts
+        // as a preview until this peer actually sends input.
+        if (!count) resize_session(s,&ws,true);
+    } else {
+        match=free_slot;
+        if (match<0) { reply(p,'L'); return; }
+        if (!start_session(&sessions[match],buf+1,&ws,jump?&to:NULL)) { reply(p,'E'); return; }
+    }
+    peers[p].slot=match;
+    peers[p].size=ws;
+    peers[p].viewport=notify;
+    struct session *s=&sessions[match];
+    if (s->owner<0) {
+        s->owner=p;
+        peers[p].focus=++focus;
+        s->activity=time(NULL);
+    }
+    if (existing) replay(s,p,false);
+    else viewport(s,p);
+    reply(p,'K');
+}
