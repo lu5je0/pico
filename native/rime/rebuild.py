@@ -18,6 +18,8 @@ SOURCES = [
     # checkout path, GitHub repository, immutable commit, SHA-256 of the GitHub source archive
     ("librime", "rime/librime", "56737cd29a4d393a104a2098ece3697aa2810465",
      "813aebfdf043fb09f703fefb9fd03b36907c49b42dcb7124d020c165186f276a"),
+    ("librime-octagram", "lotem/librime-octagram", "bd12863f45fbbd5c7db06d5ec8be8987b10253bf",
+     "b76d1d01375dffea9ef3052f092eaffe6c67b3e802510cf5ceb4c184b30c311d"),
     ("snappy", "google/snappy", "9c28114a38866f6deeaa826db918293bc28ae410",
      "4371172392f382befcad0faccbf302ea9601b7a787db49f1c0744431feff3224"),
     ("librime/deps/leveldb", "google/leveldb", "bb74ef739973a70ca9f0d90788a1da89b788c0ad",
@@ -43,6 +45,23 @@ def fetch(item):
     return archive
 
 
+def configure_octagram(source):
+    # A non-null grammar switches Rime's Poet to beam search and changes its
+    # scoring, even if the optional database is missing. Leave vanilla Rime
+    # in charge until a translator can actually open the downloaded model.
+    path = source / "librime-octagram/src/octagram.cc"
+    text = path.read_text()
+    original = "  return new Octagram(config, this);"
+    if text.count(original) != 1:
+        raise RuntimeError("Octagram factory changed. Recheck the optional-model patch.")
+    path.write_text(text.replace(original, """  // PawSSH, 2026-12-27: preserve standard Rime scoring without a model.
+  string language;
+  if (!config || !config->GetString("grammar/language", &language) ||
+      language.empty() || !GetDb(language))
+    return nullptr;
+  return new Octagram(config, this);"""))
+
+
 def build(abi):
     out = work / abi
     subprocess.run([
@@ -54,7 +73,14 @@ def build(abi):
     subprocess.run(["cmake", "--build", out, "--parallel", str(args.jobs), "--target", "rime"],
                    check=True)
     lib = out / "librime.so"
-    elf = subprocess.check_output(["readelf", "-W", "-l", "-s", "-d", lib], text=True)
+    elf = subprocess.check_output(["readelf", "-W", "-h", "-l", "-s", "-d", lib], text=True,
+                                  env={**os.environ, "LC_ALL": "C"})
+    machine = {"arm64-v8a": "AArch64", "x86_64": "Advanced Micro Devices X86-64"}[abi]
+    if not re.search(r"Machine:\s+" + re.escape(machine) + "$", elf, re.M):
+        raise RuntimeError(f"{abi}: wrong ELF architecture")
+    binary = lib.read_bytes()
+    if not all(key + b"\0" in binary for key in (b"octagram", b"grammar/language", b"gram_db")):
+        raise RuntimeError(f"{abi}: missing Octagram module or model loader")
     loads = [line.split()[-1] for line in elf.splitlines() if line.lstrip().startswith("LOAD ")]
     if not loads or any(int(align, 16) < 16384 for align in loads):
         raise RuntimeError(f"{abi}: LOAD segment not aligned to 16 KiB")
@@ -94,6 +120,7 @@ if __name__ == "__main__":
             (work / name).replace(target)
         if (HERE / "include/rime_api.h").read_bytes() != (source / "librime/src/rime_api.h").read_bytes():
             raise RuntimeError("The checked-in C API header differs from the pinned sources")
+        configure_octagram(source)
         for path in ("CMakeLists.txt", "exports.map"):
             shutil.copyfile(HERE / path, source / path)
         binaries = [build(abi) for abi in ABIS]

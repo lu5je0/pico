@@ -45,6 +45,8 @@ int main(int argc, char **argv) {
     api->set_option(id, "ascii_mode", False);
     const char *cases[][2] = {
         {"nihao", "你好"}, {"nh", "你好"}, {"xi'an", "西安"},
+        {"nihoa", "你好"}, {"nihso", "你好"}, {"nihap", "你好"},
+        {"wanxiamgpinyin", "万象拼音"},
         {"zhongwen", "中文"}, {"nihaoshijie", "你好世界"}, {"wanxiangpinyin", "万象拼音"},
         {"zongguo", "中国"}, {"cufa", "出发"}, {"sijie", "世界"},
         {"wanang", "晚安"}, {"shenyin", "声音"}, {"pingyin", "拼音"},

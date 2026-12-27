@@ -164,18 +164,18 @@ public final class KeyboardView extends FrameLayout {
 
     private void buildRows() {
         Key esc = fn("Esc","ESC");
-        Key tab = fn("Tab","TAB");
+        Key prefix = fn("Ctrl+B","^B").style(1,14);
         Key ctrl = fn("Ctrl","CTRL");
         Key alt = fn("Alt","ALT");
         Key left = fn("ArrowLeft", ""), right = fn("ArrowRight", "");
-        Key[] shortcuts = {fn("Ctrl+B","^B").style(1.12f,14),
+        Key[] shortcuts = {fn("Tab","TAB").style(1.12f,13),
                 new Key("/"),new Key("-"),new Key("["),new Key("]"),new Key("{"),new Key("}"),
                 new Key(":"),new Key("|")};
         for(int i=1;i<shortcuts.length;i++)shortcuts[i].style(1,17);
         Key[] bottomLetters=symbols?chars("'\";(){}", "", true):chars("zxcvbnm", "@.#`?!|", true);
         if(ime&&!symbols)bottomLetters[0]=fn("Separator","'词").style(1.44f,16);
         rows = new Key[][]{
-                {esc, tab, ctrl, alt, left, fn("ArrowDown",""), fn("ArrowUp",""), right},
+                {esc, prefix, ctrl, alt, left, fn("ArrowDown",""), fn("ArrowUp",""), right},
                 shortcuts,
                 symbols ? chars(DIGITS, PUNCT, false) : chars("qwertyuiop", DIGITS, false),
                 symbols ? chars("~`_+=|\\<>?", "", false) : chars("asdfghjkl", "-/:;()~'\"", false),
@@ -369,10 +369,13 @@ public final class KeyboardView extends FrameLayout {
         }
 
         void move(float newX, float newY) {
-            if (swiped || alt.isEmpty()) return;
+            if (alt.isEmpty()) return;
             float dy = y - newY;
-            if (dy >= Math.max(10 * density, key.rect.height() * .32f) && dy >= Math.abs(x - newX) * .7f) {
-                swiped = true;
+            // Require a deliberate upward gesture. Pulling back before release cancels it.
+            float threshold = Math.max(20 * density, key.rect.height() * .56f);
+            boolean up = dy >= threshold * (swiped ? .8f : 1f) && dy >= Math.abs(x - newX) * 1.25f;
+            if (swiped != up) {
+                swiped = up;
                 invalidate();
             }
         }

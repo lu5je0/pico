@@ -18,9 +18,11 @@ final class RimeEngine {
         return thread;
     });
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final String DATA = "wanxiang-b53aec10109d";
+    private static final String DATA = "wanxiang-2132f8b71e29";
     private static boolean initialized;
     private static native String initNative(String sharedDir, String userDir, String schema);
+    private static native void reloadNative();
+    private static native boolean modelLoadedNative();
     private static native long openNative();
     private static native void closeNative(long session);
     private static native String[] inputNative(long session, int key, int index);
@@ -69,6 +71,15 @@ final class RimeEngine {
         String error = initNative(directory.getPath(), user.getPath(), "wanxiang");
         if (error != null) throw new IOException(error);
         initialized = true;
+        // Only remove superseded application dictionaries, never the user profile.
+        File[] old=root.listFiles(f->!f.equals(directory)&&f.getName().matches("wanxiang-[0-9a-f]{12}"));
+        if(old!=null)for(File dir:old){
+            File build=new File(dir,"build");
+            File[] files=build.listFiles();
+            if(files!=null)for(File file:files)file.delete();
+            build.delete();
+            dir.delete();
+        }
     }
 
     private final Context context;
@@ -76,7 +87,6 @@ final class RimeEngine {
     private volatile int epoch;
     private long session;   // native state belongs only to WORKER
     private String[] last;
-    private boolean loading;
     private String preedit = "";
     private String[] words = new String[0];
 
@@ -84,18 +94,16 @@ final class RimeEngine {
         this.context = context.getApplicationContext();
         this.events = events;
     }
-    String preedit() { return loading ? "正在加载万象拼音…" : preedit; }
+    String preedit() { return preedit; }
     boolean composing() { return !preedit.isEmpty(); }
     String[] candidates() { return words; }
 
     void start() {
-        loading = true;
         submit(null, false, false, false, -1, null);
     }
 
     void stop() {
         epoch++;
-        loading = false;
         preedit = "";
         words = new String[0];
         WORKER.execute(() -> {
@@ -162,7 +170,6 @@ final class RimeEngine {
                 boolean passthrough=direct;
                 MAIN.post(() -> {
                     if (epoch!=ticket) return;
-                    loading=false;
                     preedit=shown;
                     words=next;
                     events.changed();

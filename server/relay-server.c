@@ -1,10 +1,12 @@
 /* Relay SSH PTY host, Linux only. SOCK_SEQPACKET frames consist of a command
- * byte, a 32-byte lowercase hex session id for A/R/E, and native winsize for A/R/W.
+ * byte, a 32-byte lowercase hex session id for A/R/E/J, and native winsize for A/R/J/W.
  * R resumes an existing session only. A creates a session if absent.
+ * J appends a fixed-size destination and only creates new SSH sessions.
  * After 'K' the server sends terminal output; client packets are D+bytes or W.
  * I lists sessions, T+prefix stops a unique match, X stops all sessions.
  * The server does not execute command strings supplied over the socket. */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -46,6 +48,43 @@ static bool valid_prefix(const char *id,size_t len) {
     for (size_t i=0;i<len;i++)
         if (!((id[i]>='0' && id[i]<='9') || (id[i]>='a' && id[i]<='f'))) return false;
     return true;
+}
+/* Only these three public fields follow the winsize in a J request.
+ * No remote command, environment, key material or password is accepted. */
+struct destination { char host[256], port[6], user[256]; };
+static bool valid_name(const char *value,size_t capacity,bool host) {
+    if (!*value || *value=='-') return false;
+    for (size_t i=0;i<capacity;i++) {
+        unsigned char c=value[i];
+        if (!c) return true;
+        if ((c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') ||
+            c=='.' || c=='_' || c=='-' || (host && c==':')) continue;
+        return false;
+    }
+    return false;
+}
+static bool valid_destination(const struct destination *to) {
+    if (!valid_name(to->host,sizeof(to->host),true) ||
+        !valid_name(to->user,sizeof(to->user),false)) return false;
+    unsigned port=0;
+    for (size_t i=0;i<sizeof(to->port);i++) {
+        char c=to->port[i];
+        if (!c) return port>0 && port<=65535;
+        if (c<'0' || c>'9') return false;
+        port=port*10+(unsigned)(c-'0');
+    }
+    return false;
+}
+static bool destination_args(struct destination *to,const char *host,const char *port,const char *user) {
+    size_t h=strlen(host),p=strlen(port),u=strlen(user);
+    bool bracketed=h>=2 && host[0]=='[' && host[h-1]==']';
+    if (bracketed) { host++; h-=2; }
+    if (h>=sizeof(to->host) || p>=sizeof(to->port) || u>=sizeof(to->user)) return false;
+    memcpy(to->host,host,h); to->host[h]=0;
+    memcpy(to->port,port,p+1);
+    memcpy(to->user,user,u+1);
+    struct in6_addr ip;
+    return valid_destination(to) && (!bracketed || inet_pton(AF_INET6,to->host,&ip)==1);
 }
 static bool same_user(int fd) {
     struct ucred cr;
@@ -159,7 +198,7 @@ struct session {
     char id[IDLEN];
     pid_t pid;
     int fd, peer;
-    bool exited;
+    bool exited, jump;
     long long terminate;
     struct history history;
     unsigned char out[KEEP+LINE], in[BLOCK];
@@ -207,7 +246,7 @@ static void reap(void) {
         }
     }
 }
-static void exec_shell(void) {
+static void exec_child(struct destination *to) {
     const char *shell=getenv("SHELL"), *home=getenv("HOME");
     struct passwd pw,*found=NULL;
     char storage[16384],arg[256];
@@ -215,10 +254,7 @@ static void exec_shell(void) {
         if (!shell || *shell!='/') shell=pw.pw_shell;
         if (!home || *home!='/') home=pw.pw_dir;
     }
-    if (!shell || *shell!='/' || access(shell,X_OK)) shell="/bin/sh";
     if (home && *home=='/') { if (chdir(home)) _exit(126); }
-    if (setenv("SHELL",shell,1)) _exit(126);
-    shell=getenv("SHELL");
     const char *tty=ttyname(0);
     if (tty) setenv("SSH_TTY",tty,1);
     /* The daemon's private socket mask is not a shell preference. */
@@ -227,18 +263,32 @@ static void exec_shell(void) {
     setenv("COLORTERM","truecolor",1);
     unsetenv("LISTEN_PID"); unsetenv("LISTEN_FDS"); unsetenv("NOTIFY_SOCKET");
     on(SIGPIPE,SIG_DFL); on(SIGINT,SIG_DFL); on(SIGTERM,SIG_DFL); on(SIGHUP,SIG_DFL);
+    if (to) {
+        char *args[]={"ssh","-tt","-oStrictHostKeyChecking=ask","-oForwardAgent=no",
+                      "-oClearAllForwardings=yes","-oServerAliveInterval=30",
+                      "-p",to->port,"-l",to->user,"--",to->host,NULL};
+        /* Only use identities on the gateway and prompt on the persistent PTY. */
+        unsetenv("SSH_AUTH_SOCK");
+        setenv("SSH_ASKPASS_REQUIRE","never",1);
+        execvp(args[0],args);
+        perror("Relay SSH: unable to start ssh on the gateway");
+        _exit(127);
+    }
+    if (!shell || *shell!='/' || access(shell,X_OK)) shell="/bin/sh";
+    if (setenv("SHELL",shell,1)) _exit(126);
+    shell=getenv("SHELL");
     snprintf(arg,sizeof(arg),"-%s",strrchr(shell,'/')+1);
     execl(shell,arg,(char*)NULL);
     _exit(127);
 }
-static bool start_session(struct session *s,const char *id,struct winsize *ws) {
+static bool start_session(struct session *s,const char *id,struct winsize *ws,struct destination *to) {
     int master;
     pid_t pid=forkpty(&master,NULL,NULL,ws);
-    if (!pid) exec_shell();
+    if (!pid) exec_child(to);
     if (pid<0) return false;
     memset(s,0,sizeof(*s));
     memcpy(s->id,id,IDLEN);
-    s->pid=pid; s->fd=master; s->peer=-1;
+    s->pid=pid; s->fd=master; s->peer=-1; s->jump=to!=NULL;
     if (fcntl(master,F_SETFD,FD_CLOEXEC) || fcntl(master,F_SETFL,O_NONBLOCK)) {
         close_session(s); return false;
     }
@@ -309,11 +359,17 @@ static void request(int p,const char *buf,ssize_t n) {
         for (int i=0;i<SLOTS;i++) if (active(&sessions[i])) close_session(&sessions[i]);
         reply(p,'K'); return;
     }
-    bool end=buf[0]=='E',resume=buf[0]=='R';
-    if ((end ? n!=1+IDLEN : (!resume && buf[0]!='A') || n!=(ssize_t)(1+IDLEN+sizeof(struct winsize))) ||
+    bool end=buf[0]=='E',resume=buf[0]=='R',jump=buf[0]=='J';
+    struct destination to;
+    size_t expected=1+IDLEN+(end ? 0 : sizeof(struct winsize))+(jump ? sizeof(to) : 0);
+    if ((!end && !resume && !jump && buf[0]!='A') || (size_t)n!=expected ||
         !valid_prefix(buf+1,IDLEN)) { reply(p,'E'); return; }
     struct winsize ws={0};
     if (!end) memcpy(&ws,buf+1+IDLEN,sizeof(ws));
+    if (jump) {
+        memcpy(&to,buf+1+IDLEN+sizeof(ws),sizeof(to));
+        if (!valid_destination(&to)) { reply(p,'E'); return; }
+    }
     int match=-1,free_slot=-1;
     for (int i=0;i<SLOTS;i++) {
         if (!sessions[i].pid) free_slot=i;
@@ -328,6 +384,9 @@ static void request(int p,const char *buf,ssize_t n) {
     }
     if (match>=0) {
         struct session *s=&sessions[match];
+        /* Never turn a jump into a local shell, or silently change its target.
+         * Only R may resume an existing jump, without resending its destination. */
+        if (jump || (s->jump && !resume)) { reply(p,'B'); return; }
         /* A just-disconnected peer may still have a pending POLLHUP in this round. */
         if (s->peer>=0) {
             char byte;
@@ -339,7 +398,7 @@ static void request(int p,const char *buf,ssize_t n) {
     } else {
         match=free_slot;
         if (match<0) { reply(p,'L'); return; }
-        if (!start_session(&sessions[match],buf+1,&ws)) { reply(p,'E'); return; }
+        if (!start_session(&sessions[match],buf+1,&ws,jump?&to:NULL)) { reply(p,'E'); return; }
     }
     peers[p].slot=match;
     sessions[match].peer=p;
@@ -475,17 +534,17 @@ static int proxy(int sock) {
         } else if (fds[0].revents) return DETACHED;
     }
 }
-static int client(char op,const char *id) {
+static int client(char op,const char *id,const struct destination *to) {
     int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
     struct timeval limit={.tv_sec=1};
     if (fd<0 || setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&limit,sizeof(limit)) ||
         setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&limit,sizeof(limit)) ||
         connect(fd,(void*)&addr,sizeof(addr)) || !same_user(fd)) return 1;
-    char command[1+IDLEN+sizeof(struct winsize)]={op}, response[LIST_SIZE];
+    char command[1+IDLEN+sizeof(struct winsize)+sizeof(*to)]={op}, response[LIST_SIZE];
     size_t len=1;
     if (id) { size_t size=strlen(id); memcpy(command+1,id,size); len+=size; }
     struct termios cooked,raw;
-    bool terminal=op=='A' || op=='R';
+    bool terminal=op=='A' || op=='R' || op=='J';
     if (terminal) {
         on(SIGINT,stop); on(SIGTERM,stop); on(SIGHUP,stop); on(SIGWINCH,winch);
         if (tcgetattr(0,&cooked) || !get_size(command+len)) return 1;
@@ -493,6 +552,7 @@ static int client(char op,const char *id) {
         if (tcsetattr(0,TCSANOW,&raw)) return 1;
         len+=sizeof(struct winsize);
     }
+    if (op=='J') { memcpy(command+len,to,sizeof(*to)); len+=sizeof(*to); }
     int result=1;
     if (send(fd,command,len,MSG_NOSIGNAL)==(ssize_t)len) {
         ssize_t n=recv(fd,response,sizeof(response),MSG_TRUNC);
@@ -507,7 +567,9 @@ static int client(char op,const char *id) {
         else if (n==1 && response[0]=='M') fputs("Ambiguous session prefix. Use a longer ID.\n",stderr);
         else if (n==1 && response[0]=='N') {
             fputs("No matching session.\r\n",stderr); result=4;
-        } else if (n==1 && response[0]=='E' && (op=='I' || op=='T' || op=='X' || op=='R'))
+        } else if (n==1 && response[0]=='E' && op=='J')
+            fputs("Relay SSH: jump rejected. After upgrading the gateway, restart relay-ssh.service to enable jump.\r\n",stderr);
+        else if (n==1 && response[0]=='E' && (op=='I' || op=='T' || op=='X' || op=='R'))
             fputs("Command unsupported by the running server. An update takes effect at its next start.\r\n",stderr);
     }
     if (terminal) tcsetattr(0,TCSANOW,&cooked);
@@ -518,15 +580,21 @@ static void usage(FILE *out) {
     fputs("Relay SSH managed file: relay-server v1\n"
           "Usage: relay-server list | ls\n"
           "       relay-server stop PREFIX | stop --all  (keep the service running)\n"
+          "       relay-server jump ID HOST PORT USER  (start SSH on this gateway; resume with resume ID)\n"
           "       relay-server attach ID | resume ID | end ID | serve | status | version\n"
           "ID is 32 lowercase hex digits. PREFIX is a unique 8-32 digit prefix.\n",out);
 }
 int main(int argc,char **argv) {
-    if (argc==2 && !strcmp(argv[1],"version")) { puts("relay-server 1.1.0"); return 0; }
+    if (argc==2 && !strcmp(argv[1],"version")) { puts("relay-server 1.2.0"); return 0; }
     if (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) { usage(stdout); return 0; }
     bool serving=argc==2 && !strcmp(argv[1],"serve");
     char op=0;
     const char *id=NULL;
+    struct destination to={0};
+    if (argc==6 && !strcmp(argv[1],"jump") && strlen(argv[2])==IDLEN &&
+        valid_prefix(argv[2],IDLEN) && destination_args(&to,argv[3],argv[4],argv[5])) {
+        op='J'; id=argv[2];
+    }
     if (argc==2 && !strcmp(argv[1],"status")) op='S';
     if (argc==2 && (!strcmp(argv[1],"list") || !strcmp(argv[1],"ls"))) op='I';
     if (argc==3) {
@@ -546,7 +614,7 @@ int main(int argc,char **argv) {
         if (op=='I' || op=='T' || op=='X') fputs("Relay Server unavailable for this user.\n",stderr);
         return 1;
     }
-    int rc=serving?serve():client(op,id);
+    int rc=serving?serve():client(op,id,&to);
     close(lock);
     return rc;
 }

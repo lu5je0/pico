@@ -165,16 +165,6 @@ final class NativePrompts {
         }finally{if(privateKey!=null)Arrays.fill(privateKey,(byte)0);}
     }
 
-    boolean relay(String address) throws Exception {
-        Boolean yes=ask(reply->dialog=new AlertDialog.Builder(screen)
-                .setTitle("启用持久会话？")
-                .setMessage("PawSSH 将通过 SSH 向 "+address+" 上传 Relay Server，安装到 ~/.local/bin/relay-server，并启用当前用户的 relay-ssh.service。\n\n断线后保留远端 Shell。不使用 sudo，也不开放网络端口。")
-                .setPositiveButton("安装并连接",(d,w)->reply.complete(true))
-                .setNegativeButton("普通 SSH",(d,w)->reply.complete(false))
-                .setOnCancelListener(d->reply.complete(false)).show());
-        return Boolean.TRUE.equals(yes);
-    }
-
     boolean verify(String host,int port,String algorithm,byte[] key) throws Exception {
         String endpoint="["+host.toLowerCase(Locale.ROOT)+"]:"+port;
         String fingerprint="SHA256:"+Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(key),

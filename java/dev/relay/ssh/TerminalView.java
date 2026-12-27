@@ -24,6 +24,7 @@ final class TerminalView extends View {
     private final Vt vt=new Vt();
     private final KittyGraphics images=new KittyGraphics();
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG);
+    private final Paint preeditInk=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG);
     private final Paint bg=new Paint();
     private final Typeface mono;
     private final ScaleGestureDetector scale;
@@ -125,6 +126,9 @@ final class TerminalView extends View {
     private void metrics(){
         ink.setTypeface(mono);ink.setFakeBoldText(false);ink.setFontFeatureSettings("'liga' 0, 'calt' 0");
         ink.setTextSize(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP,font,getResources().getDisplayMetrics()));
+        preeditInk.setTypeface(mono);
+        preeditInk.setColor(Ui.BLACK);
+        preeditInk.setTextSize(ink.getTextSize()*Math.min(1f,Math.max(.87f,7f/font)));
         advance=Math.max(1f,ink.measureText("M"));
         Paint.FontMetricsInt fm=ink.getFontMetricsInt();
         minRowHeight=Math.max(1,Math.max(fm.descent-fm.ascent,Math.round(ink.getTextSize()*1.39f)));
@@ -228,7 +232,7 @@ final class TerminalView extends View {
         images.draw(canvas,1,l,rowY[0],cellWidth,cellHeight);
         for(int y=0;y<rows;y++){
             int top=rowY[y],bottom=rowY[y+1],base=baseline(y);
-            if(y==cy&&cx>=0){
+            if(y==cy&&cx>=0&&composing.isEmpty()){
                 float x=l+cx*cellWidth;
                 bg.setColor(0xffecdbb2);
                 canvas.drawRect(x,shape==2?Math.max(top,bottom-dp(2)):top,x+(shape==1?dp(2):cellWidth),bottom,bg);
@@ -246,10 +250,13 @@ final class TerminalView extends View {
         }
         images.draw(canvas,2,l,rowY[0],cellWidth,cellHeight);
         if(!composing.isEmpty()&&cx>=0&&cy>=0&&cy<rows){
-            ink.setColor(Ui.BLACK);ink.setFakeBoldText(false);ink.setTextSkewX(0);
-            ink.setUnderlineText(false);ink.setStrikeThruText(false);bg.setColor(0xffebdcb2);
-            float w=ink.measureText(composing),x=Math.max(l,Math.min(l+cx*cellWidth,getWidth()-l-w));
-            canvas.drawRect(x,rowY[cy],x+w,rowY[cy+1],bg);canvas.drawText(composing,x,baseline(cy),ink);
+            float pad=dp(1),w=preeditInk.measureText(composing)+2*pad;
+            float x=Math.max(l,Math.min(l+cx*cellWidth,getWidth()-l-w));
+            float center=(rowY[cy]+rowY[cy+1])*.5f;
+            float half=(rowY[cy+1]-rowY[cy])*.4f;
+            bg.setColor(0xffebdcb2);
+            canvas.drawRect(x,center-half,x+w,center+half,bg);
+            canvas.drawText(composing,x+pad,center-(preeditInk.ascent()+preeditInk.descent())*.5f,preeditInk);
         }
         canvas.restore();
     }

@@ -30,11 +30,11 @@ def wait_for(predicate, timeout=4):
 
 
 class Terminal:
-    def __init__(self, env, session=SESSION, geometry=(24, 80, 960, 480), op='attach'):
+    def __init__(self, env, session=SESSION, geometry=(24, 80, 960, 480), op='attach', args=()):
         self.master, self.slave = os.openpty()
         self.set_size(geometry)
         self.cooked = termios.tcgetattr(self.slave)
-        self.p = subprocess.Popen([SERVER, op, session], stdin=self.slave,
+        self.p = subprocess.Popen([SERVER, op, session, *args], stdin=self.slave,
                                   stdout=self.slave, stderr=self.slave, env=env,
                                   start_new_session=True)
 
@@ -107,10 +107,10 @@ class RelayTests(unittest.TestCase):
         self.p.wait(timeout=4)
 
     def test_host_isolation(self):
-        self.assertEqual(self.command('version').stdout, b'relay-server 1.1.0\n')
+        self.assertEqual(self.command('version').stdout, b'relay-server 1.2.0\n')
         help_text=self.command('--help')
         self.assertEqual(help_text.returncode,0)
-        for token in (b'list',b'stop --all',b'resume'):
+        for token in (b'list',b'stop --all',b'resume',b'jump ID HOST PORT USER'):
             self.assertIn(token,help_text.stdout)
         self.assertNotEqual(self.command('status').returncode, 0)
         for sid in ('', 'a'*31, 'f'*33, 'A'*32, '../server', 'f'*30+';s'):
@@ -152,6 +152,121 @@ class RelayTests(unittest.TestCase):
             self.assertIn(state,('attached','detached'))
             rows[sid]=(int(pid),state,int(height),int(width))
         return rows
+
+    def test_jump_rejects_malformed_fields(self):
+        self.start()
+        fields = (('server:bad@host', '22', 'dev'), ('-oFoo', '22', 'dev'),
+                  ('[::1', '22', 'dev'), ('[host]', '22', 'dev'),
+                  ('hostname;exit', '22', 'dev'), ('host name', '22', 'dev'),
+                  ('host', '22', ''), ('host', '22', '-oFoo'),
+                  ('host', '22', 'dev:foo'), ('host', '22', '用户'),
+                  ('host', '22', 'x'*256), ('h'*256, '22', 'dev'))
+        for args in fields:
+            self.assertEqual(self.command('jump', SESSION, *args).returncode, 64, args)
+        for port in ('', '-1', '0', '65536', '2.3', ' 22', '22x', '+22', '0x16'):
+            self.assertEqual(self.command('jump', SESSION, 'host', port, 'dev').returncode, 64)
+        self.assertEqual(self.command('jump', SESSION[:8], 'host', '22', 'dev').returncode, 64)
+        self.assertEqual(self.command('jump', SESSION, 'host', '22', 'dev', 'extra').returncode, 64)
+        # The server must reject malformed data even if a client skips CLI validation.
+        base = b'J'+SESSION.encode()+struct.pack('HHHH',24,80,960,480)
+        for tail in (b'',struct.pack('256s6s256s', b'h'*256, b'22', b'ali'),
+                     struct.pack('256s6s256s', b'host', b'0', b'ali'),
+                     struct.pack('256s6s256s', b'host', b'22', b'-invalid')):
+            with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as s:
+                s.settimeout(1)
+                s.connect(str(self.sock))
+                s.sendall(base+tail)
+                self.assertEqual(s.recv(1),b'E')
+        self.assertEqual(self.sessions(),{})
+
+    def test_jump_persistent_ssh(self):
+        # The fake gateway client reports argv and terminal state; it makes no network connection.
+        ssh = self.base/'ssh'
+        ssh.write_text('''#!/usr/bin/env python3
+import os,signal,sys,termios,tty
+assert 'SSH_AUTH_SOCK' not in os.environ
+assert os.environ['SSH_ASKPASS_REQUIRE']=='never'
+assert all(os.isatty(i) for i in (0,1,2))
+print('ARGV='+'|'.join(sys.argv[1:]),flush=True)
+def size(*args):
+    cols, rows=os.get_terminal_size()
+    print('GEOMETRY',rows,cols,flush=True)
+signal.signal(signal.SIGWINCH,size)
+size()
+old=termios.tcgetattr(0)
+tty.setcbreak(0)
+print('Password: ',end='',flush=True)
+data=b''
+while not data.endswith(b'\\n'):
+    data+=os.read(0,1)
+termios.tcsetattr(0,termios.TCSANOW,old)
+print('LOGGED IN',os.getpid(),flush=True)
+while input()!='exit':
+    print('ALIVE',os.getpid(),flush=True)
+''')
+        ssh.chmod(0o700)
+        self.env.update(PATH=str(self.base)+':'+self.env['PATH'], SSH_AUTH_SOCK='unused')
+        self.start()
+        target=('[2001:db8::5]','2222','foo_bar-1.test')
+        term=Terminal(self.env,op='jump',args=target)
+        try:
+            out=term.until(b'Password: ')
+            self.assertIn(b'ARGV=-tt|-oStrictHostKeyChecking=ask|-oForwardAgent=no|'
+                          b'-oClearAllForwardings=yes|-oServerAliveInterval=30|-p|2222|-l|'
+                          b'foo_bar-1.test|--|2001:db8::5',out)
+            self.assertIn(b'GEOMETRY 24 80',out)
+            pid=self.sessions()[SESSION[:8]][0]
+            term.send(b'fixture-secret')
+            term.until(f'LOGGED IN {pid}'.encode())
+            term.set_size((31,90,960,512))
+            term.until(b'GEOMETRY 31 90')
+        finally:
+            term.detach()
+        wait_for(lambda: self.sessions()[SESSION[:8]][1]=='detached')
+        for op, args in (('jump',('other','22','dev')),('attach',())):
+            other=Terminal(self.env,op=op,args=args)
+            try:self.assertEqual(other.p.wait(timeout=2),2)
+            finally:other.detach()
+        term=Terminal(self.env,op='resume',geometry=(30,99,1000,510))
+        try:
+            out=term.until(b'GEOMETRY 30 99')
+            self.assertIn(f'LOGGED IN {pid}'.encode(),out)
+            self.assertNotIn(b'fixture-secret',out)
+            term.send(b'probe')
+            term.until(f'ALIVE {pid}'.encode())
+            self.assertEqual(self.command('end',SESSION).returncode,0)
+            self.assertEqual(term.p.wait(timeout=2),0)
+        finally:term.detach()
+        wait_for(lambda:not Path('/proc/'+str(pid)).exists())
+        self.assertEqual(self.sessions(),{})
+
+    def test_jump_never_falls_back_to_gateway_shell(self):
+        self.env['PATH']=str(self.base)
+        self.start()
+        term=Terminal(self.env,op='jump',args=('dev.local','65535','dev'))
+        try:
+            out=term.until(b'unable to start ssh on the gateway')
+            self.assertNotIn(b'READY>',out)
+            term.p.wait(timeout=2)
+        finally:term.detach()
+        self.assertEqual(self.sessions(),{})
+
+    def test_jump_legacy_server(self):
+        self.sock.parent.mkdir(mode=0o700)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as old:
+            old.bind(str(self.sock))
+            self.sock.chmod(0o600)
+            old.listen(1)
+            old.settimeout(2)
+            term=Terminal(self.env,op='jump',args=('127.0.0.1','1','dev'))
+            try:
+                conn,_=old.accept()
+                with conn:
+                    self.assertTrue(conn.recv(1024).startswith(b'J'+SESSION.encode()))
+                    conn.sendall(b'E')
+                    self.assertIn(b'restart relay-ssh.service',term.until(b'restart relay-ssh.service'))
+                    self.assertEqual(term.p.wait(timeout=2),1)
+            finally:term.detach()
 
     def test_stop_and_list(self):
         self.start()

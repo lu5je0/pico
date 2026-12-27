@@ -1,7 +1,7 @@
 /*
  * JNI adapter for the public librime C API. All calls run on RimeEngine's
- * single worker. The API and its modules live for the life of the process;
- * each terminal owns a separate session and composition.
+ * single worker. Each terminal owns a separate session and composition.
+ * Only reload the modules after all sessions have been destroyed.
  */
 #include <dlfcn.h>
 #include <jni.h>
@@ -35,6 +35,21 @@ static int is_directory(const char* path) {
     return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
 }
 
+static void initialize_engine(RimeApi* engine, int first) {
+    RIME_STRUCT(RimeTraits, traits);
+    traits.shared_data_dir = shared;
+    traits.user_data_dir = user;
+    traits.distribution_name = "Relay SSH";
+    traits.distribution_code_name = "relay";
+    traits.app_name = "rime.relay";
+    traits.log_dir = "";
+    traits.min_log_level = 3;
+    // The shipped build/ already contains the schema, prism and compiled tables.
+    // Running maintenance here would recompile the dictionary on the phone.
+    if (first) engine->setup(&traits);
+    engine->initialize(&traits);
+}
+
 JNIEXPORT jstring JNICALL JNI(initNative)(JNIEnv* env, jclass type,
         jstring shared_dir, jstring user_dir, jstring schema_id) {
     (void)type;
@@ -62,20 +77,43 @@ JNIEXPORT jstring JNICALL JNI(initNative)(JNIEnv* env, jclass type,
         dlclose(handle);
         return (*env)->NewStringUTF(env, "Unsupported librime C API");
     }
-    RIME_STRUCT(RimeTraits, traits);
-    traits.shared_data_dir = shared;
-    traits.user_data_dir = user;
-    traits.distribution_name = "Relay SSH";
-    traits.distribution_code_name = "relay";
-    traits.app_name = "rime.relay";
-    traits.log_dir = "";
-    traits.min_log_level = 3;
-    // The shipped build/ already contains the schema, prism and compiled tables.
-    // Running maintenance here would recompile the dictionary on the phone.
-    engine->setup(&traits);
-    engine->initialize(&traits);
+    initialize_engine(engine, 1);
     api = engine;
     return NULL;
+}
+
+JNIEXPORT void JNICALL JNI(reloadNative)(JNIEnv* env, jclass type) {
+    (void)env;
+    (void)type;
+    if (!api) return;
+    // Octagram caches the mapped file by language across input sessions.
+    api->finalize();
+    initialize_engine(api, 0);
+}
+
+JNIEXPORT jboolean JNICALL JNI(modelLoadedNative)(JNIEnv* env, jclass type) {
+    (void)env;
+    (void)type;
+    if (!api) return JNI_FALSE;
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (!maps) return JNI_FALSE;
+    char line[PATH_MAX + 256];
+    jboolean loaded = JNI_FALSE;
+    while (fgets(line, sizeof line, maps)) {
+        // Ignore stale mappings marked "(deleted)" after an atomic upgrade.
+        const char* name = strrchr(line, '/');
+        if (!name || strcmp(name + 1, "wanxiang-lts-zh-hans.gram\n")) continue;
+        unsigned long long start, end, offset, inode;
+        char perms[5];
+        if (sscanf(line, "%llx-%llx %4s %llx %*s %llu",
+                   &start, &end, perms, &offset, &inode) == 5 &&
+            end > start && !offset && inode && perms[0] == 'r' && perms[1] == '-') {
+            loaded = JNI_TRUE;
+            break;
+        }
+    }
+    fclose(maps);
+    return loaded;
 }
 
 JNIEXPORT jlong JNICALL JNI(openNative)(JNIEnv* env, jclass type) {

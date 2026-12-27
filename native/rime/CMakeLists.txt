@@ -27,8 +27,11 @@ file(COPY ${headers} DESTINATION "${CMAKE_BINARY_DIR}/include/opencc")
 set(RIME_DATA_DIR "rime-data")
 configure_file(librime/src/rime/build_config.h.in "${CMAKE_BINARY_DIR}/include/rime/build_config.h")
 file(GLOB core librime/src/*.cc librime/src/rime/*.cc librime/src/rime/*/*.cc)
-add_library(rime SHARED ${core})
-target_compile_definitions(rime PRIVATE BOOST_DLL_USE_STD_FS RIME_BUILD_SHARED_LIBS=1 RIME_VERSION="1.17.0" "RIME_EXTRA_MODULES=" YAML_CPP_STATIC_DEFINE Opencc_BUILT_AS_STATIC)
+# Link the four upstream Octagram sources directly, excluding its desktop
+# command-line tools. Rime's default module list consumes a Boost PP sequence.
+file(GLOB octagram librime-octagram/src/*.cc)
+add_library(rime SHARED ${core} ${octagram})
+target_compile_definitions(rime PRIVATE BOOST_DLL_USE_STD_FS RIME_BUILD_SHARED_LIBS=1 RIME_VERSION="1.17.0" "RIME_EXTRA_MODULES=(octagram)" YAML_CPP_STATIC_DEFINE Opencc_BUILT_AS_STATIC)
 target_include_directories(rime PRIVATE librime/include librime/src "${CMAKE_BINARY_DIR}/include" "${BOOST_HEADERS}")
 target_compile_options(rime PRIVATE -Wno-deprecated-declarations)
 target_link_libraries(rime PRIVATE leveldb marisa yaml-cpp libopencc dl log)

@@ -1,6 +1,8 @@
 package dev.relay.ssh;
 
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.LayerDrawable;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -10,6 +12,7 @@ import static dev.relay.ssh.Ui.*;
 
 /** The Chinese layout reuses the two shortcut rows, so QWERTY never jumps during composition. */
 final class CandidatePanel extends LinearLayout {
+    private static final int PINYIN_SP=12, CANDIDATE_SP=16;
     private static final String[] SYMBOLS={"，","。","？","！","、","：","；","…","「","」","（","）","《","》","“","”","—","·"};
     private final Ui ui;
     private final KeyHaptics haptics;
@@ -27,7 +30,7 @@ final class CandidatePanel extends LinearLayout {
         setClickable(true);
         setBackgroundColor(0xff1a1a19);
         LinearLayout first=ui.row();
-        composing=ui.name("",14,DIM);
+        composing=ui.name("",PINYIN_SP,DIM);
         composing.setEllipsize(TextUtils.TruncateAt.START);
         ui.pad(composing,9,0);
         ui.fill(first,composing);
@@ -48,7 +51,7 @@ final class CandidatePanel extends LinearLayout {
     boolean expanded(){return expanded;}
     void collapse(){if(expanded){expanded=false;render(false);}}
     void update(String text,String[] terms){
-        composing.setText(text.isEmpty()?"万象拼音":text);
+        composing.setText(text);
         boolean symbols=text.isEmpty()&&terms.length==0;
         String[] items=symbols?SYMBOLS:terms;
         if(Arrays.equals(items,words)&&symbols==punctuation&&!expanded)return;
@@ -62,7 +65,16 @@ final class CandidatePanel extends LinearLayout {
         if (barHeight==height)return;
         barHeight=height;
         getChildAt(0).getLayoutParams().height=Math.min(ui.dp(25),height/3);
-        composing.setTextSize(Math.min(14,Math.max(9,height/ui.getResources().getDisplayMetrics().density*.22f)));
+        composing.setTextSize(Math.min(PINYIN_SP,Math.max(9,height/ui.getResources().getDisplayMetrics().density*.19f)));
+    }
+    // Size the highlight independently of the full-height touch target.
+    private void highlight(TextView key){
+        LayerDrawable bg=new LayerDrawable(new Drawable[]{ui.rounded(0xff2d392b,8)});
+        int inset=ui.dp(3);
+        bg.setLayerInset(0,inset,0,inset,0);
+        bg.setLayerHeight(0,Math.max(ui.dp(36),key.getLineHeight()+ui.dp(8)));
+        bg.setLayerGravity(0,Gravity.FILL_HORIZONTAL|Gravity.CENTER_VERTICAL|Gravity.CLIP_VERTICAL);
+        key.setBackground(bg);
     }
     private void render(boolean animate){
         choices.removeAllViews();
@@ -88,7 +100,7 @@ final class CandidatePanel extends LinearLayout {
             String word=words[i];
             int index=i;
             boolean first=i==0&&!punctuation;
-            TextView key=ui.name(word,expanded?17:20,first?GREEN:FG);
+            TextView key=ui.name(word,punctuation?(expanded?17:20):CANDIDATE_SP,first?GREEN:FG);
             key.setMinWidth(ui.dp(43));
             key.setGravity(Gravity.CENTER);
             ui.pad(key,expanded?5:10,0);
@@ -99,7 +111,7 @@ final class CandidatePanel extends LinearLayout {
                 else listener.choose(index,word);
                 collapse();
             });
-            if(first)key.setBackground(ui.rounded(0xff2d392b,10));
+            if(first)highlight(key);
             if(expanded)ui.fill(row,key);else ui.add(row,key,-2,-1);
         }
         if(expanded&&count%cols!=0)for(int i=count%cols;i<cols;i++)ui.fill(row,new Space(ui));

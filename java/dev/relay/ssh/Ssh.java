@@ -36,11 +36,12 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** One transport per terminal tab. Both hops own separate sessions and identities. */
+/** One transport per tab. A persistent jump runs the inner SSH client on the gateway. */
 public final class Ssh implements AutoCloseable {
     public interface Remote { String exec(String command, byte[] input) throws Exception; }
     public interface Listener {
         default String prepareRelay(Remote remote) throws Exception { return null; }
+        default Host targetCredentials(Host endpoint) throws Exception { return endpoint; }
         default boolean resuming() { return false; }
         // Called before authentication. The owner must check its pin or request first-use approval.
         boolean verify(String host, int port, String algorithm, byte[] key);
@@ -112,16 +113,10 @@ public final class Ssh implements AutoCloseable {
         String reason = "连接已关闭";
         ScheduledFuture<?> keepalive = null;
         try {
-            if (endpoints[1] != null) login(endpoints[1], true);
-            stage = "目标服务器";
-            login(endpoints[0], false);
-            Arrays.fill(endpoints, null);
-            if (gateway != null) {
-                // A direct-tcpip channel has no socket timeout to trigger automatic keepalives.
-                keepalive = CLOCK.scheduleWithFixedDelay(() -> enqueue(() -> {
-                    if (destination.isConnected()) destination.sendKeepAliveMsg();
-                }), 30, 30, TimeUnit.SECONDS);
-            }
+            boolean via = endpoints[1] != null;
+            login(via ? endpoints[1] : endpoints[0], via);
+            // Probe, install, resume and end always use the first authenticated host.
+            // No Relay commands ever run on a target behind the gateway.
             stage = "持久会话";
             String sessionId = listener.prepareRelay(this::execute);
             if (closed.get()) return;
@@ -129,6 +124,24 @@ public final class Ssh implements AutoCloseable {
                 reason = "持久会话暂时无法恢复";
                 return;
             }
+            String attach = null;
+            if (sessionId != null) {
+                if (listener.resuming()) attach=relayCommand("resume", sessionId);
+                else if (via) {
+                    attach=jumpCommand(sessionId, endpoints[0]);
+                    if(attach==null){reason="跳板持久会话需要标准主机名和用户名";return;}
+                } else attach=relayCommand("attach",sessionId);
+            } else if (via) {
+                stage = "目标服务器";
+                Host auth=listener.targetCredentials(endpoints[0]);
+                if(auth==null||closed.get()){reason="已取消连接";return;}
+                login(auth, false);
+                // A direct-tcpip channel has no socket timeout to trigger automatic keepalives.
+                keepalive = CLOCK.scheduleWithFixedDelay(() -> enqueue(() -> {
+                    if (destination.isConnected()) destination.sendKeepAliveMsg();
+                }), 30, 30, TimeUnit.SECONDS);
+            }
+            Arrays.fill(endpoints, null);
             stage = "终端";
             Channel channel;
             int[] initial = size;
@@ -137,7 +150,7 @@ public final class Ssh implements AutoCloseable {
                 exec.setPty(true);
                 exec.setPtyType("xterm-256color", initial[0], initial[1], initial[2], initial[3]);
                 exec.setEnv("COLORTERM", "truecolor");
-                exec.setCommand(relayCommand(listener.resuming() ? "resume" : "attach",sessionId));
+                exec.setCommand(attach);
                 channel = exec;
             } else {
                 ChannelShell ordinary = (ChannelShell)destination.openChannel("shell");
@@ -189,6 +202,15 @@ public final class Ssh implements AutoCloseable {
         return "exec \"$HOME/.local/bin/relay-server\" "+verb+" "+id;
     }
 
+    private static String jumpCommand(String id,Host target){
+        // These arguments pass through the gateway's login shell. Only allow
+        // literal host/user tokens, never options, expansions or credentials.
+        if(!target.host.matches("[A-Za-z0-9._:][A-Za-z0-9._:-]{0,254}")
+                || !target.user.matches("[A-Za-z0-9._][A-Za-z0-9._-]{0,254}")
+                || target.port<1 || target.port>65535)return null;
+        return relayCommand("jump",id)+" "+target.host+" "+target.port+" "+target.user;
+    }
+
     // A server may send EOF just before the exit-status channel request.
     private int exitStatus(Channel channel) throws InterruptedException {
         for(int i=0;i<100 && channel.getExitStatus()<0 && !channel.isClosed()
@@ -197,7 +219,7 @@ public final class Ssh implements AutoCloseable {
     }
 
     // This bounded non-PTY channel carries only fixed commands and the bundled installer.
-    // It is never opened on the jump host.
+    // For ordinary direct-tcpip connections the probe precedes the inner login.
     private String execute(String command,byte[] input) throws Exception {
         Session session=destination;
         if(closed.get()||session==null||!session.isConnected())throw new IOException("SSH 已断开");
@@ -230,7 +252,7 @@ public final class Ssh implements AutoCloseable {
         JSch client = new JSch();
         Session session = client.getSession(host.user, host.host, host.port);
         if (firstHop) gateway = session;
-        else destination = session;
+        destination = session;
         session.setDaemonThread(true);
         session.setHostKeyRepository(new Pins(host.host, host.port));
         session.setConfig("StrictHostKeyChecking", "yes");
@@ -321,7 +343,7 @@ public final class Ssh implements AutoCloseable {
 
     private synchronized void disconnect() {
         try { if (destination != null) destination.disconnect(); }
-        finally { if (gateway != null) gateway.disconnect(); }
+        finally { if (gateway != null && gateway != destination) gateway.disconnect(); }
     }
 
     private static String describe(Throwable error) {

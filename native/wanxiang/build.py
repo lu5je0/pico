@@ -54,7 +54,7 @@ def prepare(archive, shared):
     })
     schema = base["schema"]
     schema.pop("dependencies")
-    schema.update(description="万象拼音全拼 · Relay SSH", version=VERSION)
+    schema.update(description="万象拼音全拼 · PawSSH", version=VERSION)
     # Only retain the upstream components for inline Chinese input. Keyboard
     # switching, candidate paging and terminal control keys belong to Android.
     engine = base["engine"]
@@ -66,11 +66,12 @@ def prepare(archive, shared):
     speller.update(alphabet=alphabet, initials=alphabet, algebra=algebra)
     translator = base["translator"]
     translator.update(spelling_hints=0, always_show_comments=False,
-                      enable_user_dict=False, enable_sentence=True)
+                      enable_user_dict=False, enable_sentence=True, enable_correction=True)
     translator.pop("comment_format", None)
     write_yaml(shared / "wanxiang.schema.yaml", {
         "schema": schema, "menu": menu, "switches": base["switches"][:3], "engine": engine,
         "translator": translator, "speller": speller, "punctuator": punctuation,
+        "grammar": base["grammar"],
         "editor": base["editor"], "navigator": base["navigator"],
     })
     for path in shared.rglob("*.yaml"):

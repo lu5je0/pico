@@ -47,18 +47,19 @@ final class RelayInstaller {
         return abi==null?null:new RelayInstaller(ctx.getApplicationContext(),abi);
     }
 
-    boolean prepare(Ssh.Remote channel,Consent consent) throws Exception {
+    boolean ready(Ssh.Remote channel) throws Exception {
         byte[] binary=asset("relay-server-"+arch);
         String probe=script("probe.sh").replace("__RELAY_SHA256__",hex(binary));
         String status=channel.exec("sh -s",probe.getBytes(StandardCharsets.UTF_8));
         if(status.equals("RELAY_READY"))return true;
-        if(!status.equals("RELAY_INSTALL")||!consent.allow())return false;
+        if(!status.equals("RELAY_INSTALL"))throw new IOException("无法确认服务状态");
+        return false;
+    }
+    void install(Ssh.Remote channel) throws Exception {
         String install=script("install.sh")
-                .replace("__RELAY_PROGRAM_B64__",Base64.encodeToString(binary,Base64.NO_WRAP))
+                .replace("__RELAY_PROGRAM_B64__",Base64.encodeToString(asset("relay-server-"+arch),Base64.NO_WRAP))
                 .replace("__RELAY_UNIT_B64__",Base64.encodeToString(asset("relay-ssh.service"),Base64.NO_WRAP));
         if(!channel.exec("sh -s",install.getBytes(StandardCharsets.UTF_8)).endsWith("RELAY_READY"))
             throw new IOException("用户服务未启动");
-        return true;
     }
-    interface Consent { boolean allow() throws Exception; }
 }

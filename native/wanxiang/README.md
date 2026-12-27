@@ -6,7 +6,7 @@ PawSSH 使用 amzxyz 及贡献者发布的 [万象拼音基础版 v18.4.2](https
 
 - 使用 `schema_id=wanxiang`，每页八个候选。沿用原版的全拼转写、简拼、拼写纠错、中文标点、字词读音和词频。保留 Rime 的 `script_translator` 用于词语和整句，包含手动拼音分隔符 `'`。
 - 参照 `ime/rime/rime_ice.custom.yaml` 和 `ime/fcitx5/wetypex.json`，在全拼生成无调音节后增加双向模糊音。启用 z/zh、c/ch、s/sh、an/ang、en/eng、in/ing、ian/iang、uan/uang、on/ong，保持 n/l、r/l 分离。
-- 专用于 SSH 客户端内置中文键盘。只部署全拼所需的标准 Rime 组件，省去额外语法模型、Lua 扩展、双拼、拆字和反查输入。组句质量由离线基础词频和 Rime 原生组句算法决定。关闭用户词频学习和候选读音提示，构建时不读取任何个人词库或输入历史。
+- 专用于 SSH 客户端内置中文键盘。只部署全拼所需的标准 Rime 组件，启用同排相邻键纠错和万象原版错序规则。Octagram 语法模型独立分发，缺少模型时使用词频与原生组句。省去 Lua 扩展、双拼、拆字和反查输入。关闭用户词频学习和候选读音提示，构建时不读取任何个人词库或输入历史。
 - `assets/rime/wanxiang.zip` 直接解压到 Rime 的 `shared_data_dir`。其中 `build/` 已包含编译后的 `default.yaml`、`wanxiang.schema.yaml` 以及 `table`、`prism`、`reverse` 三个二进制词典。另设可写的 `user_data_dir`，无需在手机上再次部署。
 
 ## 更新和复验
@@ -24,4 +24,4 @@ python3 native/wanxiang/build.py --android-adb adb
 bash native/wanxiang/smoke.sh
 ```
 
-用 `--archive /path/to/rime-wanxiang-base.zip` 可以进行离线重建。脚本会核对发行包的 SHA-256。当前预编译包的 SHA-256 为 `b53aec10109dae88ed14b1032dd779f5cb7124e6f3c0b888519fe4320c6559b9`。测试从压缩包新建独立的数据目录，逐键检查拼音只参与组词、候选正确且首次选词只提交一次。更换 librime 时需要同时检查手机端二进制词典兼容性，并同步更新客户端的数据版本标识。
+用 `--archive /path/to/rime-wanxiang-base.zip` 可以进行离线重建。脚本会核对发行包的 SHA-256。当前预编译包的 SHA-256 为 `2132f8b71e29064091c217bb6965dbd3c659a6212fe204060f26be47ba3df1a5`。测试从压缩包新建独立的数据目录，逐键检查拼音只参与组词、候选正确且首次选词只提交一次。更换 librime 时需要同时检查手机端二进制词典兼容性，并同步更新客户端的数据版本标识。
