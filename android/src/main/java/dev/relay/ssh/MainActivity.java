@@ -982,11 +982,8 @@ public final class MainActivity extends Ui {
             holder.setSelected(current);
             action(holder,()->{
                 if(current)return;
-                int dx=openTabs.indexOf(t)>openTabs.indexOf(currentTab)?12:-12;
-                currentTab=t;terminal();
-                t.display.animate().cancel();
-                t.display.setTranslationX(dp(dx));t.display.setAlpha(.8f);
-                t.display.animate().translationX(0).alpha(1).setDuration(150).start();
+                currentTab=t;
+                terminal();
             });
             holder.setOnLongClickListener(v->{if(!current){currentTab=t;terminal();}menu(false);return true;});
             add(tabs,holder,-2,TAB_BAR_DP);

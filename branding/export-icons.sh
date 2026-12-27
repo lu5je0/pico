@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
-python3 - >"$tmp/pico.svg" <<'PY'
+python3 - "$tmp/panel.svg" >"$tmp/pico.svg" <<'PY'
+import sys
 from pathlib import Path
 from xml.etree import ElementTree as xml
 
@@ -31,11 +32,17 @@ for path in vector:
     xml.SubElement(svg, "path", d=path.attrib[a + "pathData"], fill=path.attrib[a + "fillColor"])
 xml.indent(svg)
 print(xml.tostring(svg, encoding="unicode"))
+
+# Use the same paths without the tile in the smaller title bar button.
+svg.remove(svg[0])
+svg.attrib.update(width="21", height="21", viewBox="23 23 62 62")
+Path(sys.argv[1]).write_text(xml.tostring(svg, encoding="unicode") + "\n")
 PY
 for size in 1024 256; do
     magick -background none "RSVG:$tmp/pico.svg" -resize "${size}x${size}" -strip \
         "PNG32:$tmp/pico-$size.png"
 done
 install -m644 "$tmp/pico.svg" branding/pico.svg
+install -m644 "$tmp/panel.svg" desktop/assets/panel.svg
 install -m644 "$tmp/pico-256.png" branding/pico-256.png
 install -m644 "$tmp/pico-1024.png" desktop/packaging/pico-1024.png

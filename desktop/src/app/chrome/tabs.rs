@@ -9,20 +9,21 @@ const MAC: bool = cfg!(target_os = "macos");
 const H: f32 = if MAC { 24. } else { 28. };
 const MIN_TAB: f32 = if MAC { 60. } else { 70. };
 impl Desktop {
-    fn tool(name: &'static str, n: f32, width: f32, lit: bool) -> Stateful<Div> {
+    fn menu_button(lit: bool) -> Stateful<Div> {
         div()
-            .id(name)
+            .id("panel")
             .flex()
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .w(px(width))
+            .w(px(35.))
             .h(px(H))
             .rounded(px(6.))
             .when(lit, |d| d.bg(rgb(0x525352)))
             .cursor_pointer()
             .hover(|d| d.bg(rgb(0x515250)))
-            .child(icon(name, n, if lit { 0xffe0b8 } else { 0xe8c9a5 }))
+            // GPUI's svg() tints a monochrome mask. Keep the launcher colors here.
+            .child(img("panel.svg").size(px(if MAC { 18. } else { 21. })))
     }
     pub(super) fn bar(
         &mut self,
@@ -74,25 +75,20 @@ impl Desktop {
                 }
             }))
             .child(
-                Self::tool(
-                    "panel",
-                    if MAC { 18. } else { 21. },
-                    35.,
-                    self.overlay == Layer::Settings,
-                )
-                .relative()
-                .when(self.has_sessions(), |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top(px(3.))
-                            .right(px(2.))
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(rgb(0x9dd08e)),
-                    )
-                })
-                .on_click(cx.listener(|s, _, w, cx| s.popup(Layer::Settings, w, cx))),
+                Self::menu_button(self.overlay == Layer::Settings)
+                    .relative()
+                    .when(self.has_sessions(), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .right(px(2.))
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgb(0x9dd08e)),
+                        )
+                    })
+                    .on_click(cx.listener(|s, _, w, cx| s.popup(Layer::Settings, w, cx))),
             )
             .child(div().w(px(5.)).flex_shrink_0());
         let labels = (self.tab_start..self.tab_start + capacity)
