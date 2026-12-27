@@ -144,6 +144,8 @@ abstract class Ui extends Activity {
                 case "check": c.drawCircle(12,12,9.5f,pen);path(c,7,12,11,16,17,9);break;
                 case "back": path(c,20,12,4,12);path(c,11,5,4,12,11,19);break;
                 case "search": c.drawCircle(10,10,7.2f,pen);path(c,16,16,21,21);break;
+                case "restore": c.drawArc(3,3,21,21,202,298,false,pen);
+                    path(c,3,4,3,9,8,9);path(c,12,7,12,12,15.5f,14);break;
                 case "jump": path(c,3,5,16,5);c.drawArc(12,5,20,12,-90,180,false,pen);
                     path(c,16,12,8,12);c.drawArc(4,12,12,19,90,180,false,pen);path(c,8,19,21,19);path(c,17,15,21,19,17,23);break;
                 case "server": for(int y:new int[]{3,14}){c.drawRoundRect(3,y,21,y+7,2,2,pen);c.drawPoint(7,y+3,pen);}break;

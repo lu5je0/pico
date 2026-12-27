@@ -1,0 +1,41 @@
+use std::{env, path::PathBuf};
+
+fn main() {
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let abi = env::var("CARGO_CFG_TARGET_ENV").unwrap();
+    assert!(
+        os == "linux" && abi == "gnu" && matches!(arch.as_str(), "x86_64" | "aarch64"),
+        "The bundled desktop libghostty targets glibc Linux x86_64 and aarch64"
+    );
+
+    let desktop = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let include = desktop.join("../native/ghostty/include");
+    let lib = desktop.join(format!("native/{arch}-linux-gnu"));
+    let archive = lib.join("libghostty-vt.a");
+    assert!(
+        archive.is_file(),
+        "Missing {}. Run bash desktop/native/rebuild-ghostty.sh at the repository root",
+        archive.display()
+    );
+
+    println!("cargo:rerun-if-changed=native/vt.c");
+    println!("cargo:rerun-if-changed={}", include.display());
+    println!("cargo:rerun-if-changed={}", archive.display());
+    // GPUI dlopens the Vulkan loader. A NixOS build has no /usr/lib
+    // to fall back on when launched outside the development shell.
+    println!("cargo:rerun-if-env-changed=PAWSSH_RUNPATH");
+    if let Ok(path) = env::var("PAWSSH_RUNPATH") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{path}");
+    }
+    cc::Build::new()
+        .opt_level(2)
+        .file("native/vt.c")
+        .include(include)
+        .define("GHOSTTY_STATIC", None)
+        .std("c11")
+        .compile("paw_vt");
+    println!("cargo:rustc-link-search=native={}", lib.display());
+    println!("cargo:rustc-link-lib=static=ghostty-vt");
+    println!("cargo:rustc-link-lib=m");
+}

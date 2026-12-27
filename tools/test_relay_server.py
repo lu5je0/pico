@@ -1,5 +1,11 @@
 """Run the native Relay SSH helper in a private temporary runtime and real PTYs."""
+import asyncio
 import fcntl
+import importlib.util
+import secrets
+import shutil
+import threading
+import json
 import os
 from pathlib import Path
 import platform
@@ -107,10 +113,10 @@ class RelayTests(unittest.TestCase):
         self.p.wait(timeout=4)
 
     def test_host_isolation(self):
-        self.assertEqual(self.command('version').stdout, b'relay-server 1.2.1\n')
+        self.assertEqual(self.command('version').stdout, b'relay-server 1.3.0\n')
         help_text=self.command('--help')
         self.assertEqual(help_text.returncode,0)
-        for token in (b'list',b'stop --all',b'resume',b'jump ID HOST PORT USER'):
+        for token in (b'list',b'--json',b'stop --all',b'resume',b'jump ID HOST PORT USER'):
             self.assertIn(token,help_text.stdout)
         self.assertNotEqual(self.command('status').returncode, 0)
         for sid in ('', 'a'*31, 'f'*33, 'A'*32, '../server', 'f'*30+';s'):
@@ -152,6 +158,294 @@ class RelayTests(unittest.TestCase):
             self.assertIn(state,('attached','detached'))
             rows[sid]=(int(pid),state,int(height),int(width))
         return rows
+
+    def metadata(self, command='list'):
+        result=self.command(command,'--json')
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertLess(len(result.stdout),65536)
+        data=json.loads(result.stdout)
+        self.assertEqual(set(data),{'version','sessions'})
+        self.assertEqual(data['version'],1)
+        sessions={}
+        for item in data['sessions']:
+            self.assertEqual(set(item),{'id','pid','clients','rows','cols','host','user','port','last_activity'})
+            self.assertRegex(item['id'],r'^[0-9a-f]{32}$')
+            self.assertNotIn(item['id'],sessions)
+            self.assertIn(item['clients'],range(17))
+            self.assertTrue(0<item['last_activity']<=int(time.time()))
+            sessions[item['id']]=item
+        return sessions
+
+    def test_shared_input_geometry_and_stop(self):
+        self.start()
+        self.assertEqual(self.metadata(),{})
+        self.assertEqual(self.metadata('ls'),{})
+        a=Terminal(self.env)
+        b=None
+        try:
+            a.until(b'READY> ')
+            a.send(b'stty -echo')
+            a.until(b'READY> ')
+            a.send(b'x=kept; echo ONLY-IN-SCREEN-$$')
+            initial=a.until(b'READY> ')
+            pid=int(re.search(rb'ONLY-IN-SCREEN-(\d+)',initial)[1])
+            b=Terminal(self.env,op='resume',geometry=(29,95,950,580))
+            screen=b.until(b'\x1b[?25h')
+            self.assertIn(f'ONLY-IN-SCREEN-{pid}'.encode(),screen)
+            self.assertNotIn(b'ONLY-IN-SCREEN',self.command('list','--json').stdout)
+            item=self.metadata()[SESSION]
+            self.assertEqual((item['pid'],item['host'],item['user'],item['port']),(pid,'','',0))
+            self.assertEqual((item['clients'],item['rows'],item['cols']),(2,29,95))
+            for active,tag,rows,cols in ((a,'first',24,80),(b,'second',29,95)):
+                active.send(f'echo {tag}-$x-$$'.encode())
+                expected=f'{tag}-kept-{pid}'.encode()
+                for t in (a,b):
+                    result=t.until(expected)
+                    self.assertNotIn(b'ONLY-IN-SCREEN',result)
+                item=self.metadata()[SESSION]
+                self.assertEqual((item['clients'],item['rows'],item['cols']),(2,rows,cols))
+            b.set_size((32,110,1100,640))
+            wait_for(lambda:self.metadata()[SESSION]['cols']==110)
+            b.detach(True)
+            b=None
+            wait_for(lambda:self.metadata()[SESSION]['clients']==1)
+            self.assertEqual(self.metadata()[SESSION]['cols'],80)
+            a.send(b'echo still-running-$$')
+            a.until(f'still-running-{pid}'.encode())
+            b=Terminal(self.env,op='resume')
+            b.until(b'\x1b[?25h')
+            self.assertEqual(self.command('stop',SESSION[:8]).returncode,0)
+            for t in (a,b):
+                self.assertEqual(t.p.wait(timeout=3),0)
+            self.assertEqual(self.metadata(),{})
+        finally:
+            a.detach()
+            if b: b.detach()
+
+    def test_simultaneous_input(self):
+        self.start()
+        (self.base/'duplex.py').write_text("""import os,tty
+tty.setraw(0)
+os.write(1,b'BEGIN-DUPLEX')
+data=bytearray()
+while len(data)<8192:
+    data.extend(os.read(0,8192-len(data)))
+os.write(1,('COUNTS=%d,%d' % (data.count(b'a'),data.count(b'b'))).encode())
+""")
+        one=Terminal(self.env)
+        two=None
+        try:
+            one.until(b'READY> ')
+            one.send(b'python3 -I duplex.py')
+            one.until(b'BEGIN-DUPLEX')
+            two=Terminal(self.env,op='resume')
+            two.until(b'BEGIN-DUPLEX')
+            for _ in range(32):
+                os.write(one.master,b'a'*128)
+                os.write(two.master,b'b'*128)
+            for t in (one,two): t.until(b'COUNTS=4096,4096')
+            self.assertEqual(self.command('end',SESSION).returncode,0)
+            for t in (one,two): self.assertEqual(t.p.wait(timeout=3),0)
+        finally:
+            one.detach()
+            if two: two.detach()
+
+    def test_slow_viewer_catches_up_without_blocking_primary(self):
+        self.start()
+        script=self.base/'stream.py'
+        script.write_text("""import os
+for n in range(512):
+    os.write(1,b'X'*4096)
+os.write(1,b'\\r\\nSTREAM-FINISHED\\r\\n')
+""")
+        fast=Terminal(self.env)
+        try:
+            fast.until(b'READY> ')
+            fast.send(b'stty -echo')
+            fast.until(b'READY> ')
+            with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as stalled:
+                stalled.settimeout(4)
+                stalled.connect(str(self.sock))
+                stalled.sendall(b'R'+SESSION.encode()+struct.pack('HHHH',24,80,960,480))
+                self.assertEqual(stalled.recv(1),b'K')
+                fast.send(b'python3 -I stream.py')
+                output=fast.until(b'STREAM-FINISHED',timeout=12)
+                self.assertEqual(output.count(b'X'),2*1024*1024)
+                self.assertEqual(self.metadata()[SESSION]['clients'],2)
+                backlog=bytearray()
+                while b'STREAM-FINISHED' not in backlog:
+                    part=stalled.recv(16384)
+                    self.assertTrue(part)
+                    backlog.extend(part)
+                    self.assertLess(len(backlog),2*1024*1024)
+                self.assertIn(b'\x18\x1bc',backlog)
+                stalled.sendall(b'Decho AFTER-RESYNC\r')
+                fast.until(b'AFTER-RESYNC')
+        finally:
+            fast.detach()
+
+    def test_viewer_limits_leave_management_available(self):
+        self.start()
+        term=Terminal(self.env)
+        try:
+            term.until(b'READY> ')
+            for i in range(16):
+                peer=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+                self.addCleanup(peer.close)
+                peer.settimeout(2)
+                peer.connect(str(self.sock))
+                peer.sendall(b'R'+SESSION.encode()+struct.pack('HHHH',24,80,960,480))
+                self.assertEqual(peer.recv(1),b'K' if i<15 else b'L')
+            self.assertEqual(self.metadata()[SESSION]['clients'],16)
+            self.assertEqual(self.command('stop','--all').returncode,0)
+            self.assertEqual(term.p.wait(timeout=3),0)
+            self.assertEqual(self.metadata(),{})
+        finally:
+            term.detach()
+
+    def prepare(self, target, password, session=SESSION):
+        return subprocess.run([SERVER,'prepare-jump',session,*target],input=password,
+                              env=self.env,capture_output=True,timeout=3)
+
+    def test_legacy_daemon_receives_no_password(self):
+        self.sock.parent.mkdir(mode=0o700)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as old:
+            old.settimeout(2)
+            old.bind(str(self.sock))
+            self.sock.chmod(0o600)
+            old.listen(2)
+            command=[SERVER,'prepare-jump',SESSION,'127.0.0.1','1','fixture']
+            with subprocess.Popen(command,env=self.env,stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE) as client:
+                client.stdin.write(secrets.token_hex(15).encode())
+                client.stdin.close()
+                conn,_=old.accept()
+                with conn:
+                    conn.settimeout(2)
+                    self.assertEqual(conn.recv(65536),b'V')
+                    conn.send(b'E')
+                self.assertNotEqual(client.wait(timeout=3),0)
+                self.assertEqual(client.stdout.read(),b'')
+                self.assertFalse(select.select([old],[],[],.05)[0])
+
+    def test_prepare_password_validation_and_unauthorized_read(self):
+        self.start()
+        target=('127.0.0.1','1','dev')
+        for bad in (b'',b'\0',b'one\ntwo',b'one\rtwo',b'a'*4097):
+            self.assertNotEqual(self.prepare(target,bad).returncode,0)
+        if not shutil.which('ssh'):
+            self.skipTest('OpenSSH client needed')
+        password=secrets.token_hex(24).encode()
+        result=self.prepare(target,password)
+        self.assertEqual((result.returncode,len(result.stdout),len(result.stderr)),(0,0,0))
+        self.assertEqual(self.metadata(),{})
+        self.assertNotEqual(self.prepare(target,password).returncode,0)
+        # Even the right prompt and UID are insufficient. The requester must
+        # be the actual helper child of the OpenSSH process owning the ticket.
+        with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as raw:
+            raw.settimeout(1)
+            raw.connect(str(self.sock))
+            raw.sendall(b"Udev@127.0.0.1's password: ")
+            self.assertEqual(raw.recv(1),b'')
+        deny=subprocess.run([SERVER,"dev@127.0.0.1's password: "],capture_output=True,
+                            env={**self.env,'RELAY_ASKPASS_HELPER':'1'},timeout=3)
+        self.assertNotEqual(deny.returncode,0)
+        self.assertEqual(deny.stdout,b'')
+        wrong=Terminal(self.env,op='jump',args=('127.0.0.1','1','other'))
+        try:
+            self.assertNotEqual(wrong.p.wait(timeout=2),0)
+        finally:
+            wrong.detach()
+        self.assertEqual(self.metadata(),{})
+        self.assertEqual(self.prepare(target,b'a'*4096).returncode,0)
+        self.assertEqual(self.command('end',SESSION).returncode,0)
+        self.assertEqual(self.prepare(target,password).returncode,0)
+        for path in self.base.rglob('*'):
+            if path.is_file():
+                self.assertNotIn(password,path.read_bytes())
+
+    @unittest.skipUnless(shutil.which('ssh') and importlib.util.find_spec('asyncssh'),
+                         'optional local OpenSSH/AsyncSSH integration test')
+    def test_real_openssh_prepare_host_key_and_replay(self):
+        import asyncssh
+        # Ephemeral credentials, host key and loopback port. This fixture never
+        # authenticates a real account, invokes a remote shell, or logs secrets.
+        password=secrets.token_hex(18)
+        attempts=[]
+        class Auth(asyncssh.SSHServer):
+            def begin_auth(self,username):
+                return True
+            def password_auth_supported(self):
+                return True
+            def validate_password(self,username,provided):
+                ok=username=='fixture' and secrets.compare_digest(password,provided)
+                attempts.append(ok)
+                return ok
+        async def client(proc):
+            proc.stdout.write('REAL-SSH-READY\r\n')
+            await proc.stdin.readline()
+            proc.exit(0)
+        async def run_server():
+            key=asyncssh.generate_private_key('ssh-ed25519')
+            return await asyncssh.create_server(Auth,'127.0.0.1',0,server_host_keys=[key],
+                                                process_factory=client)
+        loop=asyncio.new_event_loop()
+        server=loop.run_until_complete(run_server())
+        thread=threading.Thread(target=loop.run_forever,daemon=True)
+        thread.start()
+        target=('127.0.0.1',str(server.get_port()),'fixture')
+        (self.base/'.ssh').mkdir(mode=0o700)
+        self.start()
+        try:
+            for i,answer in enumerate((b'no',b'yes',None)):
+                sid=f'{i+1:032x}'
+                chosen=password if i<2 else secrets.token_hex(17)
+                self.assertEqual(self.prepare(target,chosen.encode(),sid).returncode,0)
+                term=Terminal(self.env,sid,op='jump',args=target)
+                try:
+                    if answer is not None:
+                        question=term.until(b'yes/no')
+                        self.assertIn(b'fingerprint',question)
+                        self.assertEqual(attempts,[])
+                        term.send(answer)
+                    if answer==b'no':
+                        self.assertEqual(term.p.wait(timeout=4),0)
+                        self.assertEqual(attempts,[])
+                    elif answer==b'yes':
+                        visible=term.until(b'REAL-SSH-READY')
+                        self.assertNotIn(password.encode(),visible)
+                        self.assertEqual(attempts,[True])
+                        pid=self.metadata()[sid]['pid']
+                        for key in ('cmdline','environ'):
+                            self.assertNotIn(password.encode(),Path(f'/proc/{pid}/{key}').read_bytes())
+                        self.assertNotIn(password.encode(),self.command('list','--json').stdout)
+                        other=Terminal(self.env,sid,op='resume')
+                        try:
+                            snapshot=other.until(b'REAL-SSH-READY')
+                            self.assertNotIn(password.encode(),snapshot)
+                            self.assertEqual(self.metadata()[sid]['clients'],2)
+                            self.assertEqual(self.command('end',sid).returncode,0)
+                            self.assertEqual(other.p.wait(timeout=4),0)
+                            self.assertEqual(term.p.wait(timeout=4),0)
+                        finally:
+                            other.detach()
+                    else:
+                        self.assertEqual(term.p.wait(timeout=4),0)
+                        self.assertEqual(attempts,[True,False])
+                finally:
+                    term.detach()
+            self.assertTrue((self.base/'.ssh/known_hosts').is_file())
+            for path in self.base.rglob('*'):
+                if path.is_file():
+                    self.assertNotIn(password.encode(),path.read_bytes())
+        finally:
+            async def shutdown():
+                server.close()
+                await server.wait_closed()
+            asyncio.run_coroutine_threadsafe(shutdown(),loop).result(timeout=3)
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=3)
+            loop.close()
 
     def test_jump_rejects_malformed_fields(self):
         self.start()
@@ -216,6 +510,9 @@ while input()!='exit':
                           b'foo_bar-1.test|--|2001:db8::5',out)
             self.assertIn(b'GEOMETRY 24 80',out)
             pid=self.sessions()[SESSION[:8]][0]
+            info=self.metadata()[SESSION]
+            self.assertEqual((info['host'],info['user'],info['port']),('2001:db8::5','foo_bar-1.test',2222))
+            self.assertEqual((info['clients'],info['pid']),(1,pid))
             term.send(b'fixture-secret')
             term.until(f'LOGGED IN {pid}'.encode())
             term.set_size((31,90,960,512))
@@ -339,7 +636,8 @@ while input()!='exit':
             term.until(f'restored-{pid}'.encode())
             other=Terminal(self.env,op='resume')
             try:
-                self.assertEqual(other.p.wait(timeout=2),2)
+                other.until(f'restored-{pid}'.encode())
+                self.assertEqual(self.metadata()[SESSION]['clients'],2)
             finally:
                 other.detach()
             detached=Terminal(self.env,'f'*32)

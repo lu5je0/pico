@@ -16,6 +16,7 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -36,6 +37,8 @@ public final class MainActivity extends Ui {
     private KeyHaptics haptics;
     private Profiles profiles;
     private NativePrompts prompts;
+    private SessionDirectory directory;
+    private LinearLayout recoveryBody;
     private UpdatePanel updates;
     private TransferFiles files;
     private final ExecutorService workers=Executors.newCachedThreadPool();
@@ -56,17 +59,22 @@ public final class MainActivity extends Ui {
         haptics=new KeyHaptics(this,settings);
         profiles=new Profiles(this);
         prompts=new NativePrompts(this,profiles);
+        directory=new SessionDirectory(this,profiles,prompts,this::drawRecovery);
         updates=new UpdatePanel(this,workers);
         files=new TransferFiles(this);
         refresh();
         restoreTabs();
         home(false);
     }
+    @Override protected void onStart(){
+        super.onStart();
+        querySessions(false);
+    }
     // Store session handles, never terminal bytes, input, passwords, or private keys.
     private void rememberTabs(){
         JSONArray saved=new JSONArray();
-        for(Tab t:openTabs)if(t.resumable&&!t.closed){
-            saved.put(new JSONArray().put(id(t.host)).put(t.sessionKey));
+        for(Tab t:openTabs)if(t.resumable&&!t.remoteOnly&&!t.closed){
+            saved.put(new JSONArray().put(id(t.host)).put(t.sessionKey).put(t.routeKey));
         }
         settings.edit().putString("relay.tabs",saved.toString())
                 .putString("relay.last",currentTab==null?"":currentTab.sessionKey).apply();
@@ -80,7 +88,8 @@ public final class MainActivity extends Ui {
                 JSONObject host=find(item.getInt(0));
                 String key=item.getString(1);
                 // Disabling persistence for new connections must not discard old handles.
-                if(host==null||!key.matches("[0-9a-f]{32}"))continue;
+                if(host==null||owner(host)==null||!key.matches("[0-9a-f]{32}"))continue;
+                if(item.length()>2&&!RelaySessions.route(host,owner(host)).equals(item.optString(2)))continue;
                 Tab t=new Tab(host,key);
                 t.wantsPersistence=t.resumable=t.suspended=t.ended=true;
                 t.reason="点按恢复持久化会话";
@@ -103,6 +112,7 @@ public final class MainActivity extends Ui {
         }catch(Exception e){toast("读取服务器列表失败");}
     }
     private JSONObject find(int id){for(JSONObject h:servers)if(h.optInt("id")==id)return h;return null;}
+    private JSONObject owner(JSONObject host){return host.optInt("jump")==0?host:find(host.optInt("jump"));}
     private int id(JSONObject h){return h.optInt("id");}
     private String name(JSONObject h){return h.optString("name");}
     private String userHost(JSONObject h){
@@ -132,6 +142,7 @@ public final class MainActivity extends Ui {
         pad(bar,16,0);add(screen,bar,-1,68);
         if(pick)add(bar,icon("back","返回",FG,this::terminal),40,46);else gap(bar,6);
         fill(bar,heading(pick?"新建标签页":"服务器",pick?22:27));
+        add(bar,icon("restore","恢复会话",FG,this::showRecovery),42,46);
         add(bar,icon("search","搜索服务器",FG,()->{
             bar.removeAllViews();search=true;
             EditText e=input("","搜索名称、主机或用户名");fill(bar,e);
@@ -152,6 +163,112 @@ public final class MainActivity extends Ui {
         sheet("更多",false);
         choice("update",GREEN,"检查更新","当前版本 "+BuildConfig.VERSION_NAME,()->updates.open(foreground));
         choice("key",YELLOW,"键盘与手势",null,this::keyboardHelp);
+    }
+    private void querySessions(boolean force){
+        // One request per first-hop account, even with many targets behind it.
+        HashSet<String> seen=new HashSet<>();
+        for(Tab tab:openTabs){
+            if(tab.connected&&!tab.closed&&tab.link!=null&&seen.add(RelaySessions.endpoint(tab.firstHop)))
+                directory.request(tab.firstHop,tab.link,tab.relayState,force);
+        }
+        for(JSONObject host:servers){
+            if(prompts.canInspect(host)&&seen.add(RelaySessions.endpoint(host)))
+                directory.request(host,null,null,force);
+        }
+    }
+    private void showRecovery(){
+        refresh();
+        sheet("恢复会话",page.equals("term"));
+        LinearLayout line=row();
+        fill(line,text("加入后，所有设备共享画面和输入。",13,DIM));
+        add(line,link("刷新",()->{querySessions(true);drawRecovery();}),58,-1);
+        add(sheetBody,line,-1,44);
+        recoveryBody=col();add(sheetBody,recoveryBody,-1,-2);
+        querySessions(true);drawRecovery();
+    }
+    private Tab localSession(JSONObject firstHop,String key){
+        String endpoint=RelaySessions.endpoint(firstHop);
+        for(Tab t:openTabs)if(!t.closed&&t.sessionKey.equals(key)
+                &&endpoint.equals(RelaySessions.endpoint(t.firstHop)))return t;
+        return null;
+    }
+    private void recover(JSONObject host,String key,RelaySessions.Entry remote){
+        JSONObject first=owner(host);
+        if(first==null){toast("找不到跳板机");return;}
+        Tab tab=localSession(first,key);
+        if(tab!=null){
+            if(tab.ending){toast("会话正在结束");return;}
+            currentTab=tab;picking=false;terminal();
+            if(tab.ended&&tab.resumable)tab.start();
+            return;
+        }
+        if(remote==null||!remote.matches(host,first)){toast("会话已变化，请刷新列表");return;}
+        if(remote.clients>=16){toast("此会话的连接数已达上限");return;}
+        tab=new Tab(host,key);
+        tab.remoteOnly=tab.suspended=tab.resumable=tab.ended=true;
+        openTabs.add(tab);currentTab=tab;picking=false;terminal();
+    }
+    private void sessionRow(LinearLayout group,JSONObject host,Tab tab,RelaySessions.Entry remote){
+        String key=tab!=null?tab.sessionKey:remote.id;
+        boolean here=tab!=null&&!tab.ended;
+        boolean join=!here&&remote!=null&&remote.clients>0;
+        String state=here?(tab.connected?"本机已打开":"本机正在连接"):join?"已连接 · 可加入":
+                remote!=null?"已断开 · 可恢复":"本机记录 · 可尝试恢复";
+        String detail=remote==null?"点击"+(here?"切换标签页":"恢复会话"):
+                remote.cols+" × "+remote.rows+"   ·   "+remote.clients+" 台设备连接";
+        if(remote!=null){
+            long age=Math.max(0,System.currentTimeMillis()/1000-remote.activity);
+            detail+="   ·   "+(age<60?"刚刚":age<3600?age/60+" 分钟前":
+                    age<86400?age/3600+" 小时前":age/86400+" 天前");
+        }
+        if(group.getChildCount()!=0)line(group,64);
+        add(group,option(here?"phone":join?"jump":"restore",here?GREEN:join?YELLOW:BLUE,
+                key.substring(0,8)+"   "+state,detail,()->recover(host,key,remote)),-1,66);
+    }
+    private void drawRecovery(){
+        if(destroyed||recoveryBody==null)return;
+        recoveryBody.removeAllViews();
+        HashSet<String> shown=new HashSet<>(),owners=new HashSet<>();
+        LinearLayout notes=col();
+        int running=0,waiting=0;
+        for(JSONObject host:servers){
+            JSONObject first=owner(host);
+            if(first==null)continue;
+            String endpoint=RelaySessions.endpoint(first);
+            SessionDirectory.Listing listing=directory.get(first);
+            if(owners.add(endpoint)){
+                if(listing==null)waiting++;
+                else if(listing.busy)running++;
+                else if(listing.note!=null)add(notes,name(name(first)+"  ·  "+listing.note,13,DIM),-1,26);
+            }
+            RelaySessions sessions=listing==null?null:listing.sessions;
+            LinearLayout group=card();
+            for(Tab t:openTabs)if(id(t.host)==id(host)&&!t.closed&&(t.resumable||t.persistent&&t.connected)){
+                RelaySessions.Entry entry=sessions==null?null:sessions.find(t.sessionKey);
+                if(entry!=null&&!entry.matches(host,first))entry=null;
+                // Only a complete v1 listing can rule out a stored handle.
+                // Legacy hosts and failed queries still need the local fallback.
+                if(sessions!=null&&entry==null&&t.ended)continue;
+                if(shown.add(endpoint+t.sessionKey))sessionRow(group,host,t,entry);
+            }
+            if(sessions!=null)for(RelaySessions.Entry entry:sessions.items){
+                if(!entry.matches(host,first)||localSession(first,entry.id)!=null)continue;
+                if(shown.add(endpoint+entry.id))sessionRow(group,host,null,entry);
+            }
+            if(group.getChildCount()==0)continue;
+            String route=host.optInt("jump")==0?"":"   ↪ "+name(first);
+            gap(recoveryBody,10);
+            add(recoveryBody,name(name(host)+route+"   ·   "+userHost(host),14,FG),-1,30);
+            add(recoveryBody,group,-1,-2);
+        }
+        if(shown.isEmpty()){
+            String hint=running>0?"正在查询远端会话…":servers.isEmpty()?"请先保存服务器":"暂无可恢复的会话";
+            TextView empty=text(hint,15,FG);empty.setGravity(Gravity.CENTER);
+            add(recoveryBody,empty,-1,70);
+        }else if(running>0)add(recoveryBody,text("正在查询 "+running+" 台主机…",13,DIM),-1,34);
+        if(waiting>0)add(notes,text("未保存凭据或尚未信任的主机将在登录后查询。",13,DIM),-1,-2);
+        if(notes.getChildCount()>0){gap(recoveryBody,10);add(recoveryBody,notes,-1,-2);}
+        gap(recoveryBody,8);
     }
     private void showList(){
         if(!page.equals("home"))return;
@@ -214,7 +331,9 @@ public final class MainActivity extends Ui {
             if(Build.VERSION.SDK_INT<33)toast("已复制地址");
         });
         if(h.optBoolean("saved"))choice("key",DIM,"清除已保存的凭据",null,()->
-            confirm("清除登录凭据","下一次连接时将重新要求登录。","清除",()->{profiles.forget(id(h));home(picking);}));
+            confirm("清除登录凭据","下一次连接时将重新要求登录。","清除",()->{
+                profiles.forget(id(h));directory.invalidate(h);home(picking);
+            }));
         choice("close",RED,"删除服务器",null,()->{
             if(used(id(h))){toast("请先关闭使用这台服务器的标签页");return;}
             confirm("删除 "+name(h)+"？","同时删除已保存的登录凭据。","删除",()->{
@@ -342,7 +461,7 @@ public final class MainActivity extends Ui {
                         });
                 }),-1,72);
                 hint.setText(via==null?"可以选择已保存的直连服务器作为跳板机。":
-                        "持久化会话由 "+name(via)+" 上的 OpenSSH 连接目标。使用跳板机上的密钥，或在终端输入目标密码。普通 SSH 使用手机保存的凭据。");
+                        "持久化会话由跳板机 "+name(via)+" 连接目标。可使用跳板机密钥、手动输入密码，或授权跳板机读取已保存的目标密码。普通 SSH 由手机完成认证。");
                 if(via!=null){line(proxy,14);add(proxy,route(str(title),via),-1,91);}
             }
             void save(boolean go){
@@ -369,10 +488,13 @@ public final class MainActivity extends Ui {
 
     private enum Start { OPEN, RETRY, INSTALL }
     private final class Tab implements TerminalView.Callbacks, RimeEngine.Events {
-        final JSONObject host;
-        final String sessionKey;
+        final JSONObject host,firstHop;
+        final String routeKey;
+        String sessionKey;
         boolean suspended,resumable,ending,wantsPersistence;
+        boolean remoteOnly,expired;
         private volatile boolean persistent;
+        private volatile RelayInstaller.State relayState;
         private volatile String mode="普通 SSH";
         private volatile boolean legacy;
         TextView title;
@@ -385,7 +507,10 @@ public final class MainActivity extends Ui {
         boolean ime,hidden;
         String reason="";
         Tab(JSONObject h){this(h,java.util.UUID.randomUUID().toString().replace("-",""));}
-        Tab(JSONObject h,String key){host=h;sessionKey=key;display=new TerminalView(MainActivity.this,mono,this);}
+        Tab(JSONObject h,String key){
+            host=h;firstHop=owner(h);routeKey=RelaySessions.route(h,firstHop);
+            sessionKey=key;display=new TerminalView(MainActivity.this,mono,this);
+        }
         boolean live(Ssh ssh){return link==ssh&&!closed&&!destroyed;}
         String state(){return suspended?"可恢复":connected?(persistent?"已持久化":"已连接"):ended?"已断开":"正在连接";}
         int color(){return suspended?BLUE:connected?GREEN:ended?RED:YELLOW;}
@@ -405,13 +530,18 @@ public final class MainActivity extends Ui {
         }
         void start(){start(Start.OPEN);}
         void start(Start request){
+            if(closed||ending)return;
             final boolean recovering=resumable;
+            // A retry of a failed *creation* is a new session. Never recycle a
+            // previous device's handle or an unconsumed jump authorization.
+            if(!recovering&&link!=null)sessionKey=java.util.UUID.randomUUID().toString().replace("-","");
+            expired=false;
             final boolean install=request==Start.INSTALL;
             final boolean usePersistence=install||recovering||host.optBoolean("persistent",true);
             wantsPersistence=usePersistence;
             if(transfer!=null)transfer.close();
             if(ime){stopIme();if(currentTab==this&&keyboard!=null)keyboard.setIme(false);}
-            suspended=false;persistent=false;legacy=false;mode="普通 SSH";
+            suspended=false;persistent=false;legacy=false;relayState=null;mode="普通 SSH";
             connected=false;ended=false;reason="";display.reset();
             final class Source implements Ssh.Listener{
                 final Ssh ssh=new Ssh(this);
@@ -419,6 +549,7 @@ public final class MainActivity extends Ui {
                         ()->live(ssh)&&currentTab==Tab.this&&page.equals("term"));
                 NativePrompts.Auth target,proxy;
                 boolean pendingUpdate;
+                String recoveryError;
                 long since;
                 public boolean resuming(){return recovering;}
                 public void prepare(){
@@ -443,6 +574,20 @@ public final class MainActivity extends Ui {
                     target=prompts.login(host,false);
                     return target==null?null:target.host;
                 }
+                public byte[] jumpPassword(){
+                    if(recovering||!live(ssh)||host.optInt("jump")==0||!"password".equals(host.optString("auth")))return null;
+                    try{
+                        if(relayState!=RelayInstaller.State.READY){
+                            if(profiles.get(id(host)).optBoolean("saved"))
+                                runOnUiThread(()->{if(live(ssh))toast("请升级跳板机持久化服务以使用保存的密码，本次请手动输入");});
+                            return null;
+                        }
+                        return prompts.jumpPassword(host,firstHop);
+                    }catch(Exception unavailable){return null;}
+                }
+                public void jumpPasswordFailed(){
+                    runOnUiThread(()->{if(live(ssh))toast("跳板机未能接收密码，请在终端手动输入");});
+                }
                 public boolean verify(String address,int port,String algo,byte[] key){
                     try{return live(ssh)&&prompts.verify(address,port,algo,key)&&live(ssh);}
                     catch(Exception e){return false;}
@@ -458,11 +603,12 @@ public final class MainActivity extends Ui {
                     try {
                         RelayInstaller installer=RelayInstaller.detect(MainActivity.this,remote);
                         if(installer==null){
+                            relayState=RelayInstaller.State.UNAVAILABLE;
                             mode="普通 SSH · 暂不支持此平台";
                             if(install)runOnUiThread(()->{if(live(ssh))toast("持久化服务需要 Linux x86_64 或 aarch64");});
                             return null;
                         }
-                        RelayInstaller.State state=installer.probe(remote);
+                        RelayInstaller.State state=relayState=installer.probe(remote);
                         if(!live(ssh))return null;
                         if(install&&state!=RelayInstaller.State.READY){
                             // Only a confirmed menu action may change the first hop.
@@ -471,6 +617,7 @@ public final class MainActivity extends Ui {
                                 ssh.close();
                                 return null;
                             }
+                            relayState=RelayInstaller.State.READY;
                         }else if(state==RelayInstaller.State.UNAVAILABLE){
                             mode="普通 SSH · "+owner+"未检测到可用的持久化服务";
                             return null;
@@ -481,6 +628,20 @@ public final class MainActivity extends Ui {
                             legacy=state!=RelayInstaller.State.READY;
                         }
                         if(!live(ssh))return null;
+                        if(recovering){
+                            // A directory result may have gone stale since the user
+                            // tapped it. Verify its full ID and route on this login.
+                            if(relayState==RelayInstaller.State.READY){
+                                RelaySessions.Entry entry=RelaySessions.read(remote).find(sessionKey);
+                                if(entry==null||!entry.matches(host,firstHop)){
+                                    recoveryError=entry==null?"远端会话已结束":"会话与保存的服务器不匹配";
+                                    return null;
+                                }
+                            }else if(remoteOnly){
+                                recoveryError="服务版本不支持跨设备恢复";
+                                return null;
+                            }
+                        }
                         if(install&&!host.optBoolean("persistent",true)){
                             JSONObject profile=profiles.get(id(host)).put("persistent",true);
                             profiles.save(profile.toString());
@@ -508,7 +669,10 @@ public final class MainActivity extends Ui {
                     since=SystemClock.elapsedRealtime();
                     connected=true;ssh.resize(cols,rows,pixelWidth,pixelHeight);
                     runOnUiThread(()->{if(live(ssh)){
-                        if(persistent){resumable=true;rememberTabs();}
+                        if(persistent){remoteOnly=false;resumable=true;rememberTabs();}
+                        directory.invalidate(firstHop);
+                        directory.request(firstHop,ssh,relayState,true);
+                        drawRecovery();
                         status();askNotifications();
                     }});
                 }
@@ -527,10 +691,12 @@ public final class MainActivity extends Ui {
                             return;
                         }
                         boolean attached=connected&&persistent;
-                        reason=cause;connected=false;ended=true;
-                        if(attached&&(ssh.relayResult()==Ssh.RelayResult.FINISHED
+                        reason=recoveryError==null?cause:recoveryError;connected=false;ended=true;
+                        if(attached||recoveryError!=null)directory.invalidate(firstHop);
+                        if(recoveryError!=null&&relayState==RelayInstaller.State.READY
+                                ||attached&&(ssh.relayResult()==Ssh.RelayResult.FINISHED
                                 ||(!recovering&&ssh.relayResult()==Ssh.RelayResult.REJECTED))){
-                            resumable=false;rememberTabs();
+                            expired=true;remoteOnly=false;resumable=false;rememberTabs();
                         }else if(attached&&!ending&&resumable&&ssh.relayResult()==Ssh.RelayResult.DISCONNECTED
                                 &&(request!=Start.RETRY||SystemClock.elapsedRealtime()-since>30000)){
                             // Retry once without popping up login prompts after a transport loss.
@@ -539,7 +705,7 @@ public final class MainActivity extends Ui {
                                         &&hasWindowFocus()&&!ending&&resumable&&hasCredentials())start(Start.RETRY);
                             },1600);
                         }
-                        status();syncService();
+                        status();syncService();drawRecovery();
                     });
                 }
             }
@@ -607,6 +773,7 @@ public final class MainActivity extends Ui {
         }else {stopService(svc);foreground=false;}
     }
     private void connect(JSONObject h,boolean force){
+        if(owner(h)==null){toast("找不到跳板机");return;}
         picking=false;
         if(!force){
             Tab match=null;
@@ -628,7 +795,7 @@ public final class MainActivity extends Ui {
         JSONObject via=find(host.optInt("jump"));
         if(host.optInt("jump")!=0&&via==null){toast("找不到跳板机");return;}
         String location=via==null?userHost(host):"仅安装到跳板机 "+name(via)+" · "+userHost(via)
-                +"\n\n由跳板机上的 OpenSSH 连接 "+userHost(host)+"。首次连接请核对目标指纹，使用跳板机密钥或在终端输入密码。";
+                +"\n\n由跳板机上的 OpenSSH 连接 "+userHost(host)+"。首次连接请核对目标指纹。可使用跳板机密钥或手动输入密码。只有单独授权后，手机才会将已保存的目标密码发送给跳板机。";
         confirm("安装持久化服务？",location+"\n\n通过 SSH 安装到 ~/.local/bin/relay-server，启用用户服务 relay-ssh.service。\n\n安装后会开启持久化，并在新标签页连接。升级遇到已有会话时会保留它们，暂不重启服务。",
                 "安装并连接",()->openTab(host,Start.INSTALL));
     }
@@ -646,8 +813,7 @@ public final class MainActivity extends Ui {
         if(pendingUpdate&&(!page.equals("term")||currentTab==null||currentTab.suspended))home(false);
         else terminal();
     }
-    private void closeTab(){
-        Tab tab=currentTab;
+    private void closeTab(Tab tab){
         if(tab.ending)return;
         if(!tab.connected||!tab.persistent){removeTab(tab);return;}
         Ssh link=tab.link;
@@ -657,7 +823,9 @@ public final class MainActivity extends Ui {
             runOnUiThread(()->{
                 if(destroyed||tab.closed)return;
                 tab.ending=false;
-                if(ended||link.relayResult()==Ssh.RelayResult.FINISHED)removeTab(tab);
+                if(ended||link.relayResult()==Ssh.RelayResult.FINISHED){
+                    directory.invalidate(tab.firstHop);removeTab(tab);
+                }
                 else toast("无法确认远端已退出，已保留此标签页");
             });
         });
@@ -666,6 +834,7 @@ public final class MainActivity extends Ui {
         Ssh old=t.link;t.link=null;
         if(t.transfer!=null)t.transfer.close();
         if(old!=null)old.close();
+        directory.invalidate(t.firstHop);
         t.stopIme();t.connected=false;t.ended=t.suspended=true;t.reason="已断开";
         rememberTabs();syncService();home(false);
     }
@@ -677,7 +846,7 @@ public final class MainActivity extends Ui {
         Tab t=currentTab;
         message.setVisibility(t.connected?View.GONE:View.VISIBLE);
         message.setTextColor(t.ended?RED:YELLOW);
-        message.setText(t.ended?t.reason+"   ·   点按重连":"正在连接 "+name(t.host)+"…");
+        message.setText(t.ended?t.reason+(t.expired?"   ·   点按新建连接":"   ·   点按重连"):"正在连接 "+name(t.host)+"…");
     }
     private void terminal(){
         final Tab selected=currentTab;
@@ -728,6 +897,7 @@ public final class MainActivity extends Ui {
                 if(holder.isSelected())holder.post(()->scroll.scrollTo(holder.getLeft()-(width-holder.getWidth())/2,0));
             }
         });
+        add(bar,icon("restore","恢复会话",FG,this::showRecovery),34,-1);
         add(bar,icon("plus","新建标签页",FG,()->home(true)),36,-1);
         add(bar,icon("more","会话菜单",FG,()->menu(true)),32,-1);
         FrameLayout viewing=new FrameLayout(this);fill(p,viewing);
@@ -866,12 +1036,12 @@ public final class MainActivity extends Ui {
         choice("close",RED,"关闭当前标签页","断开连接  ·  "+name(t.host),()->{
             if(t.connected&&t.persistent){
                 new AlertDialog.Builder(this).setTitle("关闭 "+name(t.host)+"？")
-                    .setMessage("只断开可稍后恢复此标签。结束会话会关闭远端 Shell 及其中的前台任务。")
-                    .setPositiveButton("只断开",(d,w)->detach(t))
-                    .setNeutralButton("结束会话",(d,w)->closeTab())
+                    .setMessage("只断开本机会保留远端会话，其他设备可继续操作。结束远端会话会断开所有设备并终止此会话中的任务。")
+                    .setPositiveButton("只断开本机",(d,w)->detach(t))
+                    .setNeutralButton("结束远端会话",(d,w)->closeTab(t))
                     .setNegativeButton("取消",null).show();
-            }else if(t.resumable)confirm("移除本地标签页？","无法确认远端会话状态。移除后，本机将失去此会话的恢复入口。","移除",this::closeTab);
-            else if(t.ended)closeTab();else confirm("关闭 "+name(t.host)+"？","此标签页对应的 SSH 连接将断开。","关闭",this::closeTab);
+            }else if(t.resumable)confirm("移除本地标签页？","只移除此设备上的记录，不会结束远端会话。旧版服务无法重新查找已移除的会话。","移除",()->removeTab(t));
+            else if(t.ended)removeTab(t);else confirm("关闭 "+name(t.host)+"？","此标签页对应的 SSH 连接将断开。","关闭",()->removeTab(t));
         });
         if(fromOverflow&&(t.legacy||(!t.resumable&&!t.persistent)))installChoice(t.host);
         choice("jump",GREEN,"连接详情",path(t.host)+" · "+t.state(),()->{
@@ -882,7 +1052,7 @@ public final class MainActivity extends Ui {
             String status=t.resumable?(via==null?"持久化 · 由服务器托管":"持久化 · 由跳板机托管"):t.mode;
             TextView statusText=text(status,14,t.resumable?GREEN:DIM);
             pad(statusText,0,6);add(sheetBody,statusText,-1,-2);
-            if(t.legacy)add(sheetBody,text("旧版服务只回放纯文本。更新服务后可恢复颜色和光标。",13,YELLOW),-1,-2);
+            if(t.legacy)add(sheetBody,text("旧版服务仅支持本机记录。更新服务后可查询和加入其他设备的会话。",13,YELLOW),-1,-2);
             if(t.resumable){
                 LinearLayout info=row();
                 fill(info,code("ID   "+t.sessionKey.substring(0,8),14,FG));
@@ -1001,11 +1171,12 @@ public final class MainActivity extends Ui {
         prompts.result(code,result,data);
     }
     @Override void hideSheet(){
+        recoveryBody=null;
         if(updates!=null)updates.dismiss();
         super.hideSheet();
     }
     @Override protected void onDestroy(){
-        destroyed=true;files.dismiss();updates.destroy();prompts.cancel();
+        destroyed=true;directory.close();files.dismiss();updates.destroy();prompts.cancel();
         for(Tab t:openTabs)t.close();
         workers.shutdownNow();stopService(new Intent(this,SessionService.class));
         super.onDestroy();

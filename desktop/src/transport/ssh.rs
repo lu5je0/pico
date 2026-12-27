@@ -1,0 +1,512 @@
+//! OpenSSH owns passwords, passphrases, host-key verification and ~/.ssh/config.
+//! One foreground master authenticates the first hop on a real PTY. Its private
+//! socket is never shared with another tab. Only that connection sees Relay RPCs.
+use super::{
+    Event, Relay, SshHost, credentials,
+    linux::{self, Terminal, Worker},
+    session_id,
+};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, DirBuilder},
+    net::Ipv6Addr,
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    process::{Command, ExitStatus},
+    time::{Duration, Instant},
+};
+
+#[path = "discovery.rs"]
+mod discovery;
+pub use discovery::discover;
+
+const PROBE: &str = include_str!("../../../assets/relay/probe.sh");
+const INSTALL: &str = include_str!("../../../assets/relay/install.sh");
+const UNIT: &[u8] = include_bytes!("../../../assets/relay/relay-ssh.service");
+const X86: &[u8] = include_bytes!("../../../assets/relay/relay-server-x86_64");
+const ARM: &[u8] = include_bytes!("../../../assets/relay/relay-server-aarch64");
+const ENDED: &str = "远端会话已结束";
+const LIST: &str = r#"exec "$HOME/.local/bin/relay-server" list --json"#;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Capability {
+    Absent,
+    Legacy,
+    Shared,
+}
+
+enum Login {
+    Interactive,
+    Batch,
+    SilentPassword,
+    Password,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn port(host: &SshHost) -> u16 {
+    if host.port == 0 { 22 } else { host.port }
+}
+
+fn hostname(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|s| s.parse::<Ipv6Addr>().is_ok())
+        .unwrap_or(host)
+}
+
+fn token(text: &str, host: bool) -> bool {
+    !text.is_empty()
+        && text.len() <= 255
+        && !text.starts_with('-')
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b) || (host && b == b':'))
+}
+
+pub(crate) fn validate(host: &SshHost, jump: Option<&SshHost>, relay: &Relay) -> Result<()> {
+    for endpoint in std::iter::once(host).chain(jump) {
+        ensure!(token(hostname(&endpoint.host), true), "SSH 主机名无效");
+        ensure!(
+            endpoint.user.is_empty() || token(&endpoint.user, false),
+            "SSH 用户名无效"
+        );
+        ensure!(
+            super::valid_identity(&endpoint.identity),
+            "请提供密钥文件路径"
+        );
+    }
+    match relay {
+        Relay::Off => return Ok(()),
+        Relay::Install(_) if jump.is_some() && host.user.is_empty() => {
+            bail!("跳板持久会话需要指定目标用户名")
+        }
+        Relay::Auto(id) | Relay::Install(id) | Relay::Resume(id) | Relay::End(id) => {
+            ensure!(valid_id(id), "会话 ID 无效");
+        }
+    }
+    Ok(())
+}
+
+fn openssh(endpoint: &SshHost) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.env("SSH_ASKPASS_REQUIRE", "never").args([
+        "-o",
+        "ServerAliveInterval=20",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "ControlPersist=no",
+        "-o",
+        "ForkAfterAuthentication=no",
+    ]);
+    if endpoint.port != 0 {
+        cmd.arg("-p").arg(endpoint.port.to_string());
+    }
+    if !endpoint.user.is_empty() {
+        cmd.arg("-l").arg(&endpoint.user);
+    }
+    if !endpoint.identity.is_empty() {
+        cmd.arg("-i").arg(&endpoint.identity);
+    }
+    cmd
+}
+
+fn ordinary(host: &SshHost, gateway: Option<&Control>) -> Command {
+    let mut cmd = openssh(host);
+    cmd.args([
+        "-tt",
+        "-S",
+        "none",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "SendEnv=COLORTERM",
+    ]);
+    proxy(&mut cmd, gateway);
+    cmd.arg("--").arg(hostname(&host.host));
+    cmd
+}
+
+fn proxy(cmd: &mut Command, gateway: Option<&Control>) {
+    if let Some(control) = gateway {
+        // The proxy command contains only a generated hex path and OpenSSH's own
+        // placeholders. User-supplied paths and credentials never enter shell text.
+        cmd.arg("-o").arg(format!(
+            "ProxyCommand=ssh -F /dev/null -S {} -o ProxyCommand=false -o BatchMode=yes -W '[%h]:%p' -- pawssh",
+            control.socket.display()
+        ));
+    }
+}
+
+struct Control {
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+impl Control {
+    fn new() -> Result<Self> {
+        let dir = PathBuf::from(format!("/tmp/pawssh-{}", session_id()));
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self {
+            socket: dir.join("control"),
+            dir,
+        })
+    }
+
+    fn master(&self, first: &SshHost, login: Login, gateway: Option<&Control>) -> Command {
+        let mut cmd = openssh(first);
+        if matches!(login, Login::Batch | Login::SilentPassword) {
+            cmd.args([
+                "-T",
+                "-oStrictHostKeyChecking=yes",
+                "-oClearAllForwardings=yes",
+                "-oForwardAgent=no",
+                "-oForwardX11=no",
+                "-oProxyCommand=none",
+                "-oProxyJump=none",
+                "-oPermitLocalCommand=no",
+                "-oUpdateHostKeys=no",
+                "-oConnectTimeout=5",
+                "-oConnectionAttempts=1",
+            ]);
+        }
+        if matches!(login, Login::Batch) {
+            cmd.args(["-oBatchMode=yes", "-oPreferredAuthentications=publickey"]);
+        } else if matches!(login, Login::Password | Login::SilentPassword) {
+            // Authenticate only to a previously trusted host. All other
+            // prompts, including host-key decisions, stay interactive.
+            cmd.args([
+                "-T",
+                "-oStrictHostKeyChecking=yes",
+                "-oBatchMode=no",
+                "-oPreferredAuthentications=password",
+                "-oPasswordAuthentication=yes",
+                "-oKbdInteractiveAuthentication=no",
+                "-oNumberOfPasswordPrompts=1",
+                "-oPermitLocalCommand=no",
+                "-oConnectTimeout=10",
+            ]);
+        }
+        proxy(&mut cmd, gateway);
+        cmd.args([
+            "-N",
+            "-o",
+            "ControlMaster=yes",
+            "-o",
+            "RemoteCommand=none",
+            "-S",
+        ])
+        .arg(&self.socket)
+        .arg("--")
+        .arg(hostname(&first.host));
+        cmd
+    }
+
+    fn authenticate(
+        &self,
+        worker: &mut Worker,
+        host: &SshHost,
+        via: Option<&Control>,
+    ) -> Result<Terminal> {
+        if !host.credential.is_empty() {
+            let secret = credentials::lookup(worker, host);
+            let result = secret.and_then(|password| {
+                credentials::authenticate(
+                    worker,
+                    self.master(host, Login::Password, via),
+                    &self.socket,
+                    &self.dir.join("askpass"),
+                    password,
+                )
+            });
+            match result {
+                Ok(tty) => {
+                    credentials::authenticated(host);
+                    return Ok(tty);
+                }
+                Err(_) => worker.emit(Event::Data(
+                    "\r\n密钥环或已存密码不可用，或主机尚未受信任。请通过 SSH 交互登录。\r\n"
+                        .as_bytes()
+                        .to_vec(),
+                ))?,
+            }
+        }
+        let mut tty = worker.start(self.master(host, Login::Interactive, via))?;
+        if let Some(status) = worker.interact(&mut tty, Some(&self.socket))? {
+            bail!("{}", exit_reason(status, false));
+        }
+        Ok(tty)
+    }
+
+    fn prepare_jump(
+        &self,
+        worker: &Worker,
+        target: &SshHost,
+        gateway: &SshHost,
+        route: &str,
+        shared: bool,
+    ) -> Result<()> {
+        if target.credential.is_empty() {
+            return Ok(());
+        }
+        if !credentials::gateway_trusted(target, gateway) {
+            return worker.emit(Event::Data(
+                "\r\n未授权此跳板机使用目标密码，请在终端登录。\r\n"
+                    .as_bytes()
+                    .to_vec(),
+            ));
+        }
+        if shared {
+            let command = format!(r#"exec "$HOME/.local/bin/relay-server" prepare-jump {route}"#);
+            let prepared = credentials::lookup(worker, target)
+                .and_then(|password| self.request(worker, &command, &password.0));
+            if prepared.is_ok_and(|reply| reply.is_empty()) {
+                return Ok(());
+            }
+        }
+        worker.emit(Event::Data(
+            "\r\n无法为本次跳板连接提供已存密码，请在终端登录。\r\n"
+                .as_bytes()
+                .to_vec(),
+        ))
+    }
+
+    fn channel(&self, tty: bool, command: Option<&str>) -> Command {
+        let mut cmd = Command::new("ssh");
+        // Never let a failed mux request open a second network connection.
+        // All host configuration was already applied by the master.
+        cmd.args(["-F", "/dev/null", "-S"]).arg(&self.socket).args([
+            "-o",
+            "ProxyCommand=false",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "SendEnv=COLORTERM",
+            if tty { "-tt" } else { "-T" },
+            "--",
+            "pawssh",
+        ]);
+        if let Some(command) = command {
+            cmd.arg(command);
+        }
+        cmd
+    }
+
+    fn request(&self, worker: &Worker, cmd: &str, input: &[u8]) -> Result<String> {
+        let timeout = if input.len() > 65536 { 120 } else { 20 };
+        linux::execute(
+            Some(worker),
+            self.channel(false, Some(cmd)),
+            input,
+            Instant::now() + Duration::from_secs(timeout),
+        )
+    }
+
+    fn probe(
+        &self,
+        exec: impl Fn(&str, &[u8]) -> Result<String>,
+    ) -> Result<(&'static [u8], String)> {
+        let platform = exec("uname -sm", &[])?;
+        let program = match platform.as_str() {
+            "Linux x86_64" | "Linux amd64" => X86,
+            "Linux aarch64" | "Linux arm64" => ARM,
+            _ => bail!("Relay Server 需要 Linux x86_64 或 aarch64"),
+        };
+        let probe = PROBE.replace(
+            "__RELAY_SHA256__",
+            &format!("{:x}", Sha256::digest(program)),
+        );
+        Ok((program, exec("sh -s", probe.as_bytes())?))
+    }
+
+    fn ready(&self, worker: &Worker, relay: &Relay, via: bool) -> Result<Capability> {
+        let (program, state) = self.probe(|cmd, bytes| self.request(worker, cmd, bytes))?;
+        let install = matches!(relay, Relay::Install(_));
+        match state.as_str() {
+            "RELAY_READY" => return Ok(Capability::Shared),
+            "RELAY_LEGACY" if !install => return Ok(Capability::Legacy),
+            "RELAY_DIRECT" if !install && !via => return Ok(Capability::Legacy),
+            "RELAY_LEGACY" | "RELAY_DIRECT" | "RELAY_INSTALL" => {}
+            _ => bail!("无法确认 Relay Server 状态"),
+        }
+        if !install {
+            return Ok(Capability::Absent);
+        }
+        worker.emit(Event::Data(
+            "\r\n正在安装 Relay Server…\r\n".as_bytes().to_vec(),
+        ))?;
+        // Only the explicitly confirmed Install variant reaches this branch.
+        let script = INSTALL
+            .replace("__RELAY_PROGRAM_B64__", &STANDARD.encode(program))
+            .replace("__RELAY_UNIT_B64__", &STANDARD.encode(UNIT));
+        let result = self.request(worker, "sh -s", script.as_bytes())?;
+        match result.lines().last() {
+            Some("RELAY_READY") => Ok(Capability::Shared),
+            Some("RELAY_PENDING") => {
+                worker.emit(Event::Data("\r\n文件已更新，现有持久会话已保留。结束全部持久会话后，请再次安装以启用新版。\r\n本次使用普通 SSH。\r\n".as_bytes().to_vec()))?;
+                Ok(Capability::Absent)
+            }
+            _ => bail!("Relay Server 安装未完成"),
+        }
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn exit_reason(status: ExitStatus, persistent: bool) -> String {
+    if persistent {
+        match status.code() {
+            Some(0 | 4) => ENDED,
+            Some(2) => "会话已在其他连接中打开",
+            Some(3 | 255) | None => "服务器连接已断开",
+            _ => "无法接入远端持久会话",
+        }
+        .into()
+    } else if status.success() {
+        "SSH 会话已关闭".into()
+    } else {
+        format!("SSH 连接已断开 · {status}")
+    }
+}
+
+impl Worker {
+    fn terminal(
+        &mut self,
+        command: Command,
+        session: Option<(&str, Option<&Control>)>,
+    ) -> Result<String> {
+        let mut tty = self.start(command)?;
+        if let Some((id, control)) = session {
+            self.emit(Event::Persistent(id.to_owned()))?;
+            if let Some(control) = control {
+                discovery::after_attach(self, control);
+            }
+        }
+        let status = self.interact(&mut tty, None)?.context("SSH 退出状态丢失")?;
+        Ok(exit_reason(status, session.is_some()))
+    }
+
+    pub(super) fn ssh(
+        &mut self,
+        host: &SshHost,
+        jump: Option<&SshHost>,
+        relay: &Relay,
+    ) -> Result<String> {
+        if matches!(relay, Relay::Off) && jump.is_none() && host.credential.is_empty() {
+            return self.terminal(ordinary(host, None), None);
+        }
+        let control = Control::new()?;
+        let _master = control.authenticate(self, jump.unwrap_or(host), None)?;
+        let via = jump.is_some();
+        let enabled = match relay {
+            Relay::Off => Capability::Absent,
+            Relay::Auto(_) if via && host.user.is_empty() => Capability::Absent,
+            Relay::Auto(_) => control
+                .ready(self, relay, via)
+                .unwrap_or(Capability::Absent),
+            _ => control.ready(self, relay, via)?,
+        };
+        if enabled == Capability::Absent {
+            ensure!(
+                !matches!(relay, Relay::Resume(_) | Relay::End(_)),
+                "持久会话暂时不可用"
+            );
+            if via && !host.credential.is_empty() {
+                // Ordinary tunnels authenticate end-to-end from this computer.
+                let target = Control::new()?;
+                let _inner = target.authenticate(self, host, Some(&control))?;
+                return self.terminal(target.channel(true, None), None);
+            }
+            let cmd = if via {
+                ordinary(host, Some(&control))
+            } else {
+                control.channel(true, None)
+            };
+            return self.terminal(cmd, None);
+        }
+        if enabled == Capability::Shared {
+            if let Relay::Resume(id) | Relay::End(id) = relay {
+                // A saved profile or a background discovery result may be stale.
+                // Recheck routing metadata on the actual authenticated connection.
+                let sessions = discovery::parse(&control.request(self, LIST, &[])?)?;
+                let Some(found) = sessions.iter().find(|s| s.id == *id) else {
+                    return Ok(ENDED.into());
+                };
+                ensure!(
+                    discovery::matches_target(found, host, via),
+                    "远端会话与当前目标不符"
+                );
+            }
+        }
+        let command = r#"exec "$HOME/.local/bin/relay-server""#;
+        let (id, args) = match relay {
+            Relay::End(id) => {
+                control.request(self, &format!("{command} end {id}"), &[])?;
+                return Ok(ENDED.into());
+            }
+            Relay::Resume(id) => (id, format!("resume {id}")),
+            Relay::Auto(id) | Relay::Install(id) => {
+                if let Some(gateway) = jump {
+                    let port = port(host);
+                    let route = format!("{id} {} {port} {}", hostname(&host.host), host.user);
+                    control.prepare_jump(
+                        self,
+                        host,
+                        gateway,
+                        &route,
+                        enabled == Capability::Shared,
+                    )?;
+                    (id, format!("jump {route}"))
+                } else {
+                    (id, format!("attach {id}"))
+                }
+            }
+            Relay::Off => unreachable!(),
+        };
+        self.terminal(
+            control.channel(true, Some(&format!("{command} {args}"))),
+            Some((id, (enabled == Capability::Shared).then_some(&control))),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn relay_argument_validation() {
+        let id = session_id();
+        let via = SshHost {
+            host: "gw".into(),
+            ..Default::default()
+        };
+        let mut target = SshHost {
+            host: "[::1]".into(),
+            user: "dev".into(),
+            ..Default::default()
+        };
+        assert_eq!(hostname(&target.host), "::1");
+        assert!(validate(&target, Some(&via), &Relay::Install(id.clone())).is_ok());
+        assert!(validate(&target, None, &Relay::End(format!("{id};id"))).is_err());
+        for invalid in ["-V", "x;y", "$(touch x)", "a b", "host\ncmd", "host'"] {
+            target.host = invalid.into();
+            assert!(validate(&target, None, &Relay::Auto(id.clone())).is_err());
+        }
+        target.host = "localhost".into();
+        target.identity = "-----BEGIN PRIVATE KEY-----\nnot-a-path".into();
+        assert!(validate(&target, None, &Relay::Off).is_err());
+        assert!(serde_json::to_string(&target).is_err());
+    }
+}

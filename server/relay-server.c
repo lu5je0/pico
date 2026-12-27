@@ -3,7 +3,9 @@
  * R resumes an existing session only. A creates a session if absent.
  * J appends a fixed-size destination and only creates new SSH sessions.
  * After 'K' the server sends terminal output; client packets are D+bytes or W.
- * I lists sessions, T+prefix stops a unique match, X stops all sessions.
+ * I lists sessions, Q returns JSON metadata, T+prefix stops a unique match,
+ * X stops all sessions. P stages a jump password after V checks support.
+ * U is reserved for the verified askpass child of a pending SSH process.
  * The server does not execute command strings supplied over the socket. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -21,6 +23,8 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -30,7 +34,9 @@
 #include <unistd.h>
 
 enum { SLOTS=24, PEERS=48, IDLEN=32, PREFIX=8, BLOCK=16384, KEEP=32768, LINE=4096,
-       LIST_SIZE=(SLOTS+1)*80, DETACHED=3 };
+       LIST_SIZE=(SLOTS+1)*768, DETACHED=3, MAX_CLIENTS=16,
+       OUTPUT=256*1024, INPUT=4*BLOCK, DRAINING=-2,
+       SECRET_MAX=4096, PREPARE_TTL=60000 };
 static volatile sig_atomic_t stopping, resized;
 static struct sockaddr_un addr = { .sun_family = AF_UNIX };
 static void stop(int sig) { (void)sig; stopping=1; }
@@ -87,6 +93,100 @@ static bool destination_args(struct destination *to,const char *host,const char 
     memcpy(to->user,user,u+1);
     struct in6_addr ip;
     return valid_destination(to) && (!bracketed || inet_pton(AF_INET6,to->host,&ip)==1);
+}
+/* A ticket is consumed by precisely one matching SSH child. Password storage
+ * is anonymous, locked and excluded from fork, core dumps and the PTY mirror. */
+enum { PREPARE_HEADER=1+IDLEN+sizeof(struct destination) };
+struct ticket {
+    char id[IDLEN];
+    struct destination to;
+    unsigned char *secret;
+    size_t len;
+    long long expires;
+    pid_t ssh;
+    int executable;
+};
+static struct ticket tickets[SLOTS];
+static void wipe(void *data,size_t len) {
+    volatile unsigned char *p=data;
+    while (len--) *p++=0;
+}
+static void forget(struct ticket *t) {
+    if (!t || !t->secret) return;
+    wipe(t->secret,SECRET_MAX);
+    munmap(t->secret,SECRET_MAX);
+    if (t->executable>=0) close(t->executable);
+    memset(t,0,sizeof(*t));
+}
+static struct ticket *lookup_ticket(const char *id) {
+    for (int i=0;i<SLOTS;i++) if (tickets[i].secret && !memcmp(tickets[i].id,id,IDLEN))
+        return &tickets[i];
+    return NULL;
+}
+static bool valid_password(const unsigned char *data,size_t len) {
+    return len && len<=SECRET_MAX && !memchr(data,0,len) &&
+           !memchr(data,'\r',len) && !memchr(data,'\n',len);
+}
+static unsigned char *secure_page(void) {
+    unsigned char *data=mmap(NULL,SECRET_MAX,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (data==MAP_FAILED) return NULL;
+    if (mlock(data,SECRET_MAX) || madvise(data,SECRET_MAX,MADV_DONTDUMP) ||
+            madvise(data,SECRET_MAX,MADV_DONTFORK)) {
+        munmap(data,SECRET_MAX);
+        return NULL;
+    }
+    return data;
+}
+/* Resolve once, then execute the same file descriptor. Skip relative PATH
+ * entries and refuse scripts or group/world-writable clients in password mode. */
+static int ssh_executable(void) {
+    const char *path=getenv("PATH");
+    char file[PATH_MAX];
+    while (path && *path) {
+        size_t len=strcspn(path,":");
+        if (*path=='/' && len+5<=sizeof(file)) {
+            memcpy(file,path,len);
+            memcpy(file+len,"/ssh",5);
+            int fd=open(file,O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+            if (fd>=0) {
+                struct stat st;
+                char magic[4];
+                if (!fstat(fd,&st) && S_ISREG(st.st_mode) && !(st.st_mode&0022) &&
+                        !access(file,X_OK) && pread(fd,magic,4,0)==4 && !memcmp(magic,"\177ELF",4))
+                    return fd;
+                close(fd);
+                return -1;
+            }
+        }
+        path=path[len]?path+len+1:NULL;
+    }
+    return -1;
+}
+static bool same_image(pid_t pid,int fd) {
+    char file[64];
+    struct stat a,b;
+    snprintf(file,sizeof(file),"/proc/%ld/exe",(long)pid);
+    return !stat(file,&a) && !fstat(fd,&b) && a.st_dev==b.st_dev && a.st_ino==b.st_ino;
+}
+static pid_t helper_parent(int fd) {
+    // The daemon trusts neither an ID nor a claimed PID from the helper.
+    struct ucred cr;
+    socklen_t len=sizeof(cr);
+    if (getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&cr,&len) || len!=sizeof(cr) ||
+            cr.uid!=getuid() || cr.pid<=1) return 0;
+    int exe=open("/proc/self/exe",O_PATH|O_CLOEXEC);
+    if (exe<0) return 0;
+    bool same=same_image(cr.pid,exe);
+    close(exe);
+    if (!same) return 0;
+    char path[64],line[256];
+    snprintf(path,sizeof(path),"/proc/%ld/status",(long)cr.pid);
+    FILE *f=fopen(path,"re");
+    if (!f) return 0;
+    int parent=0;
+    while (fgets(line,sizeof(line),f)) if (sscanf(line,"PPid: %d",&parent)==1) break;
+    fclose(f);
+    return parent;
 }
 static bool same_user(int fd) {
     struct ucred cr;
@@ -275,27 +375,46 @@ static void remember(struct history *h,const unsigned char *data,size_t n) {
         h->line[h->len++]=(char)c;
     }
 }
-struct peer { int fd,slot; long long deadline; };
+/* A peer owns its output, including snapshots. A lagging display can be
+ * resynchronized without blocking other readers or losing PTY input. */
+struct peer {
+    int fd,slot;
+    long long deadline;
+    struct winsize size;
+    uint64_t focus;
+    unsigned head, queued;
+    bool behind;
+};
 struct session {
     char id[IDLEN];
     pid_t pid;
-    int fd, peer;
-    bool exited, jump;
+    int fd, owner;
+    bool exited;
     long long terminate;
+    time_t activity;
+    struct destination to;
     GhosttyTerminal vt;
     struct history history;
-    unsigned char out[KEEP+LINE+128], in[BLOCK];
-    unsigned outlen, inlen;
+    unsigned char in[INPUT];
+    unsigned inlen;
 };
 static struct peer peers[PEERS];
+static unsigned char output[PEERS][OUTPUT];
 static struct session sessions[SLOTS];
-static void write_history(struct session *s,struct history *h) {
-    memcpy(s->out+s->outlen,h->carry,h->carry_len);
-    s->outlen+=h->carry_len;
-    for (unsigned i=0;i<h->used;i++) s->out[s->outlen++]=h->ring[(h->off+i)%KEEP];
+static uint64_t focus;
+static unsigned clients(int slot) {
+    unsigned count=0;
+    for (int p=0;p<PEERS;p++) if (peers[p].slot==slot) count++;
+    return count;
+}
+static void write_history(int p,struct history *h) {
+    struct peer *c=&peers[p];
+    memcpy(output[p]+c->queued,h->carry,h->carry_len);
+    c->queued+=h->carry_len;
+    for (unsigned i=0;i<h->used;i++) output[p][c->queued++]=h->ring[(h->off+i)%KEEP];
     if (!h->utf && replayable(h)) {
-        memcpy(s->out+s->outlen,h->line,h->len);
-        s->outlen+=h->len;
+        memcpy(output[p]+c->queued,h->line,h->len);
+        c->queued+=h->len;
     }
 }
 static bool screen_size(const struct winsize *ws) {
@@ -313,7 +432,8 @@ static void init_screen(struct session *s,const struct winsize *ws) {
     ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,&lines);
     s->vt=vt;
 }
-static bool snapshot(struct session *s) {
+static bool snapshot(struct session *s,int p) {
+    struct peer *c=&peers[p];
     GhosttyTerminal vt=s->vt;
     if (!vt) return false;
     GhosttyFormatter fmt=NULL;
@@ -346,37 +466,52 @@ static bool snapshot(struct session *s) {
     filtered.formatted=true;
     remember(&filtered,buf,count);
     if (screen==GHOSTTY_TERMINAL_SCREEN_ALTERNATE) {
-        memcpy(s->out,"\033[?1049h",8);
-        s->outlen=8;
+        memcpy(output[p]+c->queued,"\033[?1049h",8);
+        c->queued+=8;
     }
-    write_history(s,&filtered);
+    write_history(p,&filtered);
     unsigned shape=cursor.visual_style==GHOSTTY_CURSOR_STYLE_BAR?5:
                    cursor.visual_style==GHOSTTY_CURSOR_STYLE_UNDERLINE?3:1;
-    int n=snprintf((char*)s->out+s->outlen,sizeof(s->out)-s->outlen,
+    int n=snprintf((char*)output[p]+c->queued,OUTPUT-c->queued,
                    "\033[%u;%uH\033[%u q\033[?25%c",y+1u,x+1u,shape+!cursor.blinking,visible?'h':'l');
-    if (n>0 && (size_t)n<sizeof(s->out)-s->outlen) { s->outlen+=(unsigned)n; ok=true; }
+    if (n>0 && (size_t)n<OUTPUT-c->queued) { c->queued+=(unsigned)n; ok=true; }
 done:
     if (render) ghostty_render_state_free(render);
     if (fmt) ghostty_formatter_free(fmt);
     return ok;
 }
-static void replay(struct session *s) {
-    s->outlen=0;
-    if (snapshot(s)) return;
-    s->outlen=0;
-    write_history(s,&s->history);
+static void replay(struct session *s,int p,bool reset) {
+    struct peer *c=&peers[p];
+    // Cancel an incomplete stream before repainting an overrun display.
+    const char clear[]="\030\033c";
+    c->head=0;
+    c->behind=false;
+    unsigned prefix=reset?sizeof(clear)-1:0;
+    if (prefix) memcpy(output[p],clear,prefix);
+    c->queued=prefix;
+    if (snapshot(s,p)) return;
+    c->queued=prefix;
+    write_history(p,&s->history);
 }
+static void resize_session(struct session *s,struct winsize *ws,bool redraw);
 static void detach(int p) {
-    if (peers[p].slot>=0) {
-        struct session *s=&sessions[peers[p].slot];
-        s->peer=-1; s->outlen=0;
-    }
+    int slot=peers[p].slot;
     close(peers[p].fd);
     peers[p]=(struct peer){.fd=-1,.slot=-1};
+    if (slot<0 || sessions[slot].owner!=p) return;
+    // When the active viewer leaves, restore the last other viewer's grid.
+    struct session *s=&sessions[slot];
+    s->owner=-1;
+    for (int i=0;i<PEERS;i++)
+        if (peers[i].slot==slot && (s->owner<0 || peers[i].focus>peers[s->owner].focus))
+            s->owner=i;
+    if (s->owner>=0) resize_session(s,&peers[s->owner].size,false);
 }
 static void close_session(struct session *s) {
+    forget(lookup_ticket(s->id));
     if (s->vt) { ghostty_terminal_free(s->vt); s->vt=NULL; }
-    if (s->peer>=0) detach(s->peer);
+    s->owner=-1;
+    for (int p=0;p<PEERS;p++) if (peers[p].slot==s-sessions) detach(p);
     if (s->fd>=0) {
         pid_t fg=tcgetpgrp(s->fd);
         if (fg>1 && fg!=s->pid && getsid(fg)==s->pid) kill(-fg,SIGHUP);
@@ -393,12 +528,13 @@ static void reap(void) {
     while ((pid=waitpid(-1,NULL,WNOHANG))>0) {
         for (int i=0;i<SLOTS;i++) if (sessions[i].pid==pid) {
             struct session *s=&sessions[i];
+            forget(lookup_ticket(s->id));
             s->exited=true;
             if (s->fd<0) memset(s,0,sizeof(*s));
         }
     }
 }
-static void exec_child(struct destination *to) {
+static void exec_child(struct destination *to,struct ticket *ticket) {
     const char *shell=getenv("SHELL"), *home=getenv("HOME");
     struct passwd pw,*found=NULL;
     char storage[16384],arg[256];
@@ -416,6 +552,28 @@ static void exec_child(struct destination *to) {
     unsetenv("LISTEN_PID"); unsetenv("LISTEN_FDS"); unsetenv("NOTIFY_SOCKET");
     on(SIGPIPE,SIG_DFL); on(SIGINT,SIG_DFL); on(SIGTERM,SIG_DFL); on(SIGHUP,SIG_DFL);
     if (to) {
+        if (ticket) {
+            struct rlimit core={0,0};
+            if (setrlimit(RLIMIT_CORE,&core)) _exit(126);
+            char helper[PATH_MAX];
+            ssize_t n=readlink("/proc/self/exe",helper,sizeof(helper)-1);
+            if (n<=0 || n>=(ssize_t)sizeof(helper)-1) _exit(126);
+            helper[n]=0;
+            unsetenv("SSH_AUTH_SOCK");
+            unsetenv("SSH_ASKPASS_PROMPT");
+            if (setenv("SSH_ASKPASS",helper,1) || setenv("SSH_ASKPASS_REQUIRE","force",1) ||
+                    setenv("RELAY_ASKPASS_HELPER","1",1) || setenv("LC_ALL","C",1)) _exit(126);
+            // Do not let host aliases, proxy commands or another auth method
+            // redirect the saved password. OpenSSH still verifies known_hosts.
+            char *args[]={"ssh","-F","/dev/null","-tt","-oStrictHostKeyChecking=ask",
+                          "-oUserKnownHostsFile=${HOME}/.ssh/known_hosts","-oForwardAgent=no",
+                          "-oClearAllForwardings=yes","-oServerAliveInterval=30",
+                          "-oNumberOfPasswordPrompts=1","-oKbdInteractiveAuthentication=no",
+                          "-oPubkeyAuthentication=no","-oPreferredAuthentications=password",
+                          "-p",to->port,"-l",to->user,"--",to->host,NULL};
+            fexecve(ticket->executable,args,environ);
+            _exit(127);
+        }
         char *args[]={"ssh","-tt","-oStrictHostKeyChecking=ask","-oForwardAgent=no",
                       "-oClearAllForwardings=yes","-oServerAliveInterval=30",
                       "-p",to->port,"-l",to->user,"--",to->host,NULL};
@@ -434,13 +592,22 @@ static void exec_child(struct destination *to) {
     _exit(127);
 }
 static bool start_session(struct session *s,const char *id,struct winsize *ws,struct destination *to) {
+    struct ticket *ticket=lookup_ticket(id);
+    if (ticket && (!to || ticket->ssh || ticket->expires<=now() ||
+            strcmp(ticket->to.host,to->host) || strcmp(ticket->to.user,to->user) ||
+            strcmp(ticket->to.port,to->port))) {
+        forget(ticket);
+        return false;
+    }
     int master;
     pid_t pid=forkpty(&master,NULL,NULL,ws);
-    if (!pid) exec_child(to);
-    if (pid<0) return false;
+    if (!pid) exec_child(to,ticket);
+    if (pid<0) { forget(ticket); return false; }
+    if (ticket) ticket->ssh=pid;
     memset(s,0,sizeof(*s));
     memcpy(s->id,id,IDLEN);
-    s->pid=pid; s->fd=master; s->peer=-1; s->jump=to!=NULL;
+    s->pid=pid; s->fd=master; s->owner=-1; s->activity=time(NULL);
+    if (to) s->to=*to;
     if (fcntl(master,F_SETFD,FD_CLOEXEC) || fcntl(master,F_SETFL,O_NONBLOCK)) {
         close_session(s); return false;
     }
@@ -480,19 +647,38 @@ static int short_id(const struct session *s) {
     }
     return len;
 }
-static void list_sessions(int p) {
-    char buf[LIST_SIZE]="KID\tPID\tSTATE\tROWS\tCOLS\n";
-    size_t len=strlen(buf);
+static void list_sessions(int p,bool json) {
+    // valid_destination permits only a safe ASCII subset in host/user. The
+    // initial zeroed destination represents direct logins. Never expose text.
+    char buf[LIST_SIZE];
+    size_t len=(size_t)snprintf(buf,sizeof(buf),"%s",json?
+        "K{\"version\":1,\"sessions\":[" : "KID\tPID\tSTATE\tROWS\tCOLS\n");
+    bool first=true;
     for (int i=0;i<SLOTS;i++) {
         const struct session *s=&sessions[i];
         if (!active(s)) continue;
         struct winsize ws={0};
         ioctl(s->fd,TIOCGWINSZ,&ws);
-        int n=snprintf(buf+len,sizeof(buf)-len,"%.*s\t%ld\t%s\t%u\t%u\n",
-                       short_id(s),s->id,(long)s->pid,s->peer>=0?"attached":"detached",
+        unsigned count=clients(i);
+        int n;
+        if (json) {
+            n=snprintf(buf+len,sizeof(buf)-len,
+                       "%s{\"id\":\"%.*s\",\"pid\":%ld,\"clients\":%u,\"rows\":%u,\"cols\":%u,"
+                       "\"host\":\"%s\",\"user\":\"%s\",\"port\":%d,\"last_activity\":%lld}",
+                       first?"":",",IDLEN,s->id,(long)s->pid,count,(unsigned)ws.ws_row,
+                       (unsigned)ws.ws_col,s->to.host,s->to.user,atoi(s->to.port),(long long)s->activity);
+        } else {
+            n=snprintf(buf+len,sizeof(buf)-len,"%.*s\t%ld\t%s\t%u\t%u\n",
+                       short_id(s),s->id,(long)s->pid,count?"attached":"detached",
                        (unsigned)ws.ws_row,(unsigned)ws.ws_col);
+        }
         if (n<0 || (size_t)n>=sizeof(buf)-len) { reply(p,'E'); return; }
         len+=(size_t)n;
+        first=false;
+    }
+    if (json) {
+        if (sizeof(buf)-len<3) { reply(p,'E'); return; }
+        memcpy(buf+len,"]}\n",3); len+=3;
     }
     send(peers[p].fd,buf,len,MSG_NOSIGNAL);
     detach(p);
@@ -510,12 +696,73 @@ static void stop_session(int p,const char *prefix,size_t len) {
     close_session(match);
     reply(p,'K');
 }
+static bool prepare_jump(const char *data,unsigned char *password,size_t n) {
+    struct destination to;
+    if (n<=PREPARE_HEADER || n>PREPARE_HEADER+SECRET_MAX || !valid_prefix(data+1,IDLEN)) return false;
+    memcpy(&to,data+1+IDLEN,sizeof(to));
+    size_t len=n-PREPARE_HEADER;
+    if (!valid_destination(&to) || !valid_password(password,len) || lookup_ticket(data+1)) return false;
+    struct ticket *t=NULL;
+    for (int i=0;i<SLOTS;i++) {
+        if (sessions[i].pid && !memcmp(sessions[i].id,data+1,IDLEN)) return false;
+        if (!tickets[i].secret) t=&tickets[i];
+    }
+    if (!t) return false;
+    int executable=ssh_executable();
+    if (executable<0) return false;
+    t->secret=password;
+    memcpy(t->id,data+1,IDLEN);
+    t->to=to;
+    t->len=len;
+    t->expires=now()+PREPARE_TTL;
+    t->executable=executable;
+    return true;
+}
+/* Read directly into locked storage rather than a pageable staging buffer.
+ * The password remains in this same allocation until consumed or expired. */
+static void receive_prepare(int p) {
+    unsigned char *password=secure_page();
+    if (!password) { reply(p,'E'); return; }
+    char header[PREPARE_HEADER];
+    struct iovec parts[]={{header,sizeof(header)},{password,SECRET_MAX}};
+    struct msghdr msg={.msg_iov=parts,.msg_iovlen=2};
+    ssize_t n=recvmsg(peers[p].fd,&msg,MSG_TRUNC);
+    if (n>0 && prepare_jump(header,password,(size_t)n)) {
+        reply(p,'K');
+    } else {
+        wipe(password,SECRET_MAX);
+        munmap(password,SECRET_MAX);
+        reply(p,'E');
+    }
+}
+static void askpass_request(int p,const char *prompt,size_t len) {
+    int fd=peers[p].fd;
+    pid_t parent=helper_parent(fd);
+    if (parent>1) for (int i=0;i<SLOTS;i++) {
+        struct ticket *t=&tickets[i];
+        if (!t->secret || t->ssh!=parent) continue;
+        char expected[544];
+        int size=snprintf(expected,sizeof(expected),"%s@%s's password: ",t->to.user,t->to.host);
+        if (size>0 && (size_t)size==len && !memcmp(expected,prompt,len) &&
+                t->expires>now() && same_image(parent,t->executable))
+            send(fd,t->secret,t->len,MSG_NOSIGNAL);
+        // One request, including a bad prompt or a failed send, uses the ticket.
+        forget(t);
+        break;
+    }
+    detach(p);
+}
 static void request(int p,const char *buf,ssize_t n) {
-    if (n==1 && (buf[0]=='S' || buf[0]=='C')) { reply(p,'K'); return; }
-    if (n==1 && buf[0]=='I') { list_sessions(p); return; }
+    if (buf[0]=='U') { askpass_request(p,buf+1,n-1); return; }
+    if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V')) { reply(p,'K'); return; }
+    if (n==1 && buf[0]=='I') { list_sessions(p,false); return; }
+    if (buf[0]=='Q' && (n==1 || (n==2 && buf[1]==1))) { list_sessions(p,true); return; }
     if (buf[0]=='T') { stop_session(p,buf+1,n-1); return; }
     if (n==1 && buf[0]=='X') {
-        for (int i=0;i<SLOTS;i++) if (active(&sessions[i])) close_session(&sessions[i]);
+        for (int i=0;i<SLOTS;i++) {
+            forget(&tickets[i]);
+            if (active(&sessions[i])) close_session(&sessions[i]);
+        }
         reply(p,'K'); return;
     }
     bool end=buf[0]=='E',resume=buf[0]=='R',jump=buf[0]=='J';
@@ -524,7 +771,10 @@ static void request(int p,const char *buf,ssize_t n) {
     if ((!end && !resume && !jump && buf[0]!='A') || (size_t)n!=expected ||
         !valid_prefix(buf+1,IDLEN)) { reply(p,'E'); return; }
     struct winsize ws={0};
-    if (!end) memcpy(&ws,buf+1+IDLEN,sizeof(ws));
+    if (!end) {
+        memcpy(&ws,buf+1+IDLEN,sizeof(ws));
+        if (!ws.ws_row || !ws.ws_col) { reply(p,'E'); return; }
+    }
     if (jump) {
         memcpy(&to,buf+1+IDLEN+sizeof(ws),sizeof(to));
         if (!valid_destination(&to)) { reply(p,'E'); return; }
@@ -535,57 +785,120 @@ static void request(int p,const char *buf,ssize_t n) {
         else if (!memcmp(sessions[i].id,buf+1,IDLEN)) match=i;
     }
     if (end) {
+        forget(lookup_ticket(buf+1));
         if (match>=0 && sessions[match].fd>=0) close_session(&sessions[match]);
         reply(p,'K'); return;
     }
     if (resume && (match<0 || !active(&sessions[match]) || sessions[match].exited)) {
         reply(p,'N'); return;
     }
+    // Reserve connection slots for status, list, end and stop commands.
+    unsigned total=0;
+    for (int i=0;i<PEERS;i++) if (peers[i].slot>=0) total++;
+    if (total>=PEERS-4) { reply(p,'L'); return; }
     if (match>=0) {
         struct session *s=&sessions[match];
-        /* Never turn a jump into a local shell, or silently change its target.
-         * Only R may resume an existing jump, without resending its destination. */
-        if (jump || (s->jump && !resume)) { reply(p,'B'); return; }
-        /* A just-disconnected peer may still have a pending POLLHUP in this round. */
-        if (s->peer>=0) {
-            char byte;
-            if (!recv(peers[s->peer].fd,&byte,1,MSG_PEEK|MSG_DONTWAIT)) detach(s->peer);
+        /* R explicitly shares a session. Keep the old A/J guard against
+         * accidental collisions and changing the target of an existing ID. */
+        if (jump || (s->to.host[0] && !resume) || s->fd<0 || s->exited) {
+            reply(p,'B'); return;
         }
-        if (s->fd<0 || s->peer>=0 || s->exited) { reply(p,'B'); return; }
-        resize_session(s,&ws,true);
-        replay(s);
+        for (int i=0;i<PEERS;i++) if (peers[i].slot==match) {
+            char byte;
+            if (!recv(peers[i].fd,&byte,1,MSG_PEEK|MSG_DONTWAIT)) detach(i);
+        }
+        unsigned count=clients(match);
+        if (count && !resume) { reply(p,'B'); return; }
+        if (count>=MAX_CLIENTS) { reply(p,'L'); return; }
+        resize_session(s,&ws,count==0);
+        replay(s,p,false);
     } else {
         match=free_slot;
         if (match<0) { reply(p,'L'); return; }
         if (!start_session(&sessions[match],buf+1,&ws,jump?&to:NULL)) { reply(p,'E'); return; }
     }
     peers[p].slot=match;
-    sessions[match].peer=p;
+    peers[p].size=ws;
+    peers[p].focus=++focus;
+    sessions[match].owner=p;
+    sessions[match].activity=time(NULL);
     reply(p,'K');
 }
 static bool retry(void) { return errno==EAGAIN || errno==EINTR; }
 static void peer_event(int p,short events) {
-    int fd=peers[p].fd,i=peers[p].slot;
-    struct session *s=i<0?NULL:&sessions[i];
-    if (events&POLLIN) {
+    struct peer *c=&peers[p];
+    int fd=c->fd;
+    struct session *s=c->slot<0?NULL:&sessions[c->slot];
+    if (events&(POLLERR|POLLNVAL)) { detach(p); return; }
+    // Recheck queue space: another viewer might have filled it since poll.
+    if ((events&POLLIN) && c->slot!=DRAINING && (!s || s->inlen<=INPUT-BLOCK)) {
         char b[1+BLOCK];
+        if (!s) {
+            ssize_t first=recv(fd,b,1,MSG_PEEK);
+            if (first<0 && retry()) return;
+            if (first==1 && b[0]=='P') { receive_prepare(p); return; }
+        }
         ssize_t n=recv(fd,b,sizeof(b),MSG_TRUNC);
         if (n<0 && retry()) return;
-        if (n<=0 || n>(ssize_t)sizeof(b)) { detach(p); return; }
-        if (!s) { request(p,b,n); return; }
-        if (b[0]=='D' && n>1 && !s->inlen) {
-            memcpy(s->in,b+1,n-1); s->inlen=(unsigned)n-1;
-        } else if (b[0]=='W' && n==1+sizeof(struct winsize)) {
-            struct winsize ws;
-            memcpy(&ws,b+1,sizeof(ws)); resize_session(s,&ws,false);
+        if (n<=0 || n>(ssize_t)sizeof(b)) { wipe(b,sizeof(b)); detach(p); return; }
+        if (!s) {
+            request(p,b,n);
+            wipe(b,n);
+            return;
+        }
+        bool resize=b[0]=='W' && n==1+sizeof(struct winsize);
+        if (b[0]=='D' && n>1) {
+            memcpy(s->in+s->inlen,b+1,n-1);
+            s->inlen+=(unsigned)n-1;
+        } else if (resize) {
+            memcpy(&c->size,b+1,sizeof(c->size));
+            if (!c->size.ws_row || !c->size.ws_col) { detach(p); return; }
         } else { detach(p); return; }
-    } else if (events&(POLLERR|POLLHUP|POLLNVAL)) { detach(p); return; }
-    if ((events&POLLOUT) && s && s->outlen) {
-        size_t len=s->outlen>BLOCK?BLOCK:s->outlen;
-        ssize_t n=send(fd,s->out,len,MSG_NOSIGNAL);
+        // The most recent input, resize or attachment owns the PTY geometry.
+        if (resize || s->owner!=p) resize_session(s,&c->size,false);
+        c->focus=++focus;
+        s->owner=p;
+        s->activity=time(NULL);
+    } else if (events&POLLHUP) { detach(p); return; }
+    if (events&POLLOUT) {
+        if (s && c->behind) replay(s,p,true);
+        if (!c->queued) return;
+        size_t len=c->queued>BLOCK?BLOCK:c->queued;
+        if (len>OUTPUT-c->head) len=OUTPUT-c->head;
+        ssize_t n=send(fd,output[p]+c->head,len,MSG_NOSIGNAL);
         if (n<0 && retry()) return;
         if (n!=(ssize_t)len) { detach(p); return; }
-        s->outlen-=len; memmove(s->out,s->out+len,s->outlen);
+        c->queued-=(unsigned)len;
+        c->head=(c->head+len)%OUTPUT;
+        if (c->slot==DRAINING && !c->queued) detach(p);
+    }
+}
+/* Keep normal PTY backpressure for a single reader and for simultaneous
+ * stalls. If one peer is healthy, no other peer may slow it down. */
+static bool can_read(int slot) {
+    bool connected=false;
+    for (int p=0;p<PEERS;p++) if (peers[p].slot==slot) {
+        if (!peers[p].behind && peers[p].queued<=OUTPUT-BLOCK) return true;
+        connected=true;
+    }
+    return !connected;
+}
+static void broadcast(int slot,const unsigned char *data,unsigned len) {
+    for (int p=0;p<PEERS;p++) {
+        struct peer *c=&peers[p];
+        if (c->slot!=slot || c->behind) continue;
+        if (len>OUTPUT-c->queued) {
+            // Replace only the slow viewer's backlog with a sanitized screen
+            // when its socket next becomes writable. Never replay raw controls.
+            c->behind=true;
+            c->queued=0;
+            continue;
+        }
+        unsigned start=(c->head+c->queued)%OUTPUT;
+        unsigned first=len>OUTPUT-start?OUTPUT-start:len;
+        memcpy(output[p]+start,data,first);
+        if (len>first) memcpy(output[p],data+first,len-first);
+        c->queued+=len;
     }
 }
 static void pty_event(struct session *s,short events) {
@@ -596,13 +909,26 @@ static void pty_event(struct session *s,short events) {
             memmove(s->in,s->in+n,s->inlen);
         } else if (n==0 || !retry()) { close_session(s); return; }
     }
-    if (!s->outlen && (events&(POLLIN|POLLHUP|POLLERR|POLLNVAL))) {
-        ssize_t n=read(s->fd,s->out,BLOCK);
+    if ((events&(POLLIN|POLLHUP|POLLERR|POLLNVAL)) && can_read(s-sessions)) {
+        unsigned char data[BLOCK];
+        ssize_t n=read(s->fd,data,sizeof(data));
         if (n>0) {
-            if (s->vt) ghostty_terminal_vt_write(s->vt,s->out,(size_t)n);
-            remember(&s->history,s->out,n);
-            if (s->peer>=0) s->outlen=(unsigned)n;
-        } else if (n==0 || !retry()) close_session(s);
+            if (s->vt) ghostty_terminal_vt_write(s->vt,data,(size_t)n);
+            remember(&s->history,data,n);
+            s->activity=time(NULL);
+            broadcast(s-sessions,data,(unsigned)n);
+        } else if (n==0 || !retry()) {
+            // A child may exit just after its last write. Drain pending output
+            // independently before closing, without keeping the PTY slot busy.
+            for (int p=0;p<PEERS;p++) if (peers[p].slot==s-sessions) {
+                if (peers[p].behind) replay(s,p,true);
+                if (peers[p].queued) {
+                    peers[p].slot=DRAINING;
+                    peers[p].deadline=now()+3000;
+                }
+            }
+            close_session(s);
+        }
     }
 }
 static int serve(void) {
@@ -611,6 +937,7 @@ static int serve(void) {
     on(SIGPIPE,SIG_IGN); on(SIGINT,stop); on(SIGTERM,stop); on(SIGHUP,stop);
     prctl(PR_SET_CHILD_SUBREAPER,1,0,0,0);
     for (int i=0;i<PEERS;i++) peers[i]=(struct peer){.fd=-1,.slot=-1};
+    unsigned turn=0;
     while (!stopping) {
         reap();
         struct pollfd fds[PEERS+SLOTS+1]={{fd,POLLIN,0}};
@@ -618,20 +945,23 @@ static int serve(void) {
         for (int p=0;p<PEERS;p++) {
             int slot=peers[p].slot;
             if (slot<0 && peers[p].fd>=0 && ts>peers[p].deadline) detach(p);
-            short events=(slot<0 || !sessions[slot].inlen)?POLLIN:0;
-            if (slot>=0 && sessions[slot].outlen) events|=POLLOUT;
+            short events=(slot==-1 || (slot>=0 && sessions[slot].inlen<=INPUT-BLOCK))?POLLIN:0;
+            if (peers[p].queued || peers[p].behind) events|=POLLOUT;
             fds[1+p]=(struct pollfd){peers[p].fd,events,0};
         }
         for (int i=0;i<SLOTS;i++) {
+            if (tickets[i].secret && ts>=tickets[i].expires) forget(&tickets[i]);
             struct session *s=&sessions[i];
             if (s->pid && s->fd<0 && s->terminate && ts>=s->terminate) {
                 kill(s->pid,SIGKILL); s->terminate=0;
             }
-            short events=(s->outlen?0:POLLIN)|(s->inlen?POLLOUT:0);
+            short events=(active(s) && can_read(i)?POLLIN:0)|(s->inlen?POLLOUT:0);
             fds[1+PEERS+i]=(struct pollfd){s->pid && events?s->fd:-1,events,0};
         }
         if (poll(fds,1+PEERS+SLOTS,500)<0) { if (errno==EINTR) continue; break; }
-        for (int p=0;p<PEERS;p++) {
+        turn=(turn+1)%PEERS;
+        for (int j=0;j<PEERS;j++) {
+            int p=(turn+j)%PEERS;
             struct pollfd *ev=&fds[1+p];
             if (ev->revents && ev->fd==peers[p].fd) peer_event(p,ev->revents);
         }
@@ -645,10 +975,11 @@ static int serve(void) {
             int p=0;
             while (p<PEERS && peers[p].fd>=0) p++;
             if (p==PEERS || !same_user(c)) close(c);
-            else peers[p]=(struct peer){c,-1,now()+3000};
+            else peers[p]=(struct peer){.fd=c,.slot=-1,.deadline=now()+3000};
         }
     }
     close(fd); unlink(addr.sun_path);
+    for (int i=0;i<SLOTS;i++) forget(&tickets[i]);
     for (int i=0;i<SLOTS;i++) if (sessions[i].pid && sessions[i].fd>=0) close_session(&sessions[i]);
     return stopping?0:1;
 }
@@ -694,6 +1025,93 @@ static int proxy(int sock) {
         } else if (fds[0].revents) return DETACHED;
     }
 }
+static int connect_daemon(void) {
+    int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
+    struct timeval limit={.tv_sec=1};
+    if (fd<0) return -1;
+    if (setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&limit,sizeof(limit)) ||
+        setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&limit,sizeof(limit)) ||
+        connect(fd,(void*)&addr,sizeof(addr)) || !same_user(fd)) {
+        close(fd); return -1;
+    }
+    return fd;
+}
+static int send_password(const char *id,const struct destination *to) {
+    if (isatty(STDIN_FILENO)) return 1;
+    unsigned char *data=secure_page();
+    if (!data) return 1;
+    int rc=1,fd=-1;
+    size_t len=0;
+    for (;;) {
+        unsigned char extra;
+        ssize_t n=read(0,len==SECRET_MAX?&extra:data+len,len==SECRET_MAX?1:SECRET_MAX-len);
+        wipe(&extra,sizeof(extra));
+        if (n<0 && errno==EINTR) continue;
+        if (n<0 || (n>0 && len==SECRET_MAX)) goto done;
+        if (!n) break;
+        len+=n;
+    }
+    if (!valid_password(data,len) || (fd=connect_daemon())<0) goto done;
+    char header[PREPARE_HEADER]={'P'},response;
+    memcpy(header+1,id,IDLEN);
+    memcpy(header+1+IDLEN,to,sizeof(*to));
+    struct iovec parts[]={{header,sizeof(header)},{data,len}};
+    struct msghdr msg={.msg_iov=parts,.msg_iovlen=2};
+    if (sendmsg(fd,&msg,MSG_NOSIGNAL)==(ssize_t)(sizeof(header)+len) &&
+            recv(fd,&response,1,MSG_TRUNC)==1 && response=='K') rc=0;
+done:
+    wipe(data,SECRET_MAX);
+    munmap(data,SECRET_MAX);
+    if (fd>=0) close(fd);
+    return rc;
+}
+static bool write_all(int fd,const void *data,size_t len) {
+    const unsigned char *p=data;
+    while (len) {
+        ssize_t n=write(fd,p,len);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) return false;
+        len-=n; p+=n;
+    }
+    return true;
+}
+static int confirm_host(const char *prompt) {
+    // OpenSSH force-askpass sends host-key questions to the helper too.
+    // Let the user inspect the complete fingerprint and type an explicit yes.
+    int tty=open("/dev/tty",O_RDWR|O_NOCTTY|O_CLOEXEC);
+    if (tty<0) return 1;
+    char answer[16]={0};
+    size_t len=strlen(prompt);
+    bool yes=len<=4096 && write_all(tty,prompt,len) &&
+             read(tty,answer,sizeof(answer))==4 && !memcmp(answer,"yes\n",4);
+    close(tty);
+    wipe(answer,sizeof(answer));
+    return yes && write_all(1,"yes\n",4)?0:1;
+}
+static int askpass(const char *prompt) {
+    struct stat st;
+    if (fstat(STDOUT_FILENO,&st) || !S_ISFIFO(st.st_mode)) return 1;
+    const char *kind=getenv("SSH_ASKPASS_PROMPT");
+    if (!strncmp(prompt,"The authenticity of host '",26) && strstr(prompt,"fingerprint") &&
+        strstr(prompt,"(yes/no") && (!kind || !strcmp(kind,"confirm"))) return confirm_host(prompt);
+    if (kind && *kind) return 1;
+    size_t len=strlen(prompt);
+    if (!len || len>543) return 1;
+    int fd=connect_daemon();
+    if (fd<0) return 1;
+    char request[544]={'U'};
+    memcpy(request+1,prompt,len);
+    unsigned char *data=secure_page();
+    if (!data) { close(fd); return 1; }
+    ssize_t n=send(fd,request,len+1,MSG_NOSIGNAL)==(ssize_t)len+1?
+        recv(fd,data,SECRET_MAX,MSG_TRUNC):-1;
+    close(fd);
+    int rc=n>0 && valid_password(data,(size_t)n) && write_all(1,data,n) &&
+           write_all(1,"\n",1)?0:1;
+    wipe(data,SECRET_MAX);
+    munmap(data,SECRET_MAX);
+    return rc;
+}
 static int client(char op,const char *id,const struct destination *to) {
     // The installer locks the same directory while checking for an idle
     // daemon. Release the shared lock on acknowledgement, before PTY I/O.
@@ -706,16 +1124,13 @@ static int client(char op,const char *id,const struct destination *to) {
             if ((guard<0 && errno!=ENOENT) || (guard>=0 && flock(guard,LOCK_SH))) return 1;
         }
     }
-    int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
-    struct timeval limit={.tv_sec=1};
-    if (fd<0 || setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&limit,sizeof(limit)) ||
-        setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&limit,sizeof(limit)) ||
-        connect(fd,(void*)&addr,sizeof(addr)) || !same_user(fd)) return 1;
+    int fd=connect_daemon();
+    if (fd<0) return 1;
     char command[1+IDLEN+sizeof(struct winsize)+sizeof(*to)]={op}, response[LIST_SIZE];
     size_t len=1;
     if (id) { size_t size=strlen(id); memcpy(command+1,id,size); len+=size; }
     struct termios cooked,raw;
-    bool terminal=op=='A' || op=='R' || op=='J';
+    bool terminal=op=='A' || op=='R' || op=='J', listing=op=='I' || op=='Q';
     if (terminal) {
         on(SIGINT,stop); on(SIGTERM,stop); on(SIGHUP,stop); on(SIGWINCH,winch);
         if (tcgetattr(0,&cooked) || !get_size(command+len)) return 1;
@@ -724,14 +1139,17 @@ static int client(char op,const char *id,const struct destination *to) {
         len+=sizeof(struct winsize);
     }
     if (op=='J') { memcpy(command+len,to,sizeof(*to)); len+=sizeof(*to); }
+    // Require the complete sharing protocol, not an older experimental
+    // daemon which can list sessions but cannot prepare a jump password.
+    if (op=='Q') command[len++]=1;
     int result=1;
     if (send(fd,command,len,MSG_NOSIGNAL)==(ssize_t)len) {
         ssize_t n=recv(fd,response,sizeof(response),MSG_TRUNC);
         if (guard>=0) close(guard);
-        if (n>1 && n<=(ssize_t)sizeof(response) && op=='I' && response[0]=='K') {
+        if (n>1 && n<=(ssize_t)sizeof(response) && listing && response[0]=='K') {
             if (fwrite(response+1,1,n-1,stdout)==(size_t)n-1 && !fflush(stdout)) result=0;
-        } else if (n==1 && response[0]=='K' && op!='I') {
-            limit.tv_sec=0; setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&limit,sizeof(limit));
+        } else if (n==1 && response[0]=='K' && !listing) {
+            struct timeval limit={0}; setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&limit,sizeof(limit));
             result=terminal?proxy(fd):0;
         } else if (n==1 && response[0]=='B') {
             fputs("Relay SSH: session already attached or closing\r\n",stderr); result=2;
@@ -741,7 +1159,7 @@ static int client(char op,const char *id,const struct destination *to) {
             fputs("No matching session.\r\n",stderr); result=4;
         } else if (n==1 && response[0]=='E' && op=='J')
             fputs("Relay SSH: jump rejected. After upgrading the gateway, restart relay-ssh.service to enable jump.\r\n",stderr);
-        else if (n==1 && response[0]=='E' && (op=='I' || op=='T' || op=='X' || op=='R'))
+        else if (n==1 && response[0]=='E' && (listing || op=='T' || op=='X' || op=='R'))
             fputs("Command unsupported by the running server. An update takes effect at its next start.\r\n",stderr);
     }
     if (terminal) tcsetattr(0,TCSANOW,&cooked);
@@ -750,28 +1168,39 @@ static int client(char op,const char *id,const struct destination *to) {
 }
 static void usage(FILE *out) {
     fputs("Relay SSH managed file: relay-server v1\n"
-          "Usage: relay-server list | ls\n"
+          "Usage: relay-server list [--json] | ls [--json]\n"
           "       relay-server stop PREFIX | stop --all  (keep the service running)\n"
+          "       relay-server prepare-jump ID HOST PORT USER  (password via non-tty stdin)\n"
           "       relay-server jump ID HOST PORT USER  (start SSH on this gateway; resume with resume ID)\n"
           "       relay-server attach ID | resume ID | end ID | serve | status | color-status | version\n"
           "ID is 32 lowercase hex digits. PREFIX is a unique 8-32 digit prefix.\n",out);
 }
 int main(int argc,char **argv) {
-    if (argc==2 && !strcmp(argv[1],"version")) { puts("relay-server 1.2.1"); return 0; }
+    if (argc==2 && getenv("RELAY_ASKPASS_HELPER")) {
+        struct rlimit core={0,0};
+        if (setrlimit(RLIMIT_CORE,&core)) return 1;
+        int dir=runtime(false);
+        if (dir<0) return 1;
+        int result=askpass(argv[1]);
+        close(dir);
+        return result;
+    }
+    if (argc==2 && !strcmp(argv[1],"version")) { puts("relay-server 1.3.0"); return 0; }
     if (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) { usage(stdout); return 0; }
     bool serving=argc==2 && !strcmp(argv[1],"serve");
     char op=0;
     const char *id=NULL;
     struct destination to={0};
-    if (argc==6 && !strcmp(argv[1],"jump") && strlen(argv[2])==IDLEN &&
+    if (argc==6 && (!strcmp(argv[1],"jump") || !strcmp(argv[1],"prepare-jump")) && strlen(argv[2])==IDLEN &&
         valid_prefix(argv[2],IDLEN) && destination_args(&to,argv[3],argv[4],argv[5])) {
-        op='J'; id=argv[2];
+        op=!strcmp(argv[1],"jump")?'J':'P'; id=argv[2];
     }
     if (argc==2 && !strcmp(argv[1],"status")) op='S';
     if (argc==2 && !strcmp(argv[1],"color-status")) op='C';
     if (argc==2 && (!strcmp(argv[1],"list") || !strcmp(argv[1],"ls"))) op='I';
     if (argc==3) {
-        if (!strcmp(argv[1],"stop") && !strcmp(argv[2],"--all")) op='X';
+        if ((!strcmp(argv[1],"list") || !strcmp(argv[1],"ls")) && !strcmp(argv[2],"--json")) op='Q';
+        else if (!strcmp(argv[1],"stop") && !strcmp(argv[2],"--all")) op='X';
         else if (valid_prefix(argv[2],strlen(argv[2]))) {
             id=argv[2];
             if (!strcmp(argv[1],"stop")) op='T';
@@ -784,10 +1213,11 @@ int main(int argc,char **argv) {
     umask(0077);
     int lock=runtime(serving);
     if (lock<0) {
-        if (op=='I' || op=='T' || op=='X') fputs("Relay Server unavailable for this user.\n",stderr);
+        if (op=='I' || op=='Q' || op=='T' || op=='X') fputs("Relay Server unavailable for this user.\n",stderr);
         return 1;
     }
-    int rc=serving?serve():client(op,id,&to);
+    // Never transmit credential material to a legacy daemon.
+    int rc=serving?serve():op=='P'?(client('V',NULL,NULL) || send_password(id,&to)):client(op,id,&to);
     close(lock);
     return rc;
 }

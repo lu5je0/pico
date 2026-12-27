@@ -39,9 +39,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** One transport per tab. A persistent jump runs the inner SSH client on the gateway. */
 public final class Ssh implements AutoCloseable {
     public interface Remote { String exec(String command, byte[] input) throws Exception; }
+    interface PinCheck { boolean matches(String host,int port,byte[] key); }
+    interface Inspection<T> { T read(Remote remote) throws Exception; }
+    static final String LIST_RELAY="exec \"$HOME/.local/bin/relay-server\" list --json";
     public interface Listener {
         default String prepareRelay(Remote remote) throws Exception { return null; }
         default Host targetCredentials(Host endpoint) throws Exception { return endpoint; }
+        // Only a new, validated persistent jump can request an authorized secret.
+        default byte[] jumpPassword() throws Exception { return null; }
+        default void jumpPasswordFailed() {}
         default boolean resuming() { return false; }
         // Called before authentication. The owner must check its pin or request first-use approval.
         boolean verify(String host, int port, String algorithm, byte[] key);
@@ -96,6 +102,33 @@ public final class Ssh implements AutoCloseable {
         writer.allowCoreThreadTimeOut(true);
     }
 
+    // A one-shot login for discovery. It never goes through run(), so a missing
+    // or unsupported service cannot fall back to opening a shell or a jump.
+    static <T> T inspect(Host owner,PinCheck pins,Inspection<T> query) throws Exception {
+        Ssh ssh=new Ssh(new Listener(){
+            public boolean verify(String host,int port,String algorithm,byte[] raw){
+                return pins.matches(host,port,raw);
+            }
+            public void connected(){}
+            public void data(byte[] ignored){}
+            public void ended(String ignored){}
+        });
+        ScheduledFuture<?> deadline=CLOCK.schedule(ssh::close,18,TimeUnit.SECONDS);
+        try{
+            ssh.login(owner,false);
+            return query.read(ssh.firstHop());
+        }finally{
+            deadline.cancel(false);
+            ssh.closed.set(true);
+            ssh.writer.shutdownNow();
+            ssh.disconnect();
+        }
+    }
+
+    // Reuse a live login via a separate non-PTY channel. In an ordinary
+    // direct-tcpip session destination is the *inner* host, never query it.
+    Remote firstHop(){return this::execute;}
+
     public void connect(Host target, Host jump, int cols, int rows) {
         connect(target, jump, cols, rows, 0, 0);
     }
@@ -128,8 +161,20 @@ public final class Ssh implements AutoCloseable {
             if (sessionId != null) {
                 if (listener.resuming()) attach=relayCommand("resume", sessionId);
                 else if (via) {
-                    attach=jumpCommand(sessionId, endpoints[0]);
+                    attach=jumpCommand("jump",sessionId, endpoints[0]);
                     if(attach==null){reason="跳板持久化会话需要标准主机名和用户名";return;}
+                    byte[] secret=listener.jumpPassword();
+                    if(secret!=null){
+                        try{
+                            if(closed.get())return;
+                            stage="跳板机密码授权";
+                            execute(jumpCommand("prepare-jump",sessionId,endpoints[0]),secret,true);
+                        }catch(InterruptedException interrupted){throw interrupted;}
+                        catch(Exception unavailable){
+                            if(closed.get()||!destination.isConnected())throw unavailable;
+                            listener.jumpPasswordFailed();
+                        }finally{Arrays.fill(secret,(byte)0);}
+                    }
                 } else attach=relayCommand("attach",sessionId);
             } else if (via) {
                 stage = "目标服务器";
@@ -202,13 +247,13 @@ public final class Ssh implements AutoCloseable {
         return "exec \"$HOME/.local/bin/relay-server\" "+verb+" "+id;
     }
 
-    private static String jumpCommand(String id,Host target){
+    private static String jumpCommand(String verb,String id,Host target){
         // These arguments pass through the gateway's login shell. Only allow
         // literal host/user tokens, never options, expansions or credentials.
         if(!target.host.matches("[A-Za-z0-9._:][A-Za-z0-9._:-]{0,254}")
                 || !target.user.matches("[A-Za-z0-9._][A-Za-z0-9._-]{0,254}")
                 || target.port<1 || target.port>65535)return null;
-        return relayCommand("jump",id)+" "+target.host+" "+target.port+" "+target.user;
+        return relayCommand(verb,id)+" "+target.host+" "+target.port+" "+target.user;
     }
 
     // A server may send EOF just before the exit-status channel request.
@@ -221,7 +266,10 @@ public final class Ssh implements AutoCloseable {
     // This bounded non-PTY channel carries only fixed commands and the bundled installer.
     // For ordinary direct-tcpip connections the probe precedes the inner login.
     private String execute(String command,byte[] input) throws Exception {
-        Session session=destination;
+        return execute(command,input,false);
+    }
+    private String execute(String command,byte[] input,boolean sensitive) throws Exception {
+        Session session=gateway!=null?gateway:destination;
         if(closed.get()||session==null||!session.isConnected())throw new IOException("SSH 已断开");
         ChannelExec exec=(ChannelExec)session.openChannel("exec");
         // The installer streams a static binary including the terminal engine.
@@ -234,10 +282,14 @@ public final class Ssh implements AutoCloseable {
             exec.connect(10000);
             ByteArrayOutputStream out=new ByteArrayOutputStream();
             byte[] block=new byte[1024];
-            for(int n;(n=stream.read(block))!=-1;){
-                if(out.size()+n>8192)throw new IOException("安装响应过长");
-                out.write(block,0,n);
-            }
+            int limit=LIST_RELAY.equals(command)?65536:8192;
+            int total=0;
+            try{
+                for(int n;(n=stream.read(block))!=-1;){
+                    if((total+=n)>limit)throw new IOException("服务器响应过长");
+                    if(!sensitive)out.write(block,0,n);
+                }
+            }finally{if(sensitive)Arrays.fill(block,(byte)0);}
             if(exitStatus(exec)!=0)throw new IOException("远程命令未成功");
             return new String(out.toByteArray(),StandardCharsets.UTF_8).trim();
         } finally { deadline.cancel(false);exec.disconnect(); }

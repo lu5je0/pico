@@ -15,7 +15,7 @@ wait_ready() {
     done
     return 1
 }
-color_ready() { "$bin" color-status >/dev/null 2>&1; }
+sharing_ready() { "$bin" list --json >/dev/null 2>&1; }
 idle() {
     # Preserve the trailing newline with a sentinel. Empty, truncated or
     # unfamiliar output cannot prove that there are no detached sessions.
@@ -132,7 +132,7 @@ UNIT
             echo RELAY_PENDING
             return
         fi
-        if color_ready; then
+        if sharing_ready; then
             echo RELAY_READY
             return
         fi
@@ -142,7 +142,7 @@ UNIT
         fi
         systemctl --user restart "$name"
     fi
-    wait_ready && color_ready || fail "updated Relay Server did not become ready; see journalctl --user -u $name"
+    wait_ready && sharing_ready || fail "updated Relay Server did not become ready; see journalctl --user -u $name"
     echo RELAY_READY
 }
 install_relay </dev/null
