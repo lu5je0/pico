@@ -76,6 +76,12 @@ final class RelaySessions {
             return first.optInt("jump")==0&&gateway.equals(endpoint(first));
         }
 
+        JSONObject savedTarget(JSONObject first,Iterable<JSONObject> profiles){
+            if(!owns(first))return null;
+            for(JSONObject target:profiles)if(selected.matches(target,first))return target;
+            return null;
+        }
+
         boolean matches(JSONObject first,Entry fresh){
             return owns(first)&&fresh!=null&&sameJump(selected.wire,fresh.wire);
         }

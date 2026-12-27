@@ -850,6 +850,16 @@ public final class MainActivity extends Ui {
             catch(RuntimeException e){toast("系统暂不允许保持后台会话");}
         }else {stopService(svc);foreground=false;}
     }
+    private void newTabOnCurrentServer(Tab tab){
+        if(tab!=currentTab||tab.closed)return;
+        // For an unconfigured jump, tab.host is the gateway, not the target.
+        JSONObject target=tab.remoteJump==null?tab.host:tab.remoteJump.savedTarget(tab.firstHop,servers);
+        if(target==null){
+            toast("此跳板会话的目标尚未保存，请长按＋添加服务器");
+            return;
+        }
+        connect(target,true);
+    }
     private void connect(JSONObject h,boolean force){
         if(owner(h)==null){toast("找不到跳板机");return;}
         picking=false;
@@ -1000,7 +1010,9 @@ public final class MainActivity extends Ui {
         arrangeTabs=arrange;
         scroll.addOnLayoutChangeListener((v,l,top,right,b,ol,ot,or,ob)->arrange.run());
         add(bar,icon("restore","恢复会话",FG,this::showRecovery),34,-1);
-        add(bar,icon("plus","新建标签页",FG,()->home(true)),36,-1);
+        View plus=icon("plus","新建标签页",FG,()->newTabOnCurrentServer(selected));
+        plus.setOnLongClickListener(v->{home(true);return true;});
+        add(bar,plus,36,-1);
         add(bar,icon("more","会话菜单",FG,()->menu(true)),32,-1);
         FrameLayout viewing=new FrameLayout(this);fill(p,viewing);
         ViewParent old=selected.display.getParent();
@@ -1253,7 +1265,7 @@ public final class MainActivity extends Ui {
         add(sheetBody,keys,-1,48);
         gap(sheetBody,22);line(sheetBody,0);gap(sheetBody,14);
         add(sheetBody,heading("快捷操作",15),-1,30);
-        TextView tips=text("上滑字母输入数字或符号。A 上滑输入 _。上滑空格左侧的句点键使用万象拼音，点同一位置的「中/英」切回。空格或确定选首项。\n按住字母、符号、空格或方向键可连续输入，松手即停。点按修饰键组合下一键，长按锁定。^B 发送 Ctrl+B。\n双指缩放终端，长按选取可见文字。",14,FG);
+        TextView tips=text("点按顶部＋连接当前服务器的新会话，长按＋选择服务器。\n上滑字母输入数字或符号。A 上滑输入 _。上滑空格左侧的句点键使用万象拼音，点同一位置的「中/英」切回。空格或确定选首项。\n按住字母、符号、空格或方向键可连续输入，松手即停。点按修饰键组合下一键，长按锁定。^B 发送 Ctrl+B。\n双指缩放终端，长按选取可见文字。",14,FG);
         tips.setLineSpacing(dp(4),1f);
         add(sheetBody,tips,-1,-2);
         gap(sheetBody,12);

@@ -73,6 +73,11 @@ public final class RecoveryTest implements Ssh.Listener {
         // hop, even if another host returned a matching session identifier.
         RelaySessions.RemoteJump jump=new RelaySessions.RemoteJump(gate,box);
         require(jump.matches(gate,box)&&!jump.matches(gate,null)&&!jump.matches(gate,direct));
+        // A new tab must never log into the gateway in place of a resumed jump.
+        JSONObject otherRoute=profile(12,"box.local","dev",2222,20);
+        require(jump.savedTarget(gate,Arrays.asList(gate,otherRoute))==null);
+        require(jump.savedTarget(gate,Arrays.asList(gate,otherRoute,target))==target);
+        require(jump.savedTarget(profile(10,"other","me",22,0),Arrays.asList(target))==null);
         require(!jump.matches(target,box)&&!jump.matches(profile(10,"other","me",22,0),box));
         require(!jump.matches(profile(10,"gateway","me",23,0),box));
         require(!jump.matches(profile(10,"gateway","other",22,0),box));
