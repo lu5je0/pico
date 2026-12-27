@@ -8,9 +8,10 @@ Vulkan 驱动、XCB、XKB、Fontconfig 和 OpenSSH。保存密码需要 secret-t
 Secret Service。NixOS 请使用对应的 Nix 包，或在项目提供的开发环境构建。
 
 运行 pico --help 查看本机配置与会话文件的位置。安装脚本不会改动服务器和凭据。
-卸载时删除 ~/.local/bin/pico，并从用户数据目录删除以下两个文件。
+卸载时删除 ~/.local/bin/pico，并从用户数据目录删除以下文件。
 
   applications/io.pico.desktop.desktop
   icons/hicolor/scalable/apps/io.pico.desktop.svg
+  icons/hicolor/256x256/apps/io.pico.desktop.png
 
 用户数据目录默认为 ~/.local/share，也可以通过 XDG_DATA_HOME 指定。

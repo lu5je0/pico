@@ -1,67 +1,12 @@
-//! Decode the opt-in resize notice on an interactive Relay Server >= 1.3.1.
-//! Unknown controls, malformed notices and unrelated bytes stay byte-for-byte
-//! intact. Keep only a possible prefix across reads, never an entire OSC.
+//! Translate the shared wire decoder's borrowed ranges into owned events for
+//! the desktop worker. The only persistent state is a possible record prefix.
 use super::Event;
 use anyhow::Result;
-
-const PREFIX: &[u8] = b"\x1b]777;PawSSH;size;";
-const MAX_PAYLOAD: usize = b"512;512;1".len();
+use pico_core::viewport::{self, Step};
 
 #[derive(Default)]
 pub(super) struct Decoder {
     pending: Vec<u8>,
-}
-
-enum Notice {
-    Partial,
-    Complete(Event),
-    Invalid,
-}
-
-fn notice(sequence: &[u8]) -> Notice {
-    if sequence.len() <= PREFIX.len() {
-        return if PREFIX.starts_with(sequence) {
-            Notice::Partial
-        } else {
-            Notice::Invalid
-        };
-    }
-    let Some(body) = sequence.strip_prefix(PREFIX) else {
-        return Notice::Invalid;
-    };
-    if body.len() > MAX_PAYLOAD + 1 {
-        return Notice::Invalid;
-    }
-    let mut rest = body;
-    let mut dimensions = [0u16; 2];
-    for value in &mut dimensions {
-        if rest.first() == Some(&b'0') {
-            return Notice::Invalid;
-        }
-        while let Some(&digit) = rest.first().filter(|d| d.is_ascii_digit()) {
-            *value = *value * 10 + u16::from(digit - b'0');
-            if *value > 512 {
-                return Notice::Invalid;
-            }
-            rest = &rest[1..];
-        }
-        if rest.is_empty() {
-            return Notice::Partial;
-        }
-        if *value == 0 || rest[0] != b';' {
-            return Notice::Invalid;
-        }
-        rest = &rest[1..];
-    }
-    match rest {
-        [] | [b'0' | b'1'] => Notice::Partial,
-        [owner @ (b'0' | b'1'), 7] => Notice::Complete(Event::Viewport {
-            cols: dimensions[0],
-            rows: dimensions[1],
-            owner: *owner == b'1',
-        }),
-        _ => Notice::Invalid,
-    }
 }
 
 impl Decoder {
@@ -78,40 +23,34 @@ impl Decoder {
 
     pub(super) fn feed(
         &mut self,
-        bytes: &[u8],
+        mut bytes: &[u8],
         mut emit: impl FnMut(Event) -> Result<()>,
     ) -> Result<()> {
-        if self.pending.is_empty() && !bytes.contains(&0x1b) {
-            return emit(Event::Data(bytes.to_vec()));
-        }
-        let mut out = Vec::with_capacity(bytes.len() + self.pending.len());
-        for &b in bytes {
-            if b == 0x1b {
-                out.extend_from_slice(&self.pending);
-                self.pending.clear();
-                self.pending.push(b);
-            } else if self.pending.is_empty() {
-                out.push(b);
-            } else {
-                self.pending.push(b);
-                match notice(&self.pending) {
-                    Notice::Partial => {}
-                    Notice::Invalid => {
-                        out.extend_from_slice(&self.pending);
-                        self.pending.clear();
-                    }
-                    Notice::Complete(event) => {
-                        self.pending.clear();
-                        if !out.is_empty() {
-                            emit(Event::Data(std::mem::take(&mut out)))?;
-                        }
-                        emit(event)?;
-                    }
+        while !bytes.is_empty() {
+            match viewport::next(&self.pending, bytes, viewport::MAX_ROWS) {
+                Step::Pending => {
+                    self.pending.extend_from_slice(bytes);
+                    break;
+                }
+                Step::Data(n) => {
+                    let mut out = Vec::with_capacity(self.pending.len() + n);
+                    out.extend_from_slice(&self.pending);
+                    self.pending.clear();
+                    out.extend_from_slice(&bytes[..n]);
+                    bytes = &bytes[n..];
+                    emit(Event::Data(out))?;
+                }
+                Step::Resize {
+                    consumed,
+                    cols,
+                    rows,
+                    owner,
+                } => {
+                    self.pending.clear();
+                    bytes = &bytes[consumed..];
+                    emit(Event::Viewport { cols, rows, owner })?;
                 }
             }
-        }
-        if !out.is_empty() {
-            emit(Event::Data(out))?;
         }
         Ok(())
     }
@@ -137,7 +76,7 @@ mod tests {
         };
         for chunk in chunks {
             decoder.feed(chunk, &mut capture).unwrap();
-            assert!(decoder.pending.len() <= PREFIX.len() + MAX_PAYLOAD);
+            assert!(decoder.pending.len() <= viewport::MAX_PENDING);
         }
         decoder.flush(capture).unwrap();
         (data, events)

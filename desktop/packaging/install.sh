@@ -6,7 +6,7 @@ app=io.pico.desktop
 bin=$HOME/.local/bin
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 menu=$data/applications/$app.desktop
-icons=$data/icons/hicolor/scalable/apps
+icons=$data/icons/hicolor
 [[ $HOME = /* && $data = /* ]] || { echo "HOME 和 XDG_DATA_HOME 必须是绝对路径" >&2; exit 1; }
 case "$bin" in
     *[\"\\\`\$%]*|*$'\n'*|*$'\r'*) echo "该路径无法安全写入应用菜单" >&2; exit 1 ;;
@@ -18,7 +18,7 @@ if [[ -e $bin/pico || -L $bin/pico || -e $menu ]]; then
         exit 1
     }
 fi
-mkdir -p "$bin" "$data/applications" "$icons"
+mkdir -p "$bin" "$data/applications" "$icons/scalable/apps" "$icons/256x256/apps"
 tmp=$(mktemp -d "$bin/.pico.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 install -m755 bin/pico "$tmp/pico"
@@ -30,7 +30,9 @@ while IFS= read -r line; do
         printf '%s\n' "$line"
     fi
 done <"share/applications/$app.desktop" >"$tmp/menu"
-install -m644 "share/icons/hicolor/scalable/apps/$app.svg" "$icons/$app.svg"
+install -m644 "share/icons/hicolor/scalable/apps/$app.svg" "$icons/scalable/apps/$app.svg"
+install -m644 "share/icons/hicolor/256x256/apps/$app.png" "$icons/256x256/apps/$app.png"
+touch "$icons"
 install -m644 "$tmp/menu" "$menu"
 mv -f -- "$tmp/pico" "$bin/pico"
 printf 'pico 已安装到 %s/pico\n' "$bin"

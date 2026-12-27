@@ -36,9 +36,7 @@ pub(super) fn preview_scale(
     (cw, ch): (f32, f32),
     (width, height): (f32, f32),
 ) -> f32 {
-    (width / (cols as f32 * cw))
-        .min(height / (rows as f32 * ch))
-        .clamp(0.001, 1.)
+    pico_core::viewport::fit(width, height, cols as f32 * cw, rows as f32 * ch).max(0.001)
 }
 #[cfg(test)]
 mod viewport_tests {

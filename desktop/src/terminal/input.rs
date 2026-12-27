@@ -18,6 +18,7 @@ impl Pane {
             self.frame = None;
         }
         let selected = self.selection.take().is_some();
+        self.echo.arm(Instant::now());
         self.raw(data);
         if scrolled || selected {
             cx.notify()

@@ -38,6 +38,8 @@ version=${BASH_REMATCH[1]}
 licenses() {
     mkdir -p "$1"
     install -m644 "$root/shared/assets/licenses/font.txt" "$1/font.txt"
+    install -m644 "$root/third_party/gpui/LICENSE-APACHE" "$1/gpui.txt"
+    install -m644 "$root/third_party/gpui/Apache-2.0.txt" "$1/Apache-2.0.txt"
     install -m644 "$root/shared/assets/licenses/libghostty-vt.txt" "$1/libghostty-vt.txt"
     install -m644 "$root/third_party/ghostty/NOTICES.txt" "$1/ghostty-notices.txt"
 }
@@ -47,10 +49,11 @@ package_linux() {
     local bundle=$tmp/$name
     archive=$name.tar.gz
     [[ $(file -b "$tmp/pico") == ELF\ 64-bit*x86-64* ]] || die "expected a Linux x86_64 binary"
-    mkdir -p "$bundle/bin" "$bundle/share/applications" "$bundle/share/icons/hicolor/scalable/apps"
+    mkdir -p "$bundle/bin" "$bundle/share/applications" "$bundle/share/icons/hicolor/"{scalable,256x256}/apps
     install -m755 "$tmp/pico" "$bundle/bin/pico"
     install -m644 "$pack/$id.desktop" "$bundle/share/applications/$id.desktop"
     install -m644 "$root/branding/pico.svg" "$bundle/share/icons/hicolor/scalable/apps/$id.svg"
+    install -m644 "$root/branding/pico-256.png" "$bundle/share/icons/hicolor/256x256/apps/$id.png"
     install -m755 "$pack/install.sh" "$bundle/install.sh"
     install -m644 "$pack/linux-readme.txt" "$bundle/README.txt"
     licenses "$bundle/share/licenses/pico"
@@ -85,7 +88,7 @@ package_macos() {
         sips -z "$((edge*2))" "$((edge*2))" "$pack/pico-1024.png" \
             --out "$icons/icon_${edge}x${edge}@2x.png" >/dev/null
     done
-    iconutil -c icns "$icons" -o "$contents/Resources/pico.icns"
+    iconutil -c icns "$icons" -o "$contents/Resources/pico-cat.icns"
     licenses "$contents/Resources/Licenses"
     codesign --force --sign - --timestamp=none "$app"
     ditto -c -k --keepParent "$app" "$tmp/$archive"

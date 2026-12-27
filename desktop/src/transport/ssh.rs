@@ -9,10 +9,10 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use pico_core::sessions::{hostname, token, valid_id};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder},
-    net::Ipv6Addr,
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
     process::{Command, ExitStatus},
@@ -101,31 +101,8 @@ fn new_password_jump(target: &SshHost, via: bool, relay: &Relay) -> bool {
         && matches!(relay, Relay::Auto(_) | Relay::Install(_))
 }
 
-fn valid_id(id: &str) -> bool {
-    id.len() == 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn port(host: &SshHost) -> u16 {
     if host.port == 0 { 22 } else { host.port }
-}
-
-fn hostname(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .filter(|s| s.parse::<Ipv6Addr>().is_ok())
-        .unwrap_or(host)
-}
-
-fn token(text: &str, host: bool) -> bool {
-    !text.is_empty()
-        && text.len() <= 255
-        && !text.starts_with('-')
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b) || (host && b == b':'))
 }
 
 pub(crate) fn validate(host: &SshHost, jump: Option<&SshHost>, relay: &Relay) -> Result<()> {

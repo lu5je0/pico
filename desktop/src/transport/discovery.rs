@@ -1,59 +1,20 @@
 //! Read-only session discovery. Standalone checks never drive the UI or install;
 //! a live tab queries through its existing authenticated control socket.
 use super::super::{RemoteSession, credentials};
-use super::{
-    Control, Event, LIST, Relay, SshHost, Worker, hostname, linux, port, token, valid_id, validate,
-};
+use super::{Control, Event, LIST, Relay, SshHost, Worker, linux, port, validate};
 use anyhow::{Result, ensure};
-use serde::Deserialize;
 use std::{
-    collections::HashSet,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Listing {
-    version: u8,
-    sessions: Vec<RemoteSession>,
-}
-
 pub(super) fn parse(json: &str) -> Result<Vec<RemoteSession>> {
-    let listing: Listing = serde_json::from_str(json)?;
-    ensure!(
-        listing.version == 1 && listing.sessions.len() <= 24,
-        "无效的 Relay Server 会话清单"
-    );
-    let mut ids = HashSet::new();
-    let mut clients = 0;
-    for item in &listing.sessions {
-        let direct = item.host.is_empty() && item.user.is_empty() && item.port == 0;
-        let jump = token(&item.host, true) && token(&item.user, false) && item.port != 0;
-        ensure!(
-            valid_id(&item.id)
-                && ids.insert(&item.id)
-                && (1..=i32::MAX as u32).contains(&item.pid)
-                && item.clients <= 16
-                && item.cols > 0
-                && item.rows > 0
-                && (1..=253_402_300_799).contains(&item.last_activity)
-                && (direct || jump),
-            "无效的 Relay Server 会话记录"
-        );
-        clients += item.clients;
-    }
-    ensure!(clients <= 44, "Relay Server 客户端数量无效");
-    Ok(listing.sessions)
+    Ok(pico_core::sessions::parse(json)?)
 }
 
 pub(super) fn matches_target(item: &RemoteSession, host: &SshHost, via: bool) -> bool {
-    if via {
-        item.host == hostname(&host.host) && item.user == host.user && item.port == port(host)
-    } else {
-        item.host.is_empty() && item.user.is_empty() && item.port == 0
-    }
+    item.matches_target(via, &host.host, &host.user, port(host))
 }
 
 // The deadline also bounds waiting for a slot when many saved hosts refresh.

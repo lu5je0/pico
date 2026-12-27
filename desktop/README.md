@@ -2,6 +2,8 @@
 
 Linux 和 macOS 的原生终端和 SSH 客户端。GPUI 绘制窗口和标签栏，libghostty-vt 解析终端，OpenSSH 负责连接、登录和指纹验证。默认使用 Kitty 的 Gruvbox 配色、JetBrainsMonoNL Nerd Font Mono 和零终端边距。
 
+桌面使用 [GPUI](../third_party/gpui/PICO.md) 绘制界面和终端网格，libghostty-vt 处理终端状态。[共享 Rust 核心](../shared/pico-core/) 负责会话清单与恢复校验、预览尺寸和 trzsz 协议。前台终端收到按键回显时可以提前提交画面，连续输出仍按正常帧调度绘制。
+
 ## 开始使用
 
 启动 `pico` 打开本地登录 Shell。左键点 **＋** 新建本地标签，右键点 **＋** 选择服务器。点左上角菜单按钮可以添加、复制、编辑或删除服务器，修改字号、边距和快捷键。滚动标签栏可以切换会话，横向拖动标签调整顺序。多标签时拖出标签栏松开会拆成新窗口，拖到同一进程的另一个 pico 窗口可以并入，原分屏和 Shell 一起保留。Wayland 下跨窗拖入会追加到末尾。Linux 默认复用同一桌面会话中的实例，使用 `--new-instance` 可单独启动。右键标签可以分屏，拖动分隔线调整宽度。

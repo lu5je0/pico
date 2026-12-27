@@ -9,8 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MARK: &[u8] = b"::TRZSZ:TRANSFER:";
-const MAX_MARK: usize = 128;
+use pico_core::trzsz::{MARK, MAX_MARK, REMOTE_END, marker};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Scope {
@@ -19,42 +18,6 @@ pub(super) enum Scope {
     Remote,
     Shared,
     Viewport,
-}
-
-struct Trigger {
-    mode: u8,
-    id: Option<String>,
-    windows: bool,
-}
-fn marker(s: &[u8]) -> Option<Trigger> {
-    let body = std::str::from_utf8(s.strip_prefix(MARK)?)
-        .ok()?
-        .trim_end_matches('\r');
-    let mut fields = body.split(':');
-    let mode = match fields.next()?.as_bytes() {
-        [c @ (b'R' | b'S' | b'D' | b'F')] => *c,
-        _ => return None,
-    };
-    let digits = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-    let mut version = fields.next()?.split('.');
-    if !(0..3).all(|_| version.next().is_some_and(digits)) || version.next().is_some() {
-        return None;
-    }
-    let id = fields.next();
-    if id.is_some_and(|id| !digits(id))
-        || fields
-            .next()
-            .is_some_and(|port| port.parse::<u16>().is_err())
-        || fields.next().is_some()
-    {
-        return None;
-    }
-    let windows = id.is_some_and(|s| s == "1" || (s.len() == 13 && s.ends_with("10")));
-    Some(Trigger {
-        mode,
-        id: id.filter(|s| s.len() >= 13).map(str::to_owned),
-        windows,
-    })
 }
 
 pub(super) struct Filter {
@@ -245,7 +208,7 @@ impl Filter {
                     Ok(false) => {}
                     Ok(true) => self.active.take().unwrap().finish(None, true, &mut wire),
                     Err(error) => {
-                        self.stop(error, error != "远端已结束传输", out);
+                        self.stop(error, error != REMOTE_END, out);
                         self.discard_line = !complete;
                     }
                 }
@@ -300,7 +263,7 @@ impl Filter {
                 pending: out,
                 events: &mut self.events,
             };
-            match session.start(trigger.mode, &mut wire) {
+            match session.start(&mut wire) {
                 Ok(()) => self.active = Some(session),
                 Err(err) => session.finish(Some(err), true, &mut wire),
             }

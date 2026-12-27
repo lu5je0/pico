@@ -2071,8 +2071,6 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "979b45cfa6ec723b6f42330915a1b3769b930d02b2d505f9697f8ca602bee707"
 dependencies = [
  "anyhow",
  "as-raw-xcb-connection",
@@ -3724,7 +3722,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pico"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -3735,6 +3733,7 @@ dependencies = [
  "image",
  "libc",
  "md-5",
+ "pico-core",
  "png 0.18.1",
  "raw-window-handle",
  "serde",
@@ -3750,6 +3749,17 @@ name = "pico-args"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
+
+[[package]]
+name = "pico-core"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "flate2",
+ "md-5",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "pin-project"

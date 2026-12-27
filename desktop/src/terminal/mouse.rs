@@ -60,6 +60,7 @@ impl Pane {
             _ => 2,
         };
         if !e.modifiers.shift && self.report(e.position, code, false, e.modifiers) {
+            self.echo.arm(Instant::now());
             self.dragging = false;
             return;
         }
@@ -161,6 +162,7 @@ impl Pane {
         let count = n.unsigned_abs().min(80);
         let btn = if n > 0 { 64 } else { 65 };
         if !e.modifiers.shift && self.report(e.position, btn, false, e.modifiers) {
+            self.echo.arm(Instant::now());
             for _ in 1..count {
                 self.report(e.position, btn, false, e.modifiers);
             }

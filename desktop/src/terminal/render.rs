@@ -184,6 +184,7 @@ impl Pane {
         cx.notify();
     }
     fn paint(&mut self, area: Bounds<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
+        self.owner_window = Some(w.window_handle());
         self.repaint.begin_paint();
         let zoom = w.scale_factor().max(1.);
         let snap = |n: f32| (n * zoom).round() / zoom;

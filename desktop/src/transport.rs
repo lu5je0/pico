@@ -28,19 +28,7 @@ fn identity_path<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::O
     serializer.serialize_str(path)
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteSession {
-    pub id: String,
-    pub pid: u32,
-    pub clients: u32,
-    pub rows: u16,
-    pub cols: u16,
-    pub host: String,
-    pub user: String,
-    pub port: u16,
-    pub last_activity: u64,
-}
+pub use pico_core::sessions::RemoteSession;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Relay {

@@ -5,7 +5,7 @@
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
   <key>CFBundleDisplayName</key><string>pico</string>
   <key>CFBundleExecutable</key><string>pico</string>
-  <key>CFBundleIconFile</key><string>pico.icns</string>
+  <key>CFBundleIconFile</key><string>pico-cat.icns</string>
   <key>CFBundleIdentifier</key><string>io.pico.desktop</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>pico</string>

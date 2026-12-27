@@ -11,6 +11,8 @@ on:
       - 'branding/**'
       - 'server/assets/relay/**'
       - 'shared/assets/**'
+      - 'shared/pico-core/**'
+      - 'third_party/gpui/**'
       - 'third_party/ghostty/**'
 
 permissions:
@@ -90,6 +92,7 @@ jobs:
           cd "${{ matrix.artifact }}"
           desktop-file-validate share/applications/io.pico.desktop.desktop
           test -s share/icons/hicolor/scalable/apps/io.pico.desktop.svg
+          test -s share/icons/hicolor/256x256/apps/io.pico.desktop.png
           export HOME="$RUNNER_TEMP/pico test"
           export XDG_DATA_HOME="$HOME/.local/share"
           ./install.sh

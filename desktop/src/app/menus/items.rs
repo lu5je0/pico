@@ -2,15 +2,13 @@
 use super::*;
 
 fn matches_route(p: &Profile, row: &RemoteSession) -> bool {
-    if p.jump.is_none() {
-        return row.host.is_empty();
-    }
     let a = &p.address;
-    a.host
-        .trim_matches(['[', ']'])
-        .eq_ignore_ascii_case(row.host.trim_matches(['[', ']']))
-        && (if a.port == 0 { 22 } else { a.port }) == row.port
-        && a.user == row.user
+    row.matches_target(
+        p.jump.is_some(),
+        &a.host,
+        &a.user,
+        if a.port == 0 { 22 } else { a.port },
+    )
 }
 fn mark(on: bool) -> &'static str {
     if on { "已开启" } else { "关闭" }

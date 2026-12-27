@@ -1,5 +1,6 @@
 //! A pane owns one VT, its PTY and the latest frame. Session events are
 //! applied on the UI thread in the order emitted by the transport.
+mod echo;
 mod file_drop;
 pub(crate) mod geometry;
 mod input;
@@ -110,6 +111,8 @@ pub struct Pane {
     // Don't let the login shell draw its first prompt using provisional columns.
     initial_layout: Option<(u16, u16, u16, u16)>,
     early_keys: Vec<u8>,
+    echo: echo::Echo,
+    owner_window: Option<AnyWindowHandle>,
     resize_retry: bool,
 }
 impl EventEmitter<Notice> for Pane {}
@@ -161,12 +164,15 @@ impl Pane {
             generation: 0,
             initial_layout: None,
             early_keys: Vec::new(),
+            echo: Default::default(),
+            owner_window: None,
             resize_retry: false,
         }
     }
     fn start(&mut self, cx: &mut Context<Self>) {
         self.viewport = None;
         self.repaint = Repaint::default();
+        self.echo = echo::Echo::default();
         self.last_title.clear();
         self.transfer = None;
         self.generation += 1;
@@ -200,6 +206,7 @@ impl Pane {
         }
         cx.spawn(async move |this, cx| {
             while let Ok(first) = rx.recv().await {
+                let mut interactive = None;
                 if this
                     .update(cx, |p, cx| {
                         if p.generation != generation {
@@ -269,7 +276,12 @@ impl Pane {
                             let held = !force && p.vt.mode(2026);
                             let complete = epoch != p.vt.sync_epoch();
                             match p.repaint.output(held, complete, Instant::now()) {
-                                Presentation::Ready => p.publish(cx),
+                                Presentation::Ready => {
+                                    p.publish(cx);
+                                    if painted && !force && !held && p.echo.ready(Instant::now()) {
+                                        interactive = p.owner_window.map(|w| (w, p.focus.clone()));
+                                    }
+                                }
                                 Presentation::StartTimer => p.watch_hold(cx),
                                 Presentation::Waiting => {}
                             }
@@ -280,6 +292,15 @@ impl Pane {
                     != Some(true)
                 {
                     break;
+                }
+                // Redraw only after the entity borrow and its notifications
+                // have finished. Tab moves can change the owning window.
+                if let Some((handle, focus)) = interactive {
+                    let _ = handle.update(cx, |_, w, cx| {
+                        if focus.is_focused(w) && w.is_window_active() {
+                            w.present_interactive(cx);
+                        }
+                    });
                 }
                 if !rx.is_empty() {
                     // Yield once to the foreground executor without imposing
