@@ -5,6 +5,8 @@ import android.os.Handler;
 import android.os.Looper;
 import java.io.*;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.function.Consumer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
@@ -20,6 +22,9 @@ final class RimeEngine {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final String DATA = "wanxiang-2132f8b71e29";
     private static boolean initialized;
+    private static final HashSet<RimeEngine> sessions=new HashSet<>(); // WORKER only
+    private static boolean pendingReload;
+    private static volatile boolean modelLoaded;
     private static native String initNative(String sharedDir, String userDir, String schema);
     private static native void reloadNative();
     private static native boolean modelLoadedNative();
@@ -37,11 +42,49 @@ final class RimeEngine {
     private static void mkdir(File dir) throws IOException {
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Rime data directory");
     }
+    static File profile(Context ctx){return new File(ctx.getNoBackupFilesDir(),"rime/profile");}
+    static boolean modelLoaded(){return modelLoaded;}
+    static void modelInstalled(Context ctx,Consumer<String> done){
+        WORKER.execute(()->{
+            String message;
+            try{
+                pendingReload=initialized;
+                initialize(ctx);
+                if(!reloadIfIdle())message="模型已安装，完成当前拼音后启用";
+                else{
+                    long probe=openNative();
+                    modelLoaded=probe!=0&&modelLoadedNative();
+                    if(probe!=0)closeNative(probe);
+                    message=modelLoaded?"模型已启用":"模型未能加载，请重新下载";
+                }
+            }catch(IOException|RuntimeException|LinkageError e){
+                message="模型已保存，重新打开应用后重试";
+            }
+            String result=message;
+            MAIN.post(()->done.accept(result));
+        });
+    }
+    // Octagram caches its mapping for the process. Never destroy a tab's
+    // in-progress composition, and never reload with outstanding native IDs.
+    private static boolean reloadIfIdle(){
+        if(!pendingReload)return true;
+        for(RimeEngine engine:sessions)if(engine.last!=null&&engine.active())return false;
+        for(RimeEngine engine:sessions){
+            closeNative(engine.session);
+            engine.session=0;
+            engine.last=null;
+        }
+        sessions.clear();
+        reloadNative();
+        modelLoaded=false;
+        pendingReload=false;
+        return true;
+    }
     private static void initialize(Context context) throws IOException {
         if (initialized) return;
         System.loadLibrary("relayime");
         File root = new File(context.getNoBackupFilesDir(), "rime");
-        File user = new File(root, "profile");
+        File user = profile(context);
         File directory = new File(root, DATA);
         mkdir(user);
         if (!directory.isDirectory()) {
@@ -108,8 +151,10 @@ final class RimeEngine {
         words = new String[0];
         WORKER.execute(() -> {
             if (session != 0) closeNative(session);
+            sessions.remove(this);
             session = 0;
             last = null;
+            reloadIfIdle();
         });
     }
     void choose(int index, String word) { submit(null,false,false,false,index,word); }
@@ -131,6 +176,8 @@ final class RimeEngine {
                 if (session == 0) {
                     session=openNative();
                     if (session == 0) throw new IOException("Rime schema");
+                    sessions.add(this);
+                    if(!modelLoaded&&GrammarModel.file(context).isFile())modelLoaded=modelLoadedNative();
                     step(0,0);
                 }
                 String committed="";
@@ -166,6 +213,7 @@ final class RimeEngine {
                 }
                 String shown=last[1].isEmpty()?last[2]:last[1];
                 String[] next=Arrays.copyOfRange(last,4,last.length);
+                reloadIfIdle();
                 String result=committed;
                 boolean passthrough=direct;
                 MAIN.post(() -> {

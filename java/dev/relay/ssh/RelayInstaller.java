@@ -9,7 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
 
-/** Installs only the embedded C program and user unit, through the authenticated destination. */
+/** Only the authenticated first hop can host the embedded program and user unit. */
 final class RelayInstaller {
     private final Context context;
     private final String arch;
@@ -47,11 +47,12 @@ final class RelayInstaller {
         return abi==null?null:new RelayInstaller(ctx.getApplicationContext(),abi);
     }
 
-    boolean ready(Ssh.Remote channel) throws Exception {
+    boolean ready(Ssh.Remote channel,boolean allowDirectOnly) throws Exception {
         byte[] binary=asset("relay-server-"+arch);
         String probe=script("probe.sh").replace("__RELAY_SHA256__",hex(binary));
         String status=channel.exec("sh -s",probe.getBytes(StandardCharsets.UTF_8));
         if(status.equals("RELAY_READY"))return true;
+        if(status.equals("RELAY_DIRECT"))return allowDirectOnly;
         if(!status.equals("RELAY_INSTALL"))throw new IOException("无法确认服务状态");
         return false;
     }

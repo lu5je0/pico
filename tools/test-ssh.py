@@ -10,9 +10,18 @@ import asyncssh
 
 ROOT = Path(__file__).resolve().parents[1]
 LOOPBACK = '127.0.0.1'
+SID = '0123456789abcdef' * 2
+RELAY = 'exec "$HOME/.local/bin/relay-server" '
 
 
 class Echo(asyncssh.SSHServerSession):
+    def __init__(self, role, events):
+        self.role = role
+        self.events = events
+        self.command = None
+        self.banner = None
+        self.probe = ''
+
     def connection_made(self, chan):
         self.channel = chan
 
@@ -21,22 +30,57 @@ class Echo(asyncssh.SSHServerSession):
         return True
 
     def shell_requested(self):
-        return True
+        self.events.append((self.role, 'shell'))
+        return self.role == 'target'
+
+    def exec_requested(self, command):
+        # No shell or actual relay is run. Non-PTY channels return synthetic
+        # probe results; the two PTY commands use the same echo/resize fixture.
+        self.events.append((self.role, command))
+        self.command = command
+        if self.role != 'gateway':
+            return False
+        if self.banner is not None:
+            return command.startswith((RELAY + 'jump ', RELAY + 'resume '))
+        return command in ('uname -sm', 'sh -s', RELAY + 'end ' + SID)
 
     def session_started(self):
-        self.channel.write(self.banner)
+        if self.banner is not None:
+            self.channel.write(self.banner)
+        elif self.command == 'uname -sm':
+            self.channel.write('Linux x86_64\n')
+            self.channel.exit(0)
+        elif self.command == RELAY + 'end ' + SID:
+            self.channel.exit(0)
 
     def terminal_size_changed(self, width, height, _w, _h):
         self.channel.write(f'resize:{width}x{height}\n')
 
     def data_received(self, data, _datatype):
-        self.channel.write('echo:' + data)
+        if self.command == 'sh -s':
+            self.probe += data
+        else:
+            self.channel.write('echo:' + data)
+
+    def eof_received(self):
+        if self.command != 'sh -s':
+            return False
+        response = {'probe-ready\n': 'RELAY_READY', 'probe-missing\n': 'RELAY_INSTALL'}.get(self.probe)
+        if response:
+            self.channel.write(response + '\n')
+        self.channel.exit(0 if response else 1)
+        return True
 
 
 class Server(asyncssh.SSHServer):
-    def __init__(self, client, target=None):
+    def __init__(self, client, events, target=None):
         self.client = client
         self.target = target
+        self.role = 'gateway' if target is not None else 'target'
+        self.events = events
+
+    def connection_made(self, conn):
+        self.events.append((self.role, 'connect'))
 
     def public_key_auth_supported(self):
         return True
@@ -51,30 +95,51 @@ class Server(asyncssh.SSHServer):
         return username == 'test' and password == 'fixture'
 
     def session_requested(self):
-        return Echo() if self.target is None else False
+        return Echo(self.role, self.events)
 
     def connection_requested(self, dest_host, dest_port, _src_host, _src_port):
+        self.events.append((self.role, 'direct-tcpip', dest_host, dest_port))
         return dest_host == LOOPBACK and dest_port == self.target
+
+
+def verify_routes(events, port):
+    # Check every connection, including rejected attempts. An inner login or
+    # install on the target during a persistent jump must fail this check.
+    probe = [('gateway', 'connect'), ('gateway', 'uname -sm'), ('gateway', 'sh -s')]
+    ordinary = [('gateway', 'direct-tcpip', LOOPBACK, port),
+                ('target', 'connect'), ('target', 'shell')]
+    expected = (probe + ordinary
+                + probe + [('gateway', RELAY + f'jump {SID} {LOOPBACK} {port} test')]
+                + probe + [('gateway', RELAY + 'resume ' + SID), ('gateway', RELAY + 'end ' + SID)]
+                + probe * 6)  # unavailable resume, cancelled login, four invalid endpoints
+    if events != expected:
+        raise AssertionError(f'unexpected SSH route: {events!r}')
 
 
 async def main(out):
     target_key, jump_key, client = [asyncssh.generate_private_key('ssh-ed25519') for _ in range(3)]
     key_file = out / 'id'
     key_file.write_bytes(client.export_private_key('openssh', passphrase='fixture'))
-    server = await asyncssh.create_server(lambda: Server(client), LOOPBACK, 0,
+    events = []
+    server = await asyncssh.create_server(lambda: Server(client, events), LOOPBACK, 0,
                                          server_host_keys=[target_key], line_editor=False, config=None)
     async with server:
-        gateway = await asyncssh.create_server(lambda: Server(client, server.get_port()), LOOPBACK, 0,
-                                               server_host_keys=[jump_key], config=None)
+        gateway = await asyncssh.create_server(lambda: Server(client, events, server.get_port()), LOOPBACK, 0,
+                                               server_host_keys=[jump_key], line_editor=False, config=None)
         async with gateway:
             for mr in ['false', 'true']:
-                proc = await asyncio.create_subprocess_exec(
-                    'java', '-Djdk.util.jar.enableMultiRelease=' + mr,
-                    '-cp', str(out) + os.pathsep + 'libs/*', 'SshTest', str(server.get_port()),
-                    str(gateway.get_port()), base64.b64encode(target_key.public_data).decode(),
-                    base64.b64encode(jump_key.public_data).decode(), str(key_file), cwd=ROOT)
-                if await asyncio.wait_for(proc.wait(), 60):
-                    raise SystemExit(1)
+                for mode in ('basic', 'relay'):
+                    events.clear()
+                    proc = await asyncio.create_subprocess_exec(
+                        'java', '-Djdk.util.jar.enableMultiRelease=' + mr,
+                        '-cp', str(out) + os.pathsep + 'libs/*', 'SshTest', str(server.get_port()),
+                        str(gateway.get_port()), base64.b64encode(target_key.public_data).decode(),
+                        base64.b64encode(jump_key.public_data).decode(), str(key_file), mode, cwd=ROOT)
+                    if await asyncio.wait_for(proc.wait(), 60):
+                        raise SystemExit(1)
+                    if mode == 'relay':
+                        verify_routes(events, server.get_port())
+                        print('Gateway-only relay route OK, multi-release=' + mr, flush=True)
 
 
 if __name__ == '__main__':

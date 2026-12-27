@@ -12,15 +12,52 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 public final class SshTest implements Ssh.Listener {
+    private enum Mode { BASIC, ORDINARY, JUMP, RESUME, MISSING_RESUME, CANCEL }
+    private static final String ID = "0123456789abcdef".repeat(2);
     private final CountDownLatch connected = new CountDownLatch(1);
     private final CountDownLatch ended = new CountDownLatch(1);
     private final StringBuilder received = new StringBuilder();
     private final Map<Integer, byte[]> pins;
     private final Set<Integer> verified = ConcurrentHashMap.newKeySet();
     private volatile String reason;
+    private final Mode mode;
+    private final Ssh.Host credentials;
+    private volatile int probes, logins;
 
     private SshTest(Map<Integer, byte[]> pins) {
+        this(pins, Mode.BASIC, null);
+    }
+
+    private SshTest(Map<Integer, byte[]> pins, Mode mode, Ssh.Host credentials) {
         this.pins = pins;
+        this.mode = mode;
+        this.credentials = credentials;
+    }
+
+    @Override public boolean resuming() {
+        return mode == Mode.RESUME || mode == Mode.MISSING_RESUME;
+    }
+
+    @Override public String prepareRelay(Ssh.Remote remote) throws Exception {
+        if (mode == Mode.BASIC) return null;
+        if (++probes != 1 || verified.size() != 1 || logins != 0)
+            throw new IllegalStateException("expected one gateway login before probing");
+        if (!remote.exec("uname -sm", new byte[0]).equals("Linux x86_64"))
+            throw new IllegalStateException("unexpected platform probe");
+        boolean ready = mode == Mode.JUMP || mode == Mode.RESUME;
+        String probe = ready ? "probe-ready\n" : "probe-missing\n";
+        String result = remote.exec("sh -s", probe.getBytes(StandardCharsets.UTF_8));
+        if (!result.equals(ready ? "RELAY_READY" : "RELAY_INSTALL"))
+            throw new IllegalStateException("unexpected relay status");
+        return ready ? ID : null;
+    }
+
+    @Override public Ssh.Host targetCredentials(Ssh.Host endpoint) {
+        if (mode == Mode.BASIC) return endpoint;
+        logins++;
+        if (probes != 1 || (mode != Mode.ORDINARY && mode != Mode.CANCEL))
+            throw new IllegalStateException("unexpected target credentials request");
+        return credentials;
     }
 
     public boolean verify(String host, int port, String algorithm, byte[] key) {
@@ -54,12 +91,13 @@ public final class SshTest implements Ssh.Listener {
         try (Ssh transport = new Ssh(this)) {
             transport.connect(target, jump, 83, 25);
             if (rejected != null) {
-                if (!ended.await(10, TimeUnit.SECONDS) || !reason.contains(rejected) || connected.getCount() == 0) {
+                if (!ended.await(10, TimeUnit.SECONDS) || reason == null || !reason.contains(rejected) || connected.getCount() == 0) {
                     throw new AssertionError("expected rejection " + rejected + ", got " + reason);
                 }
+                checkRoute();
                 return;
             }
-            if (!connected.await(10, TimeUnit.SECONDS)) throw new AssertionError(reason);
+            if (!connected.await(10, TimeUnit.SECONDS)) throw new AssertionError(mode + ": " + reason);
             if (!verified.equals(pins.keySet())) throw new AssertionError("not all endpoints verified");
             expect("xterm-256color 83x25");
             transport.send("hello 中文\003\033[A".getBytes(StandardCharsets.UTF_8));
@@ -68,8 +106,18 @@ public final class SshTest implements Ssh.Listener {
             expect("resize:106x37");
             transport.send("after-resize".getBytes(StandardCharsets.UTF_8));
             expect("echo:after-resize");
+            if (mode == Mode.RESUME && !transport.endRelay(ID))
+                throw new AssertionError("could not end gateway session");
         }
         if (!ended.await(4, TimeUnit.SECONDS)) throw new AssertionError("close did not complete");
+        checkRoute();
+    }
+
+    private void checkRoute() {
+        if (mode == Mode.BASIC) return;
+        int expectedLogins = mode == Mode.ORDINARY || mode == Mode.CANCEL ? 1 : 0;
+        if (probes != 1 || logins != expectedLogins || !verified.equals(pins.keySet()))
+            throw new AssertionError(mode + ": probes=" + probes + " credentials=" + logins + " endpoints=" + verified);
     }
 
     public static void main(String[] args) throws Exception {
@@ -81,6 +129,25 @@ public final class SshTest implements Ssh.Listener {
         Ssh.Host target = new Ssh.Host("127.0.0.1", port, "test", null, privateKey, "fixture");
         Ssh.Host password = new Ssh.Host("127.0.0.1", port, "test", "fixture", null, null);
         Ssh.Host jump = new Ssh.Host("127.0.0.1", bridge, "test", "fixture", null, null);
+        if (args.length > 5 && args[5].equals("relay")) {
+            Map<Integer, byte[]> firstHop = Map.of(bridge, gateway);
+            // The real app initially passes just the address. Only the ordinary
+            // direct-tcpip path should request the phone's encrypted target key.
+            Ssh.Host address = new Ssh.Host("127.0.0.1", port, "test", null, null, null);
+            new SshTest(Map.of(port, host, bridge, gateway), Mode.ORDINARY, target).run(address, jump, null);
+            new SshTest(firstHop, Mode.JUMP, null).run(address, jump, null);
+            new SshTest(firstHop, Mode.RESUME, null).run(address, jump, null);
+            new SshTest(firstHop, Mode.MISSING_RESUME, null).run(address, jump, "无法恢复");
+            new SshTest(firstHop, Mode.CANCEL, null).run(address, jump, "已取消连接");
+            for (Ssh.Host invalid : new Ssh.Host[]{
+                    new Ssh.Host("bad;host", port, "test", null, null, null),
+                    new Ssh.Host("-option", port, "test", null, null, null),
+                    new Ssh.Host("127.0.0.1", port, "$user", null, null, null),
+                    new Ssh.Host("127.0.0.1", 65536, "test", null, null, null)}) {
+                new SshTest(firstHop, Mode.JUMP, null).run(invalid, jump, "标准主机名和用户名");
+            }
+            return;
+        }
         new SshTest(Map.of(port, host)).run(target, null, null);
         new SshTest(Map.of(port, host)).run(password, null, null);
         new SshTest(Map.of(port, host, bridge, gateway)).run(target, jump, null);

@@ -17,6 +17,10 @@ android {
         val updates = file("update-url.txt").readText().trim()
         require(Regex("https://[a-zA-Z0-9.-]+(:[0-9]+)?/d/[A-Za-z0-9_-]+/").matches(updates))
         buildConfigField("String", "UPDATE_BASE", "\"${updates}\"")
+        val models = file("model-url.txt").readText().trim()
+        require(models != updates && models.substringBefore("/d/") == updates.substringBefore("/d/") &&
+                Regex("https://[a-zA-Z0-9.-]+(:[0-9]+)?/d/[A-Za-z0-9_-]+/").matches(models))
+        buildConfigField("String", "MODEL_BASE", "\"${models}\"")
     }
     androidResources.noCompress += "zip"
     buildFeatures.buildConfig = true

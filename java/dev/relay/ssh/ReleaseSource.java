@@ -142,7 +142,7 @@ final class ReleaseSource {
         Failure(String message, Throwable cause) { super(message, cause); }
     }
 
-    private void ensureActive() throws Failure {
+    void ensureActive() throws IOException {
         if (cancelled || Thread.currentThread().isInterrupted()) throw new Failure("已取消更新");
     }
 
@@ -168,11 +168,11 @@ final class ReleaseSource {
         }
     }
 
-    private void fetch(String filename, OutputStream out, long expected, IntConsumer percent) throws Failure {
+    void fetch(String filename, OutputStream out, long expected, IntConsumer percent) throws IOException {
         ensureActive();
         boolean manifest = expected == 0;
         long limit = manifest ? MAX_MANIFEST : expected;
-        long deadline = SystemClock.elapsedRealtime() + (manifest ? 45000 : 600000);
+        long deadline = SystemClock.elapsedRealtime() + (manifest ? 45000 : expected > MAX_APK ? 2700000 : 600000);
         HttpsURLConnection connection = open(filename);
         active = connection;
         try {
@@ -181,7 +181,7 @@ final class ReleaseSource {
             if (status != 200) throw new Failure("获取更新失败（HTTP " + status + "）");
             long length = connection.getContentLengthLong();
             if (length > limit || !manifest && length >= 0 && length != expected)
-                throw new Failure(manifest ? "更新清单过大" : "安装包大小不匹配，请重新检查更新");
+                throw new Failure(manifest ? "更新清单过大" : "文件大小不匹配，请重新检查更新");
             try (InputStream in = connection.getInputStream()) {
                 byte[] buffer = new byte[manifest ? 8192 : 65536];
                 long total = 0;
@@ -192,16 +192,16 @@ final class ReleaseSource {
                     if (SystemClock.elapsedRealtime() > deadline) throw new SocketTimeoutException();
                     if (n < 0) break;
                     total += n;
-                    if (total > limit) throw new Failure(manifest ? "更新清单过大" : "安装包大小不匹配");
+                    if (total > limit) throw new Failure(manifest ? "更新清单过大" : "文件大小不匹配");
                     try { out.write(buffer, 0, n); }
-                    catch (IOException e) { throw new Failure("写入安装包失败，请检查可用存储空间", e); }
+                    catch (IOException e) { throw new Failure("写入文件失败，请检查可用存储空间", e); }
                     if (percent != null) {
                         int progress = (int) (100 * total / expected);
                         if (progress != reported) percent.accept(progress);
                         reported = progress;
                     }
                 }
-                if (!manifest && total != expected) throw new Failure("安装包未下载完整，请重试");
+                if (!manifest && total != expected) throw new Failure("文件未下载完整，请重试");
             }
         } catch (Failure e) {
             throw e;
@@ -237,7 +237,7 @@ final class ReleaseSource {
     }
 
     @SuppressWarnings("deprecation")
-    private static Signature[] signers(PackageInfo info) {
+    static Signature[] signers(PackageInfo info) {
         if (Build.VERSION.SDK_INT < 28) return info.signatures;
         return info.signingInfo == null ? null : info.signingInfo.getApkContentsSigners();
     }

@@ -412,7 +412,7 @@ public final class MainActivity extends Ui {
                             if(install)runOnUiThread(()->{if(live(ssh))toast("Relay Server 需要 Linux x86_64 或 aarch64");});
                             return null;
                         }
-                        if(!installer.ready(remote)){
+                        if(!installer.ready(remote,!install&&host.optInt("jump")==0)){
                             // Only this specific long-press request may modify the server.
                             // Ordinary opens, restores and retries never inherit permission.
                             if(!install||!live(ssh))return null;
@@ -921,7 +921,7 @@ public final class MainActivity extends Ui {
         super.hideSheet();
     }
     @Override protected void onDestroy(){
-        destroyed=true;files.dismiss();updates.dismiss();prompts.cancel();
+        destroyed=true;files.dismiss();updates.destroy();prompts.cancel();
         for(Tab t:openTabs)t.close();
         workers.shutdownNow();stopService(new Intent(this,SessionService.class));
         super.onDestroy();

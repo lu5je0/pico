@@ -97,6 +97,28 @@ esac
             self.assertNotIn(b"RELAY_READY", done.stdout)
         return done
 
+    def test_read_only_probe(self):
+        digest = hashlib.sha256(self.binary).hexdigest()
+        template = (RELAY / "probe.sh").read_text()
+        def probe(script, **env):
+            result = subprocess.run(["/bin/sh", "-s"], input=script, env={**self.env, **env},
+                                    cwd=self.home, capture_output=True, text=True, check=True, timeout=5)
+            return result.stdout.strip()
+        current = template.replace("__RELAY_SHA256__", digest)
+        self.assertEqual(probe(current), "RELAY_INSTALL")
+        self.assertFalse(self.bin.parent.exists())
+        self.bin.parent.mkdir(parents=True)
+        self.bin.write_bytes(self.binary)
+        self.bin.chmod(0o700)
+        self.assertEqual(probe(current), "RELAY_READY")
+        self.assertEqual(probe(current, STATUS_FAIL="1"), "RELAY_INSTALL")
+        legacy = template.replace("9692e739dfb4760495fbc508afa341a75ed5ddf1f8ae6bfa2ee07b9b01165b6d", digest)
+        self.assertEqual(probe(legacy), "RELAY_DIRECT")
+        self.bin.write_bytes(b"#!/bin/sh\n: > \"$HOME/ran\"\n")
+        self.assertEqual(probe(current), "RELAY_INSTALL")
+        self.assertFalse((self.home / "ran").exists())
+        self.assertFalse(self.calls.exists())
+
     def test_install_and_repeat(self):
         self.install()
         self.assertEqual(self.bin.read_bytes(), self.binary)

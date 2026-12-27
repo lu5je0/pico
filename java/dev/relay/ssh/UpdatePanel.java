@@ -26,6 +26,13 @@ final class UpdatePanel {
     private ReleaseSource.Release release;
     private File ready;
     private boolean connected, awaitingPermission;
+    private LinearLayout modelBox;
+    private TextView modelStatus;
+    private ProgressBar modelProgress;
+    private ReleaseSource modelJob;
+    private GrammarModel model;
+    private int modelPercent;
+    private String modelNote="";
 
     UpdatePanel(Ui ui, Executor worker) {
         this.ui = ui;
@@ -38,7 +45,125 @@ final class UpdatePanel {
         body = ui.col();
         ui.pad(body, 3, 4);
         ui.add(ui.sheetBody, body, -1, -2);
+        ui.gap(ui.sheetBody,12);
+        modelBox=ui.col();
+        ui.add(ui.sheetBody,modelBox,-1,-2);
         check();
+    }
+
+    // Checking either manifest never downloads the corresponding payload.
+    private void checkModel(){
+        if(modelJob!=null){showModel();return;}
+        model=null;
+        modelNote="";
+        ReleaseSource job=modelJob=new ReleaseSource(ui,BuildConfig.MODEL_BASE);
+        showModel();
+        worker.execute(()->{
+            try{
+                GrammarModel info=GrammarModel.check(ui,job);
+                ui.runOnUiThread(()->{
+                    if(modelJob!=job)return;
+                    model=info;
+                    modelJob=null;
+                    showModel();
+                });
+            }catch(Exception e){modelError(job,e);}
+        });
+    }
+
+    private void showModel(){
+        if(modelBox==null)return;
+        modelBox.removeAllViews();
+        modelProgress=null;
+        LinearLayout row=ui.row();
+        ui.pad(row,14,12);
+        row.setBackground(ui.rounded(0xff333330,15));
+        ui.add(row,ui.badge("key",BLUE),42,42);
+        ui.gap(row,12);
+        LinearLayout info=ui.col();
+        ui.add(info,ui.heading("万象语法模型",16),-1,25);
+        boolean current=model!=null&&model.installed(ui);
+        String installed=GrammarModel.file(ui).isFile()?GrammarModel.prefs(ui).getString("version",""):"";
+        String state=installed.isEmpty()?"未下载":(RimeEngine.modelLoaded()?"已启用  ·  ":"已安装  ·  ")+installed;
+        if(modelJob!=null&&model==null)state="正在检查模型版本…";
+        else if(modelJob!=null)state="正在下载  "+modelPercent+"%";
+        else if(current)state+="  ·  最新";
+        modelStatus=ui.name(state,13,DIM);
+        ui.add(info,modelStatus,-1,23);
+        ui.fill(row,info);
+        ui.add(modelBox,row,-1,-2);
+        if(modelJob!=null&&model!=null){
+            ProgressBar bar=modelProgress=new ProgressBar(ui,null,android.R.attr.progressBarStyleHorizontal);
+            bar.setProgress(modelPercent);
+            ui.gap(modelBox,12);
+            ui.add(modelBox,bar,-1,10);
+            ui.add(modelBox,ui.link("取消下载",()->{
+                if(modelJob!=null)modelJob.cancel();
+                modelJob=null;
+                modelNote="已取消下载";
+                showModel();
+            }),-1,44);
+            return;
+        }
+        if(!modelNote.isEmpty()){
+            TextView note=ui.text(modelNote,14,DIM);
+            ui.pad(note,5,8);
+            ui.add(modelBox,note,-1,-2);
+        }
+        if(modelJob!=null)return;
+        if(model==null){
+            ui.add(modelBox,ui.link("重新检查模型",this::checkModel),-1,44);
+        }else if(!current){
+            String label=installed.isEmpty()?"下载并启用模型":"更新模型";
+            TextView note=ui.text("离线优化整句选词  ·  "+model.version,13,DIM);
+            ui.pad(note,5,10);
+            ui.add(modelBox,note,-1,-2);
+            ui.add(modelBox,ui.button(String.format(Locale.ROOT,"%s  ·  %.1f MiB",label,model.size/1048576d),
+                    false,this::downloadModel),-1,48);
+        }
+    }
+
+    private void modelError(ReleaseSource job,Exception e){
+        ui.runOnUiThread(()->{
+            if(modelJob!=job)return;
+            modelJob=null;
+            modelNote=e instanceof IOException&&e.getMessage()!=null?e.getMessage():"模型更新失败，请重试";
+            showModel();
+        });
+    }
+
+    private void downloadModel(){
+        if(modelJob!=null||model==null)return;
+        GrammarModel target=model;
+        ReleaseSource job=modelJob=new ReleaseSource(ui,BuildConfig.MODEL_BASE);
+        modelPercent=0;
+        modelNote="";
+        showModel();
+        worker.execute(()->{
+            try{
+                target.download(ui,job,value->ui.runOnUiThread(()->{
+                    if(job!=modelJob)return;
+                    modelPercent=value;
+                    if(modelProgress!=null){
+                        modelProgress.setProgress(value);
+                        modelStatus.setText(value==100?"正在校验并加载…":"正在下载  "+value+"%");
+                    }
+                }));
+                RimeEngine.modelInstalled(ui.getApplicationContext(),result->{
+                    if(job!=modelJob)return;
+                    modelJob=null;
+                    modelNote=result;
+                    showModel();
+                    if(modelBox==null)ui.toast(result);
+                });
+            }catch(Exception e){modelError(job,e);}
+        });
+    }
+
+    void destroy(){
+        dismiss();
+        if(modelJob!=null)modelJob.cancel();
+        modelJob=null;
     }
 
     private void cancel() {
@@ -54,6 +179,9 @@ final class UpdatePanel {
 
     void dismiss() {
         if (body == null) return;
+        modelBox=null;
+        modelStatus=null;
+        modelProgress=null;
         cancel();
         discard();
         body = null;
@@ -122,6 +250,7 @@ final class UpdatePanel {
 
     private void check() {
         cancel();
+        checkModel();
         discard();
         release = null;
         header("正在检查更新…", "update", YELLOW);
