@@ -18,8 +18,8 @@ android {
         applicationId = "dev.relay.ssh"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "0.1.18"
+        versionCode = 20
+        versionName = "0.1.19"
         buildConfigField("String", "RELEASES", "\"$releases/\"")
     }
     androidResources.noCompress += "zip"

@@ -33,6 +33,7 @@ final class TermuxLauncher {
                 .putExtra(ACTION + "_PATH", "/data/data/com.termux/files/usr/bin/bash")
                 .putExtra(ACTION + "_ARGUMENTS", new String[]{"--noprofile", "--norc", "-c",
                         "exec \"$1\" \"$2\"", "pico", helper.getAbsolutePath(), Integer.toString(port)})
+                .putExtra(ACTION + "_BACKGROUND_CUSTOM_LOG_LEVEL", "0")
                 .putExtra(ACTION + "_STDIN", credentials)
                 .putExtra(ACTION + "_COMMAND_LABEL", "pico · 本机终端")
                 .putExtra(ACTION + "_BACKGROUND", true);

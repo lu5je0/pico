@@ -977,7 +977,7 @@ public final class MainActivity extends Ui {
         if(selected){
             currentTab=openTabs.isEmpty()?null:openTabs.get(Math.max(0,index-1));
             // Closing another shell must not reconnect a suspended session.
-            if(automatic&&currentTab!=null&&currentTab.suspended)
+            if(currentTab!=null&&currentTab.suspended)
                 for(Tab other:openTabs)if(!other.suspended){currentTab=other;break;}
         }
         rememberTabs();syncService();
@@ -988,7 +988,7 @@ public final class MainActivity extends Ui {
                 if(currentTab==null)picking=false;
                 status();drawRecovery();
             }
-        }else if(automatic&&(currentTab==null||currentTab.suspended))home(false);
+        }else if(currentTab==null||currentTab.suspended)home(false);
         else if(automatic&&!selected&&tab.title!=null&&tab.title.getParent() instanceof FrameLayout holder
                 &&holder.getParent() instanceof LinearLayout strip){
             // Keep the visible terminal, keyboard and IME composition intact.
