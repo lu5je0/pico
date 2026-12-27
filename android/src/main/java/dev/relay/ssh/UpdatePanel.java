@@ -90,7 +90,7 @@ final class UpdatePanel {
         else if(current)state+="  ·  最新";
         modelStatus=ui.name(state,13,DIM);
         ui.add(info,modelStatus,-1,23);
-        ui.fill(row,info);
+        ui.add(row,info,0,-2,1);
         ui.add(modelBox,row,-1,-2);
         if(modelJob!=null&&model!=null){
             ProgressBar bar=modelProgress=new ProgressBar(ui,null,android.R.attr.progressBarStyleHorizontal);
@@ -201,7 +201,7 @@ final class UpdatePanel {
         String current = "当前版本 " + BuildConfig.VERSION_NAME;
         if (newer()) current += String.format(Locale.ROOT, "  ·  %.1f MB", release.size / 1048576.0);
         ui.add(info, ui.name(current, 13, DIM), -1, 23);
-        ui.fill(row, info);
+        ui.add(row, info, 0, -2, 1);
         ui.add(body, row, -1, -2);
     }
 
