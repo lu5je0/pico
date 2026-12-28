@@ -133,9 +133,26 @@ vsync = true
 
 ## 构建
 
+### Nix 本地编译
+
+在仓库根目录运行，支持 Linux x86_64 和 Apple Silicon macOS。两端使用同一个 flake，按 `flake.lock` 和 `desktop/Cargo.lock` 固定依赖。
+
+```sh
+nix build .#pico --max-jobs 1 --cores 2
+./result/bin/pico --version
+```
+
+Linux 包含桌面入口和图标，Mac 还可直接打开 `result/Applications/pico.app`。Nix 产物依赖本机 Nix store。向其他设备分发时使用下面的独立打包流程。
+
+- `nix build .#pico-deps` 可单独预编译 Cargo 依赖和仓库中的 GPUI。只修改 pico、pico-core、服务端、资源或桌面版本号时复用这些编译产物。Nix 垃圾回收会清除没有引用的缓存，需要长期保留时可加 `-o result-deps`。
+- 更新 Cargo 依赖时同步更新锁文件和 `desktop/package.nix` 中的 vendor 哈希。可先将该哈希设为 `lib.fakeHash`，构建后用 Nix 报告的实际摘要替换并重建。macOS 构建单独校验上游 libghostty 静态库归档。
+- 新增需要参与构建的目录时，更新 `desktop/package.nix` 中的源文件集合。未跟踪的本地文件不会进入 Git flake。
+
+### 独立安装包
+
 macOS 需要 Rust 和 Xcode Command Line Tools。`bash desktop/build.sh` 会下载并校验与仓库版本一致的 libghostty-vt XCFramework。在 Apple Silicon Mac 上运行 `bash desktop/package.sh`，解开 `dist/pico-macos-aarch64.zip` 即得到独立的 `pico.app`，可拖进「应用程序」。该应用使用本地签名，未经 Apple 公证。
 
-[Desktop packages](../.github/workflows/desktop.yml) 在推送 master 或手动触发时生成上述 macOS 应用与 `pico-linux-x86_64.tar.gz`，各含一份 SHA-256 校验文件，保留 30 天。Linux 用户解压后可在目录内运行 `./install.sh`。工作流不发布公开 Release。
+[Desktop packages](../.github/workflows/desktop.yml) 仅在手动触发时生成上述 macOS 应用与 `pico-linux-x86_64.tar.gz`，各含一份 SHA-256 校验文件，保留 30 天。Linux 用户解压后可在目录内运行 `./install.sh`。工作流不发布公开 Release。
 
 ### Linux 本机构建
 

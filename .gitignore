@@ -26,3 +26,7 @@ __pycache__/
 /third_party/ghostty/macos-universal/
 
 /android/gpui/target/
+
+# Local Nix build output links
+/result
+/result-deps

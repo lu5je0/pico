@@ -1,20 +1,7 @@
 name: Desktop packages
 
 on:
-  push:
-    branches: [master]
   workflow_dispatch:
-  pull_request:
-    paths:
-      - '.github/workflows/desktop.yml'
-      - 'desktop/**'
-      - 'branding/**'
-      - 'server/assets/relay/**'
-      - 'server/src/**'
-      - 'shared/assets/**'
-      - 'shared/pico-core/**'
-      - 'third_party/gpui/**'
-      - 'third_party/ghostty/**'
 
 permissions:
   contents: read
