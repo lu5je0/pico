@@ -79,7 +79,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
     private Frame pending=new Frame(),current=new Frame();
     private boolean changed;
     private volatile boolean failed;
-    private final Runnable fallback;
+    private final Runnable onFailure;
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG);
     private final LongSparseArray<Long> glyphs=new LongSparseArray<>();
     private final IdentityHashMap<Bitmap,Integer> textures=new IdentityHashMap<>();
@@ -101,9 +101,9 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
     private ByteBuffer buffer;
     private IntBuffer words;
 
-    GpuiGrid(Context context,Typeface mono,Runnable fallback) {
+    GpuiGrid(Context context,Typeface mono,Runnable onFailure) {
         super(context);
-        this.fallback=fallback;
+        this.onFailure=onFailure;
         ink.setTypeface(mono);
         preedit.setTypeface(mono);preedit.setColor(Ui.BLACK);
         ink.setFontFeatureSettings("'liga' 0, 'calt' 0");
@@ -144,8 +144,8 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
     private void fail(Throwable t) {
         if(!failed) {
             failed=true;
-            Log.w("pico-gpui","Falling back to the system canvas",t);
-            post(fallback);
+            Log.e("pico-gpui","GPUI terminal rendering failed",t);
+            post(onFailure);
         }
     }
     private static int shader(int type,String code) {
@@ -205,7 +205,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
         glViewport(0,0,w,h);
         if(!failed)glUniform2f(glGetUniformLocation(program,"viewport"),w,h);
     }
-    private void resetAtlas(Frame f) {
+    private void resetAtlas(Frame f,int extent) {
         lastFont=f.font; lastW=f.cw; lastH=f.ch;
         ink.setTextSize(f.font);
         Paint.FontMetricsInt metrics=ink.getFontMetricsInt();
@@ -213,7 +213,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
         tileW=(int)Math.ceil(2*f.cw)+pad*2;
         tileH=(int)Math.ceil(f.ch)+pad*2;
         baseline=pad+Math.round((f.ch-metrics.ascent-metrics.descent)*.5f);
-        extent=tileW*tileH>2500?2048:1024;
+        this.extent=extent;
         tile=Bitmap.createBitmap(tileW,tileH,Bitmap.Config.ARGB_8888);
         raster=new Canvas(tile);
         pixels=new int[tileW*tileH];
@@ -337,10 +337,15 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
             words=buffer.asIntBuffer();
         }
         glBindTexture(GL_TEXTURE_2D,atlas);
-        if(f.font!=lastFont||f.cw!=lastW||f.ch!=lastH)resetAtlas(f);
+        if(f.font!=lastFont||f.cw!=lastW||f.ch!=lastH)resetAtlas(f,1024);
         if(!populate(f)){
             glyphs.clear();
-            if(!populate(f))throw new IllegalStateException("Glyph atlas exhausted");
+            // A dense CJK page may have more distinct glyphs than a 1K atlas.
+            while(!populate(f)){
+                glGetIntegerv(GL_MAX_TEXTURE_SIZE,names,0);
+                if(extent>=Math.min(4096,names[0]))throw new IllegalStateException("Glyph atlas exhausted");
+                resetAtlas(f,extent*2);
+            }
         }
         long counts=prepare(buffer,f.cols,endRow-firstRow,f.left,f.top+firstRow*f.ch,f.cw,f.ch,tileW,tileH,pad,
             f.composing.isEmpty()?f.cells[0]:-1,f.cells[1]-firstRow,f.cells[2],f.stroke,Ui.BLACK);

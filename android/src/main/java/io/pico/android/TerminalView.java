@@ -32,14 +32,12 @@ final class TerminalView extends FrameLayout {
     private final Vt vt=new Vt();
     private final KittyGraphics images=new KittyGraphics();
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG);
-    private final Paint preeditInk=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG);
-    private final Paint bg=new Paint();
-    private final Paint cellFill=new Paint();
+    private float preeditSize;
     private final Typeface mono;
     private final ScaleGestureDetector scale;
     private final GestureDetector swipe;
     private int sideDp=DEFAULT_SIDE_DP,topDp=DEFAULT_VERTICAL_DP,bottomDp=DEFAULT_VERTICAL_DP;
-    private int cols=80,rows=24,minRowHeight,baselineOffset,side;
+    private int cols=80,rows=24,minRowHeight,side;
     private float cellWidth=1,cellHeight=1,advance;
     // Local SSH geometry is independent of the mirrored VT. Geometry changes
     // and the corresponding native frame snapshot are synchronized on vt.
@@ -49,9 +47,7 @@ final class TerminalView extends FrameLayout {
     private boolean layoutDirty=true;
     private volatile boolean preview;
     private final int[] rowY=new int[MAX_ROWS+1];
-    private final int[] fillX=new int[RelayViewport.MAX_COLS+1],fillY=new int[MAX_ROWS+1];
     private int[] cells=new int[4+80*24*5];
-    private final char[] glyph=new char[4];
     private int font=DEFAULT_SP;
     private float scaleSize,scrollPx;
     private boolean pinched;
@@ -60,12 +56,10 @@ final class TerminalView extends FrameLayout {
 
     TerminalView(Context ctx,Typeface mono,Callbacks out){
         super(ctx);this.out=out;this.mono=mono;
-        cellFill.setAntiAlias(false);
         setBackgroundColor(Ui.BLACK);
         setFocusableInTouchMode(true);setFocusable(true);
         setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         metrics();
-        setWillNotDraw(false);
         scale=new ScaleGestureDetector(ctx,new ScaleGestureDetector.SimpleOnScaleGestureListener(){
             public boolean onScaleBegin(ScaleGestureDetector d){scaleSize=font;pinched=true;return true;}
             public boolean onScale(ScaleGestureDetector d){
@@ -128,19 +122,26 @@ final class TerminalView extends FrameLayout {
         checkedGpu=true;
         Context ctx=getContext();
         android.app.ActivityManager manager=ctx.getSystemService(android.app.ActivityManager.class);
-        if(manager!=null && manager.getDeviceConfigurationInfo().reqGlEsVersion>=0x30000){
-            try {
-                gpu=new GpuiGrid(ctx,mono,this::useCanvas);
-                addView(gpu,new FrameLayout.LayoutParams(-1,-1));
-            } catch(LinkageError | RuntimeException error){
-                android.util.Log.w("pico-gpui","GPU host unavailable",error);
-                useCanvas();
-            }
+        if(manager!=null && manager.getDeviceConfigurationInfo().reqGlEsVersion<0x30000){
+            renderError("终端需要 OpenGL ES 3.0，请检查设备的图形支持。");
+            return;
+        }
+        try {
+            gpu=new GpuiGrid(ctx,mono,()->renderError("GPUI 终端绘制失败，请查看设备日志。"));
+            addView(gpu,new FrameLayout.LayoutParams(-1,-1));
+        } catch(LinkageError | RuntimeException error){
+            android.util.Log.e("pico-gpui","GPU host unavailable",error);
+            renderError("GPUI 终端初始化失败，请检查安装包和图形驱动。");
         }
     }
-    private void useCanvas(){
+    private void renderError(String message){
         if(gpu!=null){removeView(gpu);gpu=null;}
-        invalidate();
+        android.widget.TextView error=new android.widget.TextView(getContext());
+        error.setText(message);
+        error.setTextColor(0xffecdbb2);
+        error.setGravity(Gravity.CENTER);
+        error.setPadding(dp(16),0,dp(16),0);
+        addView(error,new FrameLayout.LayoutParams(-1,-1));
     }
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     int font(){return font;}
@@ -163,9 +164,6 @@ final class TerminalView extends FrameLayout {
         int i=Arrays.binarySearch(rowY,0,rows+1,rowY[0]+(int)((y-rowY[0])/viewScale));
         return Math.max(1,Math.min(rows,i>=0?i+1:-i-1));
     }
-    private int baseline(int row){
-        return (rowY[row]+rowY[row+1]+baselineOffset)/2;
-    }
     void setFont(int sp){
         applyFont(sp);
         out.zoom(font);
@@ -178,13 +176,10 @@ final class TerminalView extends FrameLayout {
     private void metrics(){
         ink.setTypeface(mono);ink.setFakeBoldText(false);ink.setFontFeatureSettings("'liga' 0, 'calt' 0");
         ink.setTextSize(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP,font,getResources().getDisplayMetrics()));
-        preeditInk.setTypeface(mono);
-        preeditInk.setColor(Ui.BLACK);
-        preeditInk.setTextSize(ink.getTextSize()*Math.min(1f,Math.max(.87f,7f/font)));
+        preeditSize=ink.getTextSize()*Math.min(1f,Math.max(.87f,7f/font));
         advance=Math.max(1f,ink.measureText("M"));
         Paint.FontMetricsInt fm=ink.getFontMetricsInt();
         minRowHeight=Math.max(1,Math.max(fm.descent-fm.ascent,Math.round(ink.getTextSize()*1.39f)));
-        baselineOffset=-fm.descent-fm.ascent;
     }
     @Override protected void onSizeChanged(int w,int h,int oldw,int oldh){fit();}
     private void fit(){
@@ -230,13 +225,7 @@ final class TerminalView extends FrameLayout {
         cellHeight=(float)height/rows;
         viewScale=RelayViewport.fit(contentWidth,contentHeight,virtualWidth,height);
         viewLeft=side+Math.max(0,(contentWidth-virtualWidth*viewScale)/2);
-        // Snap each background boundary once *after* the preview transform.
-        // Neighbours share that pixel; text and images retain subpixel positions.
-        for(int i=0;i<=cols;i++)fillX[i]=Math.round(viewLeft+i*cellWidth*viewScale);
-        for(int i=0;i<=rows;i++){
-            rowY[i]=contentTop+(i*height+rows/2)/rows;
-            fillY[i]=contentTop+Math.round((rowY[i]-contentTop)*viewScale);
-        }
+        for(int i=0;i<=rows;i++)rowY[i]=contentTop+(i*height+rows/2)/rows;
         if(cells.length<4+cols*rows*5)cells=new int[4+cols*rows*5];
     }
     boolean previewing(){return preview;}
@@ -282,7 +271,7 @@ final class TerminalView extends FrameLayout {
     private void present(){
         queued.set(false);
         if(!attached||stopped||getWidth()==0||getHeight()==0)return;
-        if(gpu==null){invalidate();return;}
+        if(gpu==null)return;
         synchronized(vt){
             updateGrid();
             if(!vt.frame(cells,images))return;
@@ -292,7 +281,7 @@ final class TerminalView extends FrameLayout {
         int stroke=cells[2]==1&&composing.isEmpty()?beamWidth():Math.max(1,Math.round(dp(2)*viewScale));
         gpu.submit(cells,cols,rows,viewLeft,rowY[0],cellWidth*viewScale,cellHeight*viewScale,
             ink.getTextSize()*viewScale,stroke,composing,
-            preeditInk.getTextSize()*viewScale,images);
+            preeditSize*viewScale,images);
     }
     private int beamWidth(){
         // A 3 px beam in the desktop's 18 px cell. Scale down for narrow
@@ -359,79 +348,6 @@ final class TerminalView extends FrameLayout {
         send(alt?"\033"+s:s);
     }
 
-    private void transformGrid(Canvas canvas){
-        canvas.translate(viewLeft,rowY[0]);
-        canvas.scale(viewScale,viewScale);
-        canvas.translate(-side,-rowY[0]);
-        canvas.clipRect(side,rowY[0],side+virtualWidth,rowY[rows]);
-    }
-    private void drawBackgrounds(Canvas canvas){
-        for(int y=0;y<rows;y++){
-            if(fillY[y]==fillY[y+1])continue;
-            int offset=4+y*cols*5+2;
-            for(int x=0;x<cols;){
-                int color=cells[offset+x*5],start=x++;
-                while(x<cols&&cells[offset+x*5]==color)x++;
-                // The default background must leave negative-z images visible.
-                if(color==Ui.BLACK||color==0||fillX[start]==fillX[x])continue;
-                cellFill.setColor(color);
-                canvas.drawRect(fillX[start],fillY[y],fillX[x],fillY[y+1],cellFill);
-            }
-        }
-    }
-
-    @Override protected void onDraw(Canvas canvas){
-        if(gpu!=null)return;
-        synchronized(vt){
-            updateGrid();
-            if(!vt.frame(cells,images))return;
-        }
-        if(images.delay>0)postInvalidateDelayed(images.delay);
-        final int cx=cells[0],cy=cells[1],shape=cells[2];
-        final int l=side;
-        canvas.save();
-        transformGrid(canvas);
-        images.draw(canvas,0,l,rowY[0],cellWidth,cellHeight);
-        canvas.restore();
-        drawBackgrounds(canvas);
-        canvas.save();
-        transformGrid(canvas);
-        images.draw(canvas,1,l,rowY[0],cellWidth,cellHeight);
-        for(int y=0;y<rows;y++){
-            int top=rowY[y],bottom=rowY[y+1],base=baseline(y);
-            if(y==cy&&cx>=0&&composing.isEmpty()){
-                float x=l+cx*cellWidth;
-                bg.setColor(0xffecdbb2);
-                if(shape==1){
-                    float left=l+(Math.round(viewLeft+cx*cellWidth*viewScale)-viewLeft)/viewScale;
-                    canvas.drawRect(left,top,left+beamWidth()/viewScale,bottom,bg);
-                }else{
-                    canvas.drawRect(x,shape==2?Math.max(top,bottom-dp(2)):top,x+cellWidth,bottom,bg);
-                }
-            }
-            for(int x=0;x<cols;x++){
-                int i=4+(y*cols+x)*5,cp=cells[i],flags=cells[i+3];
-                if(cp==0x10eeee||(flags&16)!=0||((cp==0||cp==32)&&(flags&12)==0))continue;
-                int fg=x==cx&&y==cy&&shape==0?0xff191919:cells[i+1];
-                ink.setColor(fg);ink.setFakeBoldText((flags&1)!=0);ink.setTextSkewX((flags&2)==0?0:-.19f);
-                ink.setUnderlineText((flags&4)!=0);ink.setStrikeThruText((flags&8)!=0);
-                int count=Character.toChars(cp>0&&Character.isValidCodePoint(cp)?cp:32,glyph,0);
-                if(cells[i+4]>0&&Character.isValidCodePoint(cells[i+4]))count+=Character.toChars(cells[i+4],glyph,count);
-                canvas.drawText(glyph,0,count,l+x*cellWidth,base,ink);
-            }
-        }
-        images.draw(canvas,2,l,rowY[0],cellWidth,cellHeight);
-        if(!composing.isEmpty()&&cx>=0&&cy>=0&&cy<rows){
-            float pad=dp(1),w=preeditInk.measureText(composing)+2*pad;
-            float x=Math.max(l,Math.min(l+cx*cellWidth,l+virtualWidth-w));
-            float center=(rowY[cy]+rowY[cy+1])*.5f;
-            float half=(rowY[cy+1]-rowY[cy])*.4f;
-            bg.setColor(0xffebdcb2);
-            canvas.drawRect(x,center-half,x+w,center+half,bg);
-            canvas.drawText(composing,x+pad,center-(preeditInk.ascent()+preeditInk.descent())*.5f,preeditInk);
-        }
-        canvas.restore();
-    }
     String visibleText(){
         StringBuilder result=new StringBuilder();
         synchronized(vt){updateGrid();vt.frame(cells);}

@@ -65,7 +65,7 @@ bash tools/build-core.sh
 
 ## 终端绘制
 
-libghostty 维护终端状态。`TerminalView` 按显示帧合并刷新请求，把可见网格交给 `GpuiGrid`。Rust 桥接层使用仓库内的 GPUI Scene 排序和合批，Android 端通过 OpenGL ES 3 实例化绘制。字形由 Android 栅格化并缓存。纯文本帧复用未变化的行，图片、拼音预编辑和尺寸变化触发完整重绘。设备缺少 ES 3 或绘制失败时回退到 Canvas。键盘和设置保持原生。
+libghostty 维护终端状态。`TerminalView` 按显示帧合并刷新请求，把可见网格交给 `GpuiGrid`。Rust 桥接层使用仓库内的 GPUI Scene 排序和合批，Android 端通过 OpenGL ES 3 实例化绘制。字形由 Android 栅格化并缓存。纯文本帧复用未变化的行，图片、拼音预编辑和尺寸变化触发完整重绘。终端只使用 GPUI。设备必须支持 OpenGL ES 3.0，初始化或绘制失败时显示错误。键盘和设置保持原生。
 
 修改 [GPUI 嵌入层](../third_party/gpui/src/android.rs)、Rust 桥接层或与 Java 共享的缓冲区格式后，使用上述 Rust 目标和 NDK 重建两个 ABI 的 `libpico_gpui.so`，再构建 APK。
 

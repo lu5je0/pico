@@ -2,8 +2,6 @@ package io.pico.android;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Canvas;
-import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.util.LongSparseArray;
@@ -46,8 +44,6 @@ final class KittyGraphics {
         }
     }
 
-    private final RectF dest=new RectF();
-    private final Paint paint=new Paint(Paint.FILTER_BITMAP_FLAG);
     final ArrayList<Placement> visible=new ArrayList<>();
     private LongSparseArray<Bitmap> cache=new LongSparseArray<>();
     private int generation=-1;
@@ -84,15 +80,5 @@ final class KittyGraphics {
         }
         cache=fresh;
         visible.sort(Comparator.comparingInt((Placement p)->p.layer).thenComparingInt(p->p.z));
-    }
-
-    void draw(Canvas canvas,int layer,int left,int top,float cw,float ch){
-        for(int i=0;i<visible.size();i++){
-            Placement p=visible.get(i);
-            if(p.layer!=layer)continue;
-            RectF c=p.cells;
-            dest.set(left+c.left*cw,top+c.top*ch,left+c.right*cw,top+c.bottom*ch);
-            canvas.drawBitmap(p.bitmap,p.source,dest,paint);
-        }
     }
 }
