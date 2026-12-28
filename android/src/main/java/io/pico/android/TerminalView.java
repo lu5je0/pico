@@ -289,9 +289,16 @@ final class TerminalView extends FrameLayout {
         }
         removeCallbacks(animation);
         if(images.delay>0)postDelayed(animation,images.delay);
+        int stroke=cells[2]==1&&composing.isEmpty()?beamWidth():Math.max(1,Math.round(dp(2)*viewScale));
         gpu.submit(cells,cols,rows,viewLeft,rowY[0],cellWidth*viewScale,cellHeight*viewScale,
-            ink.getTextSize()*viewScale,Math.max(1,Math.round(dp(2)*viewScale)),composing,
+            ink.getTextSize()*viewScale,stroke,composing,
             preeditInk.getTextSize()*viewScale,images);
+    }
+    private int beamWidth(){
+        // A 3 px beam in the desktop's 18 px cell. Scale down for narrow
+        // mobile grids and shared previews, capped at the desktop 1.5 pt.
+        float limit=1.5f*getResources().getDisplayMetrics().density;
+        return Math.max(1,Math.round(Math.min(cellWidth/6f,limit)*viewScale));
     }
     void reset(){
         synchronized(vt){
@@ -395,7 +402,12 @@ final class TerminalView extends FrameLayout {
             if(y==cy&&cx>=0&&composing.isEmpty()){
                 float x=l+cx*cellWidth;
                 bg.setColor(0xffecdbb2);
-                canvas.drawRect(x,shape==2?Math.max(top,bottom-dp(2)):top,x+(shape==1?dp(2):cellWidth),bottom,bg);
+                if(shape==1){
+                    float left=l+(Math.round(viewLeft+cx*cellWidth*viewScale)-viewLeft)/viewScale;
+                    canvas.drawRect(left,top,left+beamWidth()/viewScale,bottom,bg);
+                }else{
+                    canvas.drawRect(x,shape==2?Math.max(top,bottom-dp(2)):top,x+cellWidth,bottom,bg);
+                }
             }
             for(int x=0;x<cols;x++){
                 int i=4+(y*cols+x)*5,cp=cells[i],flags=cells[i+3];
