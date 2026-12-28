@@ -38,7 +38,7 @@ let
   vendor = rustPlatform.fetchCargoVendor {
     name = "pico";
     src = writeTextDir "Cargo.lock" lock;
-    hash = "sha256-Rue1n11cxFzHp7BFgAnvL52bOh4tMjwF0ialdHnjDSg=";
+    hash = "sha256-zCCxnSufluqCSAemldJ2KMbHubZPUn1Rw4v3TJy56dk=";
   };
   ghostty = fetchurl {
     url = "https://release.files.ghostty.org/libghostty-vt/1.1.0/ghostty-vt-1.1.0.xcframework.zip";
