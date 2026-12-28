@@ -31,7 +31,7 @@ final class KittyGraphics {
         return BitmapFactory.decodeByteArray(encoded,0,encoded.length,o);
     }
 
-    private static final class Placement {
+    static final class Placement {
         final Bitmap bitmap;
         final int layer,z;
         final Rect source;
@@ -48,7 +48,7 @@ final class KittyGraphics {
 
     private final RectF dest=new RectF();
     private final Paint paint=new Paint(Paint.FILTER_BITMAP_FLAG);
-    private final ArrayList<Placement> visible=new ArrayList<>();
+    final ArrayList<Placement> visible=new ArrayList<>();
     private LongSparseArray<Bitmap> cache=new LongSparseArray<>();
     private int generation=-1;
     int delay;

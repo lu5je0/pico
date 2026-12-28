@@ -30,7 +30,7 @@ Java 源文件位于 [src/main/java/io/pico/android](src/main/java/io/pico/andro
 | 本机 Termux | `TermuxLauncher`、`TermuxSession`、`termux_pty.c` |
 | SSH 握手、跳板和凭据 | `Ssh`、`NativePrompts`、`Profiles` |
 | 持久化安装与会话发现 | `RelayInstaller`、`SessionDirectory`、`RelaySessions` |
-| 共享尺寸、终端画面、图形 | `RelayViewport`、`TerminalView`、`Vt`、`KittyGraphics` |
+| 共享尺寸、终端画面、图形 | `RelayViewport`、`TerminalView`、`Vt`、`KittyGraphics`、`GpuiGrid`、[GPUI 桥接](gpui/src/lib.rs) |
 | 输入、震动、词典和模型 | `KeyboardView`、`KeyHaptics`、`CandidatePanel`、`RimeEngine`、`GrammarModel` |
 | 文件传输和应用更新 | `Trzsz`、`TransferFiles`、`ReleaseSource`、`UpdatePanel` |
 
@@ -62,6 +62,18 @@ bash tools/build-rime-jni.sh
 rustup target add aarch64-linux-android x86_64-linux-android
 bash tools/build-core.sh
 ```
+
+## 终端绘制
+
+libghostty 维护终端状态。`TerminalView` 按显示帧合并刷新请求，把可见网格交给 `GpuiGrid`。Rust 桥接层使用仓库内的 GPUI Scene 排序和合批，Android 端通过 OpenGL ES 3 实例化绘制。字形由 Android 栅格化并缓存。纯文本帧复用未变化的行，图片、拼音预编辑和尺寸变化触发完整重绘。设备缺少 ES 3 或绘制失败时回退到 Canvas。键盘和设置保持原生。
+
+修改 [GPUI 嵌入层](../third_party/gpui/src/android.rs)、Rust 桥接层或与 Java 共享的缓冲区格式后，使用上述 Rust 目标和 NDK 重建两个 ABI 的 `libpico_gpui.so`，再构建 APK。
+
+```sh
+bash tools/build-gpui.sh
+```
+
+使用 [背景像素检查](tests/terminal_background.py) 分别验证普通终端、缩放预览和切换标签后恢复的画面。检查 GPU 耗时时要单独采集 SurfaceView 图层，Activity 的 FrameMetrics 不包含独立 GL 表面的绘制。
 
 ## 主机测试
 

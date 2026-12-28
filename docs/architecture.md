@@ -10,6 +10,7 @@
 | 网格绘制、鼠标、输入法、VT | [desktop/src/terminal](../desktop/src/terminal/) 和 [C 桥](../desktop/native/vt.c) | 字符、图片和坐标单测 |
 | Linux PTY、OpenSSH、密钥环和发现 | [desktop/src/transport](../desktop/src/transport/) | 传输单测、回环 SSH |
 | 手机界面、连接、中文输入、文件传输 | [Android 源码](../android/src/main/java/io/pico/android/) | [Android 主机测试](../android/README.md#主机测试) 与模拟器 |
+| Android 终端绘制 | [GPUI 场景桥接](../android/gpui/src/lib.rs)、[OpenGL ES 后端](../android/src/main/java/io/pico/android/GpuiGrid.java) | [重建与像素检查](../android/README.md#终端绘制) |
 | Android 原生接口和词典 | [JNI](../android/src/main/cpp/) 与 [原生依赖](../android/native/) | 重建对应 ABI，检查 APK |
 | 桌面本机服务与管理命令 | [Unix 客户端](../desktop/src/transport/local.rs)、[本地入口](../desktop/native/local_server.c)、[共享 PTY 主机](../server/src/host.inc) | [本机隔离回归](../desktop/tests/local_sessions.py) |
 | 常驻进程、快照、共享输入、认证 | [server/src](../server/src/) | [server/tests](../server/tests/) |

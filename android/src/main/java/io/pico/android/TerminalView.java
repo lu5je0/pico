@@ -4,11 +4,18 @@ import android.content.Context;
 import android.graphics.*;
 import android.text.*;
 import android.view.*;
+import android.widget.FrameLayout;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
-/** One reusable canvas and terminal per tab. Incoming SSH bytes never pass through a text widget. */
-final class TerminalView extends View {
+/** The native UI retains gestures, SSH input and IME overlays. GPUI paints the VT surface. */
+final class TerminalView extends FrameLayout {
+    private GpuiGrid gpu;
+    private boolean history;
+    private volatile boolean attached;
+    private final java.util.concurrent.atomic.AtomicBoolean queued=new java.util.concurrent.atomic.AtomicBoolean();
+    private final Runnable refresh=this::present;
+    private final Runnable animation=this::requestFrame;
     static final int MIN_SP=6, MAX_SP=30, DEFAULT_SP=11;
     static final int DEFAULT_SIDE_DP=1, MAX_SIDE_DP=24;
     static final int DEFAULT_VERTICAL_DP=6, MAX_VERTICAL_DP=48;
@@ -58,6 +65,7 @@ final class TerminalView extends View {
         setFocusableInTouchMode(true);setFocusable(true);
         setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         metrics();
+        setWillNotDraw(false);
         scale=new ScaleGestureDetector(ctx,new ScaleGestureDetector.SimpleOnScaleGestureListener(){
             public boolean onScaleBegin(ScaleGestureDetector d){scaleSize=font;pinched=true;return true;}
             public boolean onScale(ScaleGestureDetector d){
@@ -108,10 +116,31 @@ final class TerminalView extends View {
                     for(int k=0;k<Math.min(Math.abs(delta),8);k++)send(event);
                 }else if(vt.mode(1049)||vt.mode(47)){
                     for(int k=0;k<Math.min(Math.abs(delta),8);k++)key(delta>0?"ArrowUp":"ArrowDown",false,false,false);
-                }else{vt.scroll(delta);postInvalidateOnAnimation();}
+                }else{history=true;vt.scroll(delta);requestFrame();}
                 return true;
             }
         });
+    }
+    // Constructing GLSurfaceView starts its GL thread, even without a surface.
+    private boolean checkedGpu;
+    private void attachRenderer(){
+        if(checkedGpu)return;
+        checkedGpu=true;
+        Context ctx=getContext();
+        android.app.ActivityManager manager=ctx.getSystemService(android.app.ActivityManager.class);
+        if(manager!=null && manager.getDeviceConfigurationInfo().reqGlEsVersion>=0x30000){
+            try {
+                gpu=new GpuiGrid(ctx,mono,this::useCanvas);
+                addView(gpu,new FrameLayout.LayoutParams(-1,-1));
+            } catch(LinkageError | RuntimeException error){
+                android.util.Log.w("pico-gpui","GPU host unavailable",error);
+                useCanvas();
+            }
+        }
+    }
+    private void useCanvas(){
+        if(gpu!=null){removeView(gpu);gpu=null;}
+        invalidate();
     }
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     int font(){return font;}
@@ -181,7 +210,7 @@ final class TerminalView extends View {
             resizeVt(preview?viewCols:localCols,preview?viewRows:localRows);
             updateGrid();
         }
-        invalidate();
+        requestFrame();
     }
     private void resizeVt(int c,int r){
         viewCols=c;viewRows=r;layoutDirty=true;
@@ -220,7 +249,7 @@ final class TerminalView extends View {
             if(viewCols!=c||viewRows!=r)resizeVt(c,r);
             if(changed)post(out::viewportChanged);
         }
-        postInvalidateOnAnimation();
+        requestFrame();
     }
     void feed(byte[] bytes){
         synchronized(vt){
@@ -228,10 +257,42 @@ final class TerminalView extends View {
             byte[] response=vt.write(bytes);
             if(!preview&&response!=null&&response.length!=0)out.send(response);
         }
-        postInvalidateOnAnimation();
+        requestFrame();
     }
     void dispose(){stopped=true;images.clear();vt.close();}
-    @Override protected void onDetachedFromWindow(){images.clear();super.onDetachedFromWindow();}
+    @Override protected void onAttachedToWindow(){
+        super.onAttachedToWindow();
+        attachRenderer();
+        attached=true;
+        requestFrame();
+    }
+    @Override protected void onDetachedFromWindow(){
+        attached=false;
+        removeCallbacks(refresh);
+        removeCallbacks(animation);
+        queued.set(false);
+        images.clear();
+        super.onDetachedFromWindow();
+    }
+    // Collapse a burst of PTY packets into the latest snapshot. Do not dirty
+    // the Android window (and keyboard) for a change to the GL surface.
+    private void requestFrame(){
+        if(attached && !stopped && queued.compareAndSet(false,true))postOnAnimation(refresh);
+    }
+    private void present(){
+        queued.set(false);
+        if(!attached||stopped||getWidth()==0||getHeight()==0)return;
+        if(gpu==null){invalidate();return;}
+        synchronized(vt){
+            updateGrid();
+            if(!vt.frame(cells,images))return;
+        }
+        removeCallbacks(animation);
+        if(images.delay>0)postDelayed(animation,images.delay);
+        gpu.submit(cells,cols,rows,viewLeft,rowY[0],cellWidth*viewScale,cellHeight*viewScale,
+            ink.getTextSize()*viewScale,Math.max(1,Math.round(dp(2)*viewScale)),composing,
+            preeditInk.getTextSize()*viewScale,images);
+    }
     void reset(){
         synchronized(vt){
             if(stopped)return;
@@ -239,12 +300,16 @@ final class TerminalView extends View {
             vt.write(new byte[]{27,'c'});
             if(viewCols!=localCols||viewRows!=localRows)resizeVt(localCols,localRows);
         }
-        postInvalidateOnAnimation();
+        requestFrame();
     }
     private void send(String str){
         if(str.isEmpty())return;
-        vt.scroll(-999999);
-        out.send(str.getBytes(StandardCharsets.UTF_8));postInvalidateOnAnimation();
+        if(history){
+            vt.scroll(-999999);
+            history=false;
+            requestFrame();
+        }
+        out.send(str.getBytes(StandardCharsets.UTF_8));
     }
     void paste(String value){
         if(vt.mode(2004))send("\033[200~"+value.replace("\033","")+"\033[201~");
@@ -309,6 +374,7 @@ final class TerminalView extends View {
     }
 
     @Override protected void onDraw(Canvas canvas){
+        if(gpu!=null)return;
         synchronized(vt){
             updateGrid();
             if(!vt.frame(cells,images))return;
@@ -377,7 +443,7 @@ final class TerminalView extends View {
     }
     @Override public boolean performClick(){super.performClick();return true;}
     @Override public boolean onCheckIsTextEditor(){return false;}
-    void preedit(String value){composing=value;invalidate();}
+    void preedit(String value){if(!composing.equals(value)){composing=value;requestFrame();}}
     void commit(String text){send(text);}
     @Override public boolean onKeyDown(int code,KeyEvent e){
         String name;

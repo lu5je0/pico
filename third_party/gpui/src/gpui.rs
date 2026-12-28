@@ -29,6 +29,9 @@ mod key_dispatch;
 mod keymap;
 mod path_builder;
 mod platform;
+
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod prelude;
 mod scene;
 mod shared_string;

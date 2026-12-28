@@ -36,6 +36,10 @@ archive when updating.
 
 - The macOS Metal shader has normalized indentation in two matrix literals.
 
+- Android embeds the scene through `src/android.rs`. The host owns EGL, fonts,
+  window lifecycle and input. Rebuild both Android JNI libraries with
+  `bash tools/build-gpui.sh` after changing scene layout or batching.
+
 For an upgrade, compare the patched files with the pinned source, check whether
 upstream now provides equivalent APIs, then rebuild both desktop packages.
 Test keyboard hotplug, typing latency, rapid output, tab switching and IME.

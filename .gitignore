@@ -24,3 +24,5 @@ __pycache__/
 
 # Fetched and verified by desktop/native/ghostty-macos.sh
 /third_party/ghostty/macos-universal/
+
+/android/gpui/target/

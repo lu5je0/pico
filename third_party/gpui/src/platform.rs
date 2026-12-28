@@ -1,3 +1,12 @@
+#[cfg(target_os = "android")]
+pub(crate) type PlatformScreenCaptureFrame = ();
+
+// Android embeds a scene in an Activity. There is no standalone GPUI event loop.
+#[cfg(target_os = "android")]
+pub(crate) fn current_platform(_: bool) -> Rc<dyn Platform> {
+    panic!("Android applications must host GPUI through the embedded renderer")
+}
+
 mod app_menu;
 mod keyboard;
 mod keystroke;
