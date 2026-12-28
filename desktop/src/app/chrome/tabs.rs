@@ -7,6 +7,8 @@ use crate::app::{
 
 const MAC: bool = cfg!(target_os = "macos");
 const H: f32 = if MAC { 24. } else { 28. };
+const MENU_WIDTH: f32 = 35.;
+const MENU_GAP: f32 = 5.;
 const MIN_TAB: f32 = if MAC { 60. } else { 70. };
 impl Desktop {
     fn menu_button(lit: bool) -> Stateful<Div> {
@@ -18,7 +20,7 @@ impl Desktop {
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .w(px(35.))
+            .w(px(MENU_WIDTH))
             .h(px(H))
             .rounded(px(6.))
             .when(lit, |d| d.bg(rgb(0x525352)))
@@ -63,7 +65,7 @@ impl Desktop {
             .flex_shrink_0()
             .w_full()
             .h(px(BAR_HEIGHT))
-            .pl(px(super::RAIL_LEFT - 40.))
+            .pl(px(super::RAIL_LEFT - MENU_WIDTH - MENU_GAP))
             .pr(px(5.))
             .items_center()
             .bg(rgb(bg))
@@ -92,7 +94,7 @@ impl Desktop {
                     })
                     .on_click(cx.listener(|s, _, w, cx| s.popup(Layer::Settings, w, cx))),
             )
-            .child(div().w(px(5.)).flex_shrink_0());
+            .child(div().w(px(MENU_GAP)).flex_shrink_0());
         let labels = (self.tab_start..self.tab_start + capacity)
             .map(|i| {
                 let tab = &self.tabs[i];
@@ -139,6 +141,13 @@ impl Desktop {
             tw,
             drag,
             std::time::Instant::now(),
+        );
+        #[cfg(target_os = "macos")]
+        mac::tab_controls(
+            w,
+            super::RAIL_LEFT - MENU_WIDTH - MENU_GAP,
+            super::RAIL_LEFT + strip.plus + PLUS_WIDTH,
+            BAR_HEIGHT,
         );
         if strip.moving {
             w.request_animation_frame();
