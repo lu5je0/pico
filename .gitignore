@@ -29,4 +29,5 @@ __pycache__/
 
 # Local Nix build output links
 /result
+/result-crates
 /result-deps

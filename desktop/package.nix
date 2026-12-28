@@ -34,11 +34,10 @@ let
     builtins.replaceStrings
       [ "name = \"pico\"\nversion = \"${version}\"" ]
       [ "name = \"pico\"\nversion = \"0.0.0\"" ];
-  lock = normalize (builtins.readFile ./Cargo.lock);
-  vendor = rustPlatform.fetchCargoVendor {
-    name = "pico";
-    src = writeTextDir "Cargo.lock" lock;
-    hash = "sha256-zCCxnSufluqCSAemldJ2KMbHubZPUn1Rw4v3TJy56dk=";
+  # Cache each registry archive by its Cargo.lock checksum, independently of
+  # the dependency graph. Keep the vendor directory stable on release bumps.
+  vendor = rustPlatform.importCargoLock {
+    lockFileContents = normalize (builtins.readFile ./Cargo.lock);
   };
   ghostty = fetchurl {
     url = "https://release.files.ghostty.org/libghostty-vt/1.1.0/ghostty-vt-1.1.0.xcframework.zip";
@@ -68,7 +67,7 @@ let
     export CARGO_HOME="$TMPDIR/cargo" CARGO_TARGET_DIR="$PWD/target"
     mkdir -p "$CARGO_HOME"
     substitute ${vendor}/.cargo/config.toml "$CARGO_HOME/config.toml" \
-      --replace-fail '@vendor@' '${vendor}'
+      --replace-fail '"cargo-vendor-dir"' '"${vendor}"'
     export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
     # bindgen tracks all its flags. The stdenv output seed changes for every
     # derivation and is irrelevant to parsing the SDK headers.

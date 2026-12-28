@@ -11,6 +11,7 @@
       {
         inherit pico;
         default = pico;
+        pico-crates = pico.cargoArtifacts.vendor;
         pico-deps = pico.cargoArtifacts;
       }
     );

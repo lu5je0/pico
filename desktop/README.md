@@ -153,8 +153,9 @@ nix build .#pico --max-jobs 1 --cores 2
 
 Linux 包含桌面入口和图标，Mac 还可直接打开 `result/Applications/pico.app`。Nix 产物依赖本机 Nix store。向其他设备分发时使用下面的独立打包流程。
 
-- `nix build .#pico-deps` 可单独预编译 Cargo 依赖和仓库中的 GPUI。只修改 pico、pico-core、服务端、资源或桌面版本号时复用这些编译产物。Nix 垃圾回收会清除没有引用的缓存，需要长期保留时可加 `-o result-deps`。
-- 更新 Cargo 依赖时同步更新锁文件和 `desktop/package.nix` 中的 vendor 哈希。可先将该哈希设为 `lib.fakeHash`，构建后用 Nix 报告的实际摘要替换并重建。macOS 构建单独校验上游 libghostty 静态库归档。
+- `nix build .#pico-crates -o result-crates` 可单独准备依赖源码。Nix 按 `desktop/Cargo.lock` 中的校验值逐个下载和缓存 crates.io 包。更新依赖时提交锁文件即可，无需维护整包哈希。只改变依赖关系时，已缓存的 crate 源码仍可复用。macOS 构建单独校验上游 libghostty 静态库归档。
+- `nix build .#pico-deps -o result-deps` 可单独预编译 Cargo 依赖和仓库中的 GPUI。编译产物仍按整组缓存，依赖关系或 GPUI 源码变化时可能重编。只修改 pico、pico-core、服务端、资源或桌面版本号时复用这些编译产物。
+- 直接构建 `pico` 会自动完成以上两步。需要在 Nix 垃圾回收后保留依赖源码和编译产物时，分别执行上述两条命令并保留两个结果链接。
 - 新增需要参与构建的目录时，更新 `desktop/package.nix` 中的源文件集合。未跟踪的本地文件不会进入 Git flake。
 
 ### 独立安装包
