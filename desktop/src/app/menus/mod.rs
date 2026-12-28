@@ -79,6 +79,7 @@ enum Op {
     Inset(Side, f32),
     ResetInsets,
     StepResize,
+    Vsync,
     LocalPersistence,
     Resume(SessionSource, String),
     Stop(SessionSource, String),

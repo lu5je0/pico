@@ -64,6 +64,7 @@ pub struct Settings {
     local: Local,
     pub safe_area: Insets,
     pub step_resize: bool,
+    pub vsync: bool,
     pub local_persistence: bool,
     pub padding: f32,
     pub border: bool,
@@ -76,6 +77,8 @@ impl Default for Settings {
             local: Local::default(),
             safe_area: Insets::default(),
             step_resize: true,
+            vsync: cfg!(target_os = "macos")
+                && env::var_os("PICO_METAL_VSYNC").as_deref() == Some(std::ffi::OsStr::new("1")),
             local_persistence: true,
             padding: 0.,
             border: true,
@@ -182,10 +185,20 @@ struct Local {
     font_size: Option<f32>,
     safe_area: Option<Insets>,
     step_resize: Option<bool>,
+    vsync: Option<bool>,
 }
 impl Local {
     fn parse(text: &str) -> Result<Self> {
-        let value = |key| local_range(text, key).map(|range| &text[range]);
+        let value = |key: &str| local_range(text, key).map(|range| &text[range]);
+        let switch = |key: &str| {
+            value(key)
+                .map(|v| match v {
+                    "yes" => Ok(true),
+                    "no" => Ok(false),
+                    _ => bail!("local.conf 中 {key} 应为 yes 或 no"),
+                })
+                .transpose()
+        };
         Ok(Self {
             font_size: value("font_size")
                 .map(|v| {
@@ -202,13 +215,8 @@ impl Local {
                     )
                 })
                 .transpose()?,
-            step_resize: value("step_resize")
-                .map(|v| match v {
-                    "yes" => Ok(true),
-                    "no" => Ok(false),
-                    _ => bail!("local.conf 中 step_resize 应为 yes 或 no"),
-                })
-                .transpose()?,
+            step_resize: switch("step_resize")?,
+            vsync: switch("vsync")?,
         })
     }
 }
@@ -238,6 +246,7 @@ impl Settings {
         cfg.font_size = cfg.local.font_size.unwrap_or(cfg.font_size);
         cfg.safe_area = cfg.local.safe_area.unwrap_or(cfg.safe_area);
         cfg.step_resize = cfg.local.step_resize.unwrap_or(cfg.step_resize);
+        cfg.vsync = cfg.local.vsync.unwrap_or(cfg.vsync);
         if hosts.try_exists()? {
             cfg.servers = serde_json::from_str(&fs::read_to_string(hosts)?)
                 .with_context(|| format!("读取 {} 失败", hosts.display()))?;
@@ -345,17 +354,34 @@ impl Settings {
             prefs.insert("safe_area".into(), serde_json::to_value(self.safe_area)?);
             changed = true;
         }
-        if let Some(old) = self.local.step_resize {
-            if old != self.step_resize {
-                update(
-                    "step_resize",
-                    current.step_resize == Some(old),
-                    if self.step_resize { "yes" } else { "no" }.into(),
-                )?;
+        for (key, original, disk, value, common) in [
+            (
+                "step_resize",
+                self.local.step_resize,
+                current.step_resize,
+                self.step_resize,
+                shared.step_resize,
+            ),
+            (
+                "vsync",
+                self.local.vsync,
+                current.vsync,
+                self.vsync,
+                shared.vsync,
+            ),
+        ] {
+            if let Some(old) = original {
+                if old != value {
+                    update(
+                        key,
+                        disk == Some(old),
+                        if value { "yes" } else { "no" }.into(),
+                    )?;
+                }
+            } else if value != common {
+                prefs.insert(key.into(), value.into());
+                changed = true;
             }
-        } else if self.step_resize != shared.step_resize {
-            prefs.insert("step_resize".into(), self.step_resize.into());
-            changed = true;
         }
         if self.local_persistence != shared.local_persistence {
             prefs.insert("local_persistence".into(), self.local_persistence.into());
@@ -623,6 +649,31 @@ mod tests {
         assert!(shared.get("font_size").is_none());
         cfg.safe_area.right = f32::NAN;
         assert!(cfg.save_to(dir, &hosts).is_err());
+        Ok(())
+    }
+    #[test]
+    fn vsync_persists_and_respects_local_overrides() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let hosts = dir.join("servers.json");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"vsync":false,"other":42}"#)?;
+        let mut cfg = Settings::load_from(dir, &hosts)?;
+        assert!(!cfg.vsync);
+        cfg.vsync = true;
+        cfg.save_to(dir, &hosts)?;
+        assert!(Settings::load_from(dir, &hosts)?.vsync);
+        let shared = fs::read(&path)?;
+        let local = dir.join("local.conf");
+        fs::write(&local, "vsync no # display\n")?;
+        let mut cfg = Settings::load_from(dir, &hosts)?;
+        assert!(!cfg.vsync);
+        cfg.vsync = true;
+        cfg.save_to(dir, &hosts)?;
+        assert_eq!(fs::read_to_string(&local)?, "vsync yes # display\n");
+        assert_eq!(fs::read(&path)?, shared);
+        fs::write(local, "vsync invalid\n")?;
+        assert!(Settings::load_from(dir, &hosts).is_err());
         Ok(())
     }
     #[test]

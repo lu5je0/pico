@@ -30,6 +30,8 @@ pub(crate) struct Scene {
     pub(crate) paths: Vec<Path<ScaledPixels>>,
     pub(crate) underlines: Vec<Underline>,
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
+    sorted_glyphs: Vec<MonochromeSprite>,
+    replay_boundary: std::cell::Cell<usize>,
     pub(crate) polychrome_sprites: Vec<PolychromeSprite>,
     pub(crate) surfaces: Vec<PaintSurface>,
 }
@@ -44,11 +46,16 @@ impl Scene {
         self.quads.clear();
         self.underlines.clear();
         self.monochrome_sprites.clear();
+        self.sorted_glyphs.clear();
+        self.replay_boundary.set(0);
         self.polychrome_sprites.clear();
         self.surfaces.clear();
     }
 
     pub fn len(&self) -> usize {
+        // A cached element may start or end here. Do not merge a glyph
+        // run across a range captured by Window::paint_index.
+        self.replay_boundary.set(self.paint_operations.len());
         self.paint_operations.len()
     }
 
@@ -62,6 +69,30 @@ impl Scene {
     pub fn pop_layer(&mut self) {
         self.layer_stack.pop();
         self.paint_operations.push(PaintOperation::EndLayer);
+    }
+
+    // Keep one sprite per glyph in paint order. Replaying a cached view
+    // needs its original order even if batches were sorted for the GPU.
+    pub fn insert_glyph(&mut self, mut sprite: MonochromeSprite) {
+        let clipped = sprite.bounds.intersect(&sprite.content_mask.bounds);
+        if clipped.is_empty() {
+            return;
+        }
+        sprite.order = self
+            .layer_stack
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.primitive_bounds.insert(clipped));
+        let index = self.monochrome_sprites.len();
+        if self.paint_operations.len() > self.replay_boundary.get()
+            && let Some(PaintOperation::Glyphs(run)) = self.paint_operations.last_mut()
+        {
+            run.end = index + 1;
+        } else {
+            self.paint_operations
+                .push(PaintOperation::Glyphs(index..index + 1));
+        }
+        self.monochrome_sprites.push(sprite);
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
@@ -117,6 +148,11 @@ impl Scene {
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
+                PaintOperation::Glyphs(range) => {
+                    for sprite in &prev_scene.monochrome_sprites[range.clone()] {
+                        self.insert_glyph(sprite.clone());
+                    }
+                }
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
@@ -129,8 +165,13 @@ impl Scene {
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
         self.underlines.sort_by_key(|underline| underline.order);
-        self.monochrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+        // Batches bind a texture, not an individual glyph tile. A grid is
+        // normally already in draw order and uses just one texture.
+        let key = |s: &MonochromeSprite| (s.order, s.tile.texture_id.index);
+        if !self.monochrome_sprites.is_sorted_by_key(key) {
+            self.sorted_glyphs.clone_from(&self.monochrome_sprites);
+            self.sorted_glyphs.sort_by_key(key);
+        }
         self.polychrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.surfaces.sort_by_key(|surface| surface.order);
@@ -144,6 +185,11 @@ impl Scene {
         allow(dead_code)
     )]
     pub(crate) fn batches(&self) -> impl Iterator<Item = PrimitiveBatch<'_>> {
+        let glyphs = if self.sorted_glyphs.is_empty() {
+            &self.monochrome_sprites
+        } else {
+            &self.sorted_glyphs
+        };
         BatchIterator {
             shadows: &self.shadows,
             shadows_start: 0,
@@ -157,9 +203,9 @@ impl Scene {
             underlines: &self.underlines,
             underlines_start: 0,
             underlines_iter: self.underlines.iter().peekable(),
-            monochrome_sprites: &self.monochrome_sprites,
+            monochrome_sprites: glyphs,
             monochrome_sprites_start: 0,
-            monochrome_sprites_iter: self.monochrome_sprites.iter().peekable(),
+            monochrome_sprites_iter: glyphs.iter().peekable(),
             polychrome_sprites: &self.polychrome_sprites,
             polychrome_sprites_start: 0,
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
@@ -190,6 +236,7 @@ pub(crate) enum PrimitiveKind {
 }
 
 pub(crate) enum PaintOperation {
+    Glyphs(Range<usize>),
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,

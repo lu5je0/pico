@@ -14,10 +14,18 @@ archive when updating.
   frame between scheduled callbacks. The desktop terminal requests this only
   from the foreground executor after releasing its entity borrow. See
   `desktop/src/terminal/echo.rs` for rate limiting.
-- On macOS, `src/window.rs` skips the one-second burst of identical frames
-  after input. `src/platform/mac/metal_renderer.rs` lets Metal submit echoes
-  between DisplayLink ticks. Set `PICO_METAL_VSYNC=1` before launch to restore
-  layer synchronization for displays that exhibit tearing.
+- The window keeps a bounded cache of glyph atlas tiles. Only permanent
+  font tiles are eligible. Scene replay records consecutive glyphs as ranges,
+  preserving element boundaries and the original order. GPU batches use
+  draw order and texture index, and skip sorting already ordered sprites.
+- On Linux and macOS, `src/window.rs` skips the one-second burst of identical frames
+  after input. Explicit frame requests and animations still run.
+- `Window::set_vsync` selects Block or Recent on Linux Blade surfaces and
+  changes CAMetalLayer display synchronization on macOS. The app sets the
+  preference at window creation and when the user changes it.
+- `src/platform/blade/shaders.wgsl` clips quads and shadows to the enclosing
+  pixel bounds of the content mask before rasterization. This keeps the
+  cost of the desktop's masked window decorations proportional to their area.
 - `src/platform/linux/wayland/client.rs` waits for a keyboard map before
   handling modifiers and key codes on a newly attached seat.
 - `src/window.rs` and `src/platform.rs` expose an optional constraint for

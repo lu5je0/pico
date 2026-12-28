@@ -1470,6 +1470,10 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().appearance_changed = Some(callback);
     }
 
+    fn set_vsync(&self, enabled: bool) {
+        self.0.state.borrow_mut().renderer.set_vsync(enabled);
+    }
+
     fn draw(&self, scene: &Scene) {
         let mut inner = self.0.state.borrow_mut();
         inner.renderer.draw(scene);

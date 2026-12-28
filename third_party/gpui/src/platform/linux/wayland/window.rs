@@ -1031,6 +1031,10 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().appearance_changed = Some(callback);
     }
 
+    fn set_vsync(&self, enabled: bool) {
+        self.borrow_mut().renderer.set_vsync(enabled);
+    }
+
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
         state.renderer.draw(scene);

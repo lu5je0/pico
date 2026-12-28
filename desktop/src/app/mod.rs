@@ -114,6 +114,7 @@ impl Desktop {
             message = format!("{e:#}");
             Settings::default()
         });
+        w.set_vsync(settings.vsync);
         let key_text = config::shortcuts().unwrap_or_else(|e| {
             message = e.to_string();
             String::new()

@@ -149,6 +149,12 @@ fn to_device_position(unit_vertex: vec2<f32>, bounds: Bounds) -> vec4<f32> {
     return to_device_position_impl(position);
 }
 
+// Trim geometry before rasterization. Preserve the original shape for
+// gradients and signed distances, and leave fractional clipping to fs_*.
+fn masked_vertex(unit: vec2<f32>, bounds: Bounds, mask: Bounds) -> vec2<f32> {
+    return clamp(unit * bounds.size + bounds.origin, floor(mask.origin), ceil(mask.origin + mask.size));
+}
+
 fn to_device_position_transformed(unit_vertex: vec2<f32>, bounds: Bounds, transform: TransformationMatrix) -> vec4<f32> {
     let position = unit_vertex * vec2<f32>(bounds.size) + bounds.origin;
     //Note: Rust side stores it as row-major, so transposing here
@@ -504,7 +510,8 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let quad = b_quads[instance_id];
 
     var out = QuadVarying();
-    out.position = to_device_position(unit_vertex, quad.bounds);
+    let pos = masked_vertex(unit_vertex, quad.bounds, quad.content_mask);
+    out.position = to_device_position_impl(pos);
 
     let gradient = prepare_gradient_color(
         quad.background.tag,
@@ -517,7 +524,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.background_color1 = gradient.color1;
     out.border_color = hsla_to_rgba(quad.border_color);
     out.quad_id = instance_id;
-    out.clip_distances = distance_from_clip_rect(unit_vertex, quad.bounds, quad.content_mask);
+    out.clip_distances = distance_from_clip_rect_impl(pos, quad.content_mask);
     return out;
 }
 
@@ -937,10 +944,11 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     shadow.bounds.size += 2.0 * vec2<f32>(margin);
 
     var out = ShadowVarying();
-    out.position = to_device_position(unit_vertex, shadow.bounds);
+    let pos = masked_vertex(unit_vertex, shadow.bounds, shadow.content_mask);
+    out.position = to_device_position_impl(pos);
     out.color = hsla_to_rgba(shadow.color);
     out.shadow_id = instance_id;
-    out.clip_distances = distance_from_clip_rect(unit_vertex, shadow.bounds, shadow.content_mask);
+    out.clip_distances = distance_from_clip_rect_impl(pos, shadow.content_mask);
     return out;
 }
 

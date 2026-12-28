@@ -153,7 +153,8 @@ impl Desktop {
                 self.reload(cx)?;
                 self.popup(Layer::Keys, w, cx)
             }
-            Font(_) | Padding(_) | Inset(..) | ResetInsets | StepResize | LocalPersistence => {
+            Font(_) | Padding(_) | Inset(..) | ResetInsets | StepResize | Vsync
+            | LocalPersistence => {
                 let mut s = Settings::load()?;
                 match op {
                     Font(d) => s.font_size = (s.font_size + d).clamp(6., 40.),
@@ -164,6 +165,7 @@ impl Desktop {
                     }
                     ResetInsets => s.safe_area = config::Insets::default(),
                     StepResize => s.step_resize = !s.step_resize,
+                    Vsync => s.vsync = !s.vsync,
                     LocalPersistence => s.local_persistence = !s.local_persistence,
                     _ => unreachable!(),
                 }
@@ -171,6 +173,9 @@ impl Desktop {
                 self.settings = s;
                 if matches!(op, Font(_) | Padding(_)) {
                     self.zoom(self.settings.font_size, cx);
+                }
+                if matches!(op, Vsync) {
+                    self.sync_vsync(cx);
                 }
                 if matches!(op, LocalPersistence) {
                     let enabled = self.settings.local_persistence;

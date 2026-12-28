@@ -823,6 +823,8 @@ pub struct Window {
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     display_id: Option<DisplayId>,
     sprite_atlas: Arc<dyn PlatformAtlas>,
+    // Glyph tiles live for the lifetime of this atlas. Never cache removable images.
+    glyph_tiles: Vec<Option<(RenderGlyphParams, Point<ScaledPixels>, crate::AtlasTile)>>,
     text_system: Arc<WindowTextSystem>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -1034,12 +1036,13 @@ impl Window {
                         .log_err();
                 }
 
-                // Other backends keep presenting for one second to maintain refresh
-                // rate. On macOS those duplicate drawables delay interactive echoes
-                // and can block the AppKit thread inside nextDrawable.
+                // A terminal echo is already submitted by present_interactive.
+                // Replaying that scene for another second wastes Vulkan work
+                // on Linux and queues stale drawables on macOS. Keep running
+                // frame callbacks and honor explicit presentation requests.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || (!cfg!(target_os = "macos")
+                    || (!cfg!(any(target_os = "macos", target_os = "linux"))
                         && active.get()
                         && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
 
@@ -1213,6 +1216,7 @@ impl Window {
             platform_window,
             display_id,
             sprite_atlas,
+            glyph_tiles: vec![None; 1024],
             text_system,
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -1811,6 +1815,11 @@ impl Window {
     /// Sets the application identifier.
     pub fn set_app_id(&mut self, app_id: &str) {
         self.platform_window.set_app_id(app_id);
+    }
+
+    /// Choose refresh-paced or low-latency presentation for this window.
+    pub fn set_vsync(&self, enabled: bool) {
+        self.platform_window.set_vsync(enabled);
     }
 
     /// Sets the window background appearance.
@@ -3000,30 +3009,46 @@ impl Window {
             is_emoji: false,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
-        if !raster_bounds.is_zero() {
-            let tile = self
-                .sprite_atlas
-                .get_or_insert_with(&params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
-            let bounds = Bounds {
-                origin: glyph_origin.map(|px| px.floor()) + raster_bounds.origin.map(Into::into),
-                size: tile.bounds.size.map(Into::into),
-            };
-            let content_mask = self.content_mask().scale(scale_factor);
-            self.next_frame.scene.insert_primitive(MonochromeSprite {
-                order: 0,
-                pad: 0,
-                bounds,
-                content_mask,
-                color: color.opacity(element_opacity),
-                tile,
-                transformation: TransformationMatrix::unit(),
-            });
-        }
+        // A fixed-size, per-window hot cache avoids taking the shared font
+        // and atlas locks for every cell. Collisions only evict an entry.
+        let index = (glyph_id.0 as usize
+            ^ font_id.0.wrapping_mul(157)
+            ^ (subpixel_variant.x as usize * 257)
+            ^ (subpixel_variant.y as usize * 67))
+            & (self.glyph_tiles.len() - 1);
+        let (offset, tile) = match &self.glyph_tiles[index] {
+            Some((key, offset, tile)) if *key == params => (*offset, tile.clone()),
+            _ => {
+                let raster = self.text_system().raster_bounds(&params)?;
+                if raster.is_zero() {
+                    return Ok(());
+                }
+                let tile = self
+                    .sprite_atlas
+                    .get_or_insert_with(&params.clone().into(), &mut || {
+                        let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
+                        Ok(Some((size, Cow::Owned(bytes))))
+                    })?
+                    .expect("Callback above only errors or returns Some");
+                let offset = raster.origin.map(Into::into);
+                self.glyph_tiles[index] = Some((params, offset, tile.clone()));
+                (offset, tile)
+            }
+        };
+        let bounds = Bounds {
+            origin: glyph_origin.map(|px| px.floor()) + offset,
+            size: tile.bounds.size.map(Into::into),
+        };
+        let content_mask = self.content_mask().scale(scale_factor);
+        self.next_frame.scene.insert_glyph(MonochromeSprite {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask,
+            color: color.opacity(element_opacity),
+            tile,
+            transformation: TransformationMatrix::unit(),
+        });
         Ok(())
     }
 

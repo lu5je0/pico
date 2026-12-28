@@ -1,5 +1,5 @@
 //! Reconcile physical size and remote viewport before painting each frame.
-use super::geometry::{centered_origin, preview_scale};
+use super::geometry::{centered_origin, cursor_stroke, preview_scale};
 use super::*;
 use std::sync::Weak;
 
@@ -374,9 +374,9 @@ impl Pane {
                     }
                     kind => {
                         if kind == CursorKind::Beam {
-                            r.size.width = px(cw.min(1.8));
+                            r.size.width = px(cw.min(cursor_stroke(1.5, w.scale_factor())));
                         } else if kind == CursorKind::Underline {
-                            let thickness = ch.min(2.);
+                            let thickness = ch.min(cursor_stroke(2., w.scale_factor()));
                             r.origin.y += px(ch - thickness);
                             r.size.height = px(thickness);
                         }
@@ -385,20 +385,20 @@ impl Pane {
                 }
             }
             self.glyphs.prepare(fs, ch, w.scale_factor());
-            // Same-order glyphs form a non-overlapping grid. Insert one scene
-            // layer per row instead of a bounds-tree entry per character.
-            for (y, cells) in frame.cells.chunks(cols).enumerate() {
-                let foreground = |x: usize| {
-                    if cursor.is_some_and(|span| span.inverts(x, y)) {
-                        0x191919
-                    } else if sel.as_ref().is_some_and(|s| s.contains(&(y * cols + x))) {
-                        0xc1c1c1
-                    } else {
-                        cells[x].fg
-                    }
-                };
-                let mut decorated = false;
-                w.paint_layer(rect(0, y, cols), |w| {
+            // The foreground grid shares one draw order. Keep the cursor
+            // underneath it and positive-z Kitty graphics above it.
+            w.paint_layer(area, |w| {
+                for (y, cells) in frame.cells.chunks(cols).enumerate() {
+                    let foreground = |x: usize| {
+                        if cursor.is_some_and(|span| span.inverts(x, y)) {
+                            0x191919
+                        } else if sel.as_ref().is_some_and(|s| s.contains(&(y * cols + x))) {
+                            0xc1c1c1
+                        } else {
+                            cells[x].fg
+                        }
+                    };
+                    let mut decorated = false;
                     for (x, c) in cells.iter().enumerate() {
                         if c.flags & 16 != 0 || c.text.is_empty() {
                             continue;
@@ -422,25 +422,25 @@ impl Pane {
                             cx,
                         );
                     }
-                });
-                if decorated {
-                    for (x, c) in cells.iter().enumerate() {
-                        if c.flags & 28 == 0 || c.flags & 16 != 0 || c.text.is_empty() {
-                            continue;
-                        }
-                        for (mask, offset) in [(4, ch - 2.), (8, ch * 0.54)] {
-                            if c.flags & mask != 0 {
-                                for col in x..(x + c.glyph_width()).min(cols) {
-                                    let mut r = rect(col, y, 1);
-                                    r.origin.y += px(offset);
-                                    r.size.height = px(1.);
-                                    w.paint_quad(fill(r, rgb(foreground(col))));
+                    if decorated {
+                        for (x, c) in cells.iter().enumerate() {
+                            if c.flags & 28 == 0 || c.flags & 16 != 0 || c.text.is_empty() {
+                                continue;
+                            }
+                            for (mask, offset) in [(4, ch - 2.), (8, ch * 0.54)] {
+                                if c.flags & mask != 0 {
+                                    for col in x..(x + c.glyph_width()).min(cols) {
+                                        let mut r = rect(col, y, 1);
+                                        r.origin.y += px(offset);
+                                        r.size.height = px(1.);
+                                        w.paint_quad(fill(r, rgb(foreground(col))));
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
+            });
             images(w, 0, i32::MAX);
         }
         if !self.preedit.is_empty() {

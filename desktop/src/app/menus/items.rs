@@ -287,6 +287,12 @@ impl Desktop {
                     mark(self.settings.step_resize),
                     StepResize,
                 ));
+                rows.push(Item::new(
+                    "settings",
+                    "垂直同步",
+                    mark(self.settings.vsync),
+                    Vsync,
+                ));
             }
             Layer::SafeArea => {
                 let mut insets = self.settings.safe_area;

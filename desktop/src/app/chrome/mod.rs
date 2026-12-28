@@ -130,6 +130,36 @@ impl Desktop {
         }
     }
 }
+
+// Mask off pixels hidden under the opaque terminal. Snap the shared seams
+// to device pixels so two translucent edges never blend at the same sample.
+fn paint_perimeter(
+    w: &mut Window,
+    rect: Bounds<Pixels>,
+    band: Pixels,
+    mut paint: impl FnMut(&mut Window),
+) {
+    let scale = w.scale_factor();
+    let snap = |p: Pixels| (p * scale).round() / scale;
+    let inner = rect.dilate(-band);
+    if inner.size.width <= px(1.) || inner.size.height <= px(1.) {
+        return paint(w);
+    }
+    let top = snap(inner.top());
+    let bottom = snap(inner.bottom());
+    let left = snap(inner.left());
+    let right = snap(inner.right());
+    for (a, b) in [
+        (rect.origin, point(rect.right(), top)),
+        (point(rect.left(), bottom), rect.bottom_right()),
+        (point(rect.left(), top), point(left, bottom)),
+        (point(right, top), point(rect.right(), bottom)),
+    ] {
+        let bounds = Bounds::from_corners(a, b);
+        w.with_content_mask(Some(ContentMask { bounds }), |w| paint(w));
+    }
+}
+
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = w.viewport_size();
@@ -199,19 +229,6 @@ impl Render for Desktop {
             .bg(rgb(terminal::PAPER))
             .rounded(px(radius))
             .when(floating, |d| d.p(px(stroke)))
-            .when(inset > 0., |d| {
-                d.shadow(vec![BoxShadow {
-                    color: rgba(if w.is_window_active() {
-                        0x000000b3
-                    } else {
-                        0x00000066
-                    })
-                    .into(),
-                    offset: point(px(0.), px(KEY_OFFSET)),
-                    blur_radius: px(KEY_SIGMA),
-                    spread_radius: px(0.),
-                }])
-            })
             .overflow_hidden()
             .child(bar)
             .child(
@@ -246,6 +263,35 @@ impl Render for Desktop {
             // Occluding handles and the temporary drag layer exclude this
             // root from the hover set. Catch releases there as well.
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_drag))
+            .when(inset > 0., |d| {
+                let active = w.is_window_active();
+                d.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, w, _| {
+                            let shadow = BoxShadow {
+                                color: rgba(if active { 0x000000b3 } else { 0x00000066 }).into(),
+                                offset: point(px(0.), px(KEY_OFFSET)),
+                                blur_radius: px(KEY_SIGMA),
+                                spread_radius: px(0.),
+                            };
+                            // Include the offset so the top strip also intersects the
+                            // unblurred shadow bounds used by GPUI's scene culling.
+                            paint_perimeter(w, bounds, px(inset + KEY_OFFSET + 2.), |w| {
+                                w.paint_shadows(
+                                    bounds.dilate(-px(inset)),
+                                    px(radius).into(),
+                                    std::slice::from_ref(&shadow),
+                                );
+                            });
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+            })
             .child(surface)
             .when(floating, |d| {
                 // AppKit puts a thin dark keyline *outside* its light rim.
@@ -269,29 +315,34 @@ impl Render for Desktop {
                                         BorderStyle::Solid,
                                     )
                                 };
-                            if inset > 0. {
-                                w.paint_quad(edge(
-                                    bounds.dilate(line),
-                                    radius + f32::from(line),
-                                    line,
-                                    if active { 0x000000ee } else { 0x000000c0 },
-                                ));
-                            }
-                            // The active Kitty rim samples #4d4e4d over its
-                            // titlebar and #3b3b3b over the terminal.
+                            // Split at a physical pixel boundary. A half-pixel seam can
+                            // otherwise be clipped out of both strips at fractional DPI.
+                            let seam = bounds.top() + px(BAR_HEIGHT + stroke);
                             let mut title = bounds;
-                            title.size.height = px(BAR_HEIGHT + stroke);
+                            title.size.height = (seam * scale).round() / scale - bounds.top();
                             let mut body = bounds;
                             body.origin.y = title.bottom();
                             body.size.height -= title.size.height;
-                            for (clip, tint) in [
-                                (title, if active { 0x4d4e4dff } else { 0x424242ff }),
-                                (body, if active { 0x3b3b3bff } else { 0x393939ff }),
-                            ] {
-                                w.with_content_mask(Some(ContentMask { bounds: clip }), |w| {
-                                    w.paint_quad(edge(bounds, radius, rim, tint))
-                                });
-                            }
+                            paint_perimeter(w, bounds.dilate(line), px(radius + 3.), |w| {
+                                if inset > 0. {
+                                    w.paint_quad(edge(
+                                        bounds.dilate(line),
+                                        radius + f32::from(line),
+                                        line,
+                                        if active { 0x000000ee } else { 0x000000c0 },
+                                    ));
+                                }
+                                // The active Kitty rim samples #4d4e4d over its
+                                // titlebar and #3b3b3b over the terminal.
+                                for (clip, tint) in [
+                                    (title, if active { 0x4d4e4dff } else { 0x424242ff }),
+                                    (body, if active { 0x3b3b3bff } else { 0x393939ff }),
+                                ] {
+                                    w.with_content_mask(Some(ContentMask { bounds: clip }), |w| {
+                                        w.paint_quad(edge(bounds, radius, rim, tint))
+                                    });
+                                }
+                            });
                         },
                     )
                     .absolute()

@@ -2,12 +2,30 @@
 use super::*;
 
 impl Desktop {
+    pub(super) fn sync_vsync(&self, cx: &mut Context<Self>) {
+        let enabled = self.settings.vsync;
+        cx.defer(move |cx| {
+            for handle in cx
+                .windows()
+                .into_iter()
+                .filter_map(|h| h.downcast::<Desktop>())
+            {
+                let _ = handle.update(cx, |desktop, w, cx| {
+                    desktop.settings.vsync = enabled;
+                    w.set_vsync(enabled);
+                    cx.notify();
+                });
+            }
+        });
+    }
+
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let next = Settings::load()?;
         let keys = config::shortcuts()?;
         self.key_text = keys;
         self.keys = KeyMap::from_config(&self.key_text);
         self.settings = next;
+        self.sync_vsync(cx);
         self.zoom(self.settings.font_size, cx);
         Ok(())
     }

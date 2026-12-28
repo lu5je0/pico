@@ -86,12 +86,15 @@ map alt+t no_op
 
 在「外观 → 安全区」里可以分别调整终端四边的留白。安全区作用于整个终端区，原有的终端边距则单独作用于每个分屏。步进缩放默认开启，调整窗口后按最接近的整行、整列对齐。全屏、平铺和最大化时使用所有可用空间。Wayland 由合成器管理外部窗口尺寸，pico 在阴影区域内调整可见窗口边缘。
 
-可以在 `~/.config/pico/local.conf` 中覆盖这台电脑的字号、留白和步进缩放。每一行都可以省略，留白单位为逻辑像素，依次是上、右、下、左。
+「外观 → 垂直同步」会立即应用到当前进程的所有窗口，并保存到 `settings.json` 的 `vsync`。默认关闭，优先降低按键回显延迟。开启后 Linux 使用 Vulkan FIFO，macOS 启用 Metal 图层同步。关闭时 Linux 优先使用 MAILBOX，实际呈现节奏仍受驱动和桌面合成器影响。macOS 在未配置此选项时也可用环境变量 `PICO_METAL_VSYNC=1` 默认开启。
+
+可以在 `~/.config/pico/local.conf` 中覆盖这台电脑的字号、留白、步进缩放和垂直同步。每一行都可以省略，留白单位为逻辑像素，依次是上、右、下、左。
 
 ```conf
 font_size 14.5
 safe_area 0 0 0 0
 step_resize yes
+vsync no
 ```
 
 这个文件优先于同目录的 `settings.json`。在外观菜单里修改本机覆盖项时只回写本机的值。Wayland 浮动窗口拖动时按终端网格调整，松手后再校正尺寸。最大化、平铺和全屏遵循桌面分配的空间。共享 dotfiles 时请忽略 `local.conf`。未指定字号时，Linux 默认 12.5 pt，macOS 默认 14 pt。
@@ -107,8 +110,6 @@ step_resize yes
 ## 构建
 
 macOS 需要 Rust 和 Xcode Command Line Tools。`bash desktop/build.sh` 会下载并校验与仓库版本一致的 libghostty-vt XCFramework。在 Apple Silicon Mac 上运行 `bash desktop/package.sh`，解开 `dist/pico-macos-aarch64.zip` 即得到独立的 `pico.app`，可拖进「应用程序」。该应用使用本地签名，未经 Apple 公证。
-
-macOS 默认在收到按键回显后立即提交 Metal 画面。若外接显示器出现撕裂，可在完全退出应用后运行 `PICO_METAL_VSYNC=1 ~/Applications/pico.app/Contents/MacOS/pico` 恢复图层垂直同步。
 
 [Desktop packages](../.github/workflows/desktop.yml) 在推送 master 或手动触发时生成上述 macOS 应用与 `pico-linux-x86_64.tar.gz`，各含一份 SHA-256 校验文件，保留 30 天。Linux 用户解压后可在目录内运行 `./install.sh`。工作流不发布公开 Release。
 

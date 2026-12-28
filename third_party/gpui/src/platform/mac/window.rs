@@ -1469,6 +1469,10 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
     }
 
+    fn set_vsync(&self, enabled: bool) {
+        self.0.lock().renderer.set_vsync(enabled);
+    }
+
     fn draw(&self, scene: &crate::Scene) {
         let mut this = self.0.lock();
         this.renderer.draw(scene);

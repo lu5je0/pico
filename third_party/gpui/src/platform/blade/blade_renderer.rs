@@ -511,6 +511,22 @@ impl BladeRenderer {
         }
     }
 
+    pub fn set_vsync(&mut self, enabled: bool) {
+        // Recent prefers MAILBOX on Vulkan. IMMEDIATE alone is unavailable
+        // on some Wayland surfaces and would force tearing on others.
+        let mode = if enabled {
+            gpu::DisplaySync::Block
+        } else {
+            gpu::DisplaySync::Recent
+        };
+        if self.surface_config.display_sync != mode {
+            self.wait_for_gpu();
+            self.surface_config.display_sync = mode;
+            self.gpu
+                .reconfigure_surface(&mut self.surface, self.surface_config);
+        }
+    }
+
     pub fn update_transparency(&mut self, transparent: bool) {
         if transparent != self.surface_config.transparent {
             self.wait_for_gpu();

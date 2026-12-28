@@ -5,6 +5,12 @@ pub(crate) fn cell_metrics(pt: f32, scale: f32) -> (f32, f32, f32) {
     cell_for(pt, scale, cfg!(target_os = "macos"))
 }
 
+// Use the same point widths as Kitty on macOS. Quantize at the output
+// scale, not the font size (which changes with PTY preview zoom).
+pub(super) fn cursor_stroke(points: f32, scale: f32) -> f32 {
+    (points * scale).round().max(1.) / scale
+}
+
 fn cell_for(pt: f32, scale: f32, mac: bool) -> (f32, f32, f32) {
     // AppKit uses points directly, Linux uses 96 logical pixels per inch.
     let fs = if mac { pt } else { pt * 96. / 72. };
@@ -59,6 +65,13 @@ mod viewport_tests {
                 super::whole_cells(edge - 1. / scale, ch, scale, 1),
                 (n - 1).max(1)
             );
+        }
+    }
+    #[test]
+    fn cursor_edges_match_mac_points_at_device_scale() {
+        for (scale, beam, underline) in [(1., 2., 2.), (5. / 3., 3., 3.), (2., 3., 4.)] {
+            assert_eq!((super::cursor_stroke(1.5, scale) * scale).round(), beam);
+            assert_eq!((super::cursor_stroke(2., scale) * scale).round(), underline);
         }
     }
     #[test]

@@ -145,11 +145,6 @@ impl MetalRenderer {
         layer.set_opaque(false);
         layer.set_maximum_drawable_count(3);
         unsafe {
-            // DisplayLink already paces regular frames. Allow a completed terminal
-            // echo to reach the compositor between ticks without a second wait.
-            if std::env::var_os("PICO_METAL_VSYNC").as_deref() != Some(std::ffi::OsStr::new("1")) {
-                let _: () = msg_send![&*layer, setDisplaySyncEnabled: NO];
-            }
             let _: () = msg_send![&*layer, setAllowsNextDrawableTimeout: NO];
             let _: () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: YES];
             let _: () = msg_send![
@@ -292,6 +287,13 @@ impl MetalRenderer {
 
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
         &self.sprite_atlas
+    }
+
+    pub fn set_vsync(&mut self, enabled: bool) {
+        let sync = if enabled { YES } else { NO };
+        unsafe {
+            let _: () = msg_send![&*self.layer, setDisplaySyncEnabled: sync];
+        }
     }
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
