@@ -10,6 +10,7 @@ use toml_edit::{DocumentMut, Item, Table, Value};
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     pub font_size: f32,
+    pub tab_font_size: f32,
     pub safe_area: Insets,
     pub step_resize: bool,
     pub vsync: bool,
@@ -21,6 +22,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             font_size: DEFAULT_PT,
+            tab_font_size: if cfg!(target_os = "macos") { 12. } else { 14. },
             safe_area: Insets::default(),
             step_resize: true,
             vsync: cfg!(target_os = "macos")
@@ -36,6 +38,10 @@ impl Preferences {
         ensure!(
             (6.0..=40.0).contains(&self.font_size) && (0.0..=32.0).contains(&self.padding),
             "字号或边距超过范围"
+        );
+        ensure!(
+            (9.0..=18.0).contains(&self.tab_font_size),
+            "标签字号必须在 9 到 18 之间"
         );
         ensure!(self.safe_area.valid(), "每边安全区必须在 0 到 160 之间");
         Ok(())
@@ -248,6 +254,9 @@ impl Rules {
         if new.font_size != old.font_size {
             set("font_size", Value::from(new.font_size as f64));
         }
+        if new.tab_font_size != old.tab_font_size {
+            set("tab_font_size", Value::from(new.tab_font_size as f64));
+        }
         if new.padding != old.padding {
             set("padding", Value::from(new.padding as f64));
         }
@@ -319,6 +328,24 @@ padding = 3
         Ok(())
     }
     #[test]
+    fn tab_font_is_independent_and_saved_to_its_matching_rule() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let text = "font_size = 12.5\ntab_font_size = 14\n[[rules]]\nwhen = {screen='main'}\ntab_font_size = 12 # built-in\n";
+        fs::write(&path, text)?;
+        let rules = Rules::load(dir.path())?;
+        let mut p = rules.resolve(Some(true));
+        assert_eq!(p.tab_font_size, 12.);
+        p.tab_font_size = 15.5;
+        rules.save(dir.path(), Some(true), p)?;
+        let loaded = Rules::load(dir.path())?;
+        assert_eq!(loaded.resolve(Some(true)).tab_font_size, 15.5);
+        assert_eq!(loaded.resolve(Some(false)).tab_font_size, 14.);
+        assert_eq!(loaded.resolve(Some(true)).font_size, 12.5);
+        assert_eq!(fs::read_to_string(path)?, text.replace("12 #", "15.5 #"));
+        Ok(())
+    }
+    #[test]
     fn host_and_os_must_both_match() -> Result<()> {
         let other = Rules::parse(EXAMPLE.into(), "laptop-b", "linux")?;
         assert!(!other.uses_screen);
@@ -333,6 +360,9 @@ padding = 3
             "font_size=5",
             "font_size=nan",
             "font_size=41",
+            "tab_font_size=8",
+            "tab_font_size=nan",
+            "tab_font_size=19",
             "padding=33",
             "vsync=1",
             "safe_area={top=-1}",

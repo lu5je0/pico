@@ -75,6 +75,7 @@ enum Op {
     Binding(String),
     Apply,
     Font(f32),
+    TabFont(f32),
     Padding(f32),
     Inset(Side, f32),
     ResetInsets,
@@ -123,6 +124,7 @@ impl Desktop {
         self.prefix = false;
         if !self.tabs.is_empty() {
             self.active().read(cx).focus_handle(cx).focus(w);
+            self.sync_ime(w, cx);
         }
         cx.notify()
     }
@@ -135,6 +137,7 @@ impl Desktop {
         self.overlay = layer;
         self.editor = None;
         self.focus.focus(w);
+        self.sync_ime(w, cx);
         cx.notify()
     }
     fn searchable(&self) -> bool {

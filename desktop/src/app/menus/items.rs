@@ -321,6 +321,13 @@ impl Desktop {
                 rows.push(Item::new("down", "减小字号", "−0.5 pt", Font(-0.5)));
                 rows.push(Item::new(
                     "plus",
+                    "增大标签字号",
+                    format!("{} px", self.settings.tab_font_size),
+                    TabFont(0.5),
+                ));
+                rows.push(Item::new("down", "减小标签字号", "−0.5 px", TabFont(-0.5)));
+                rows.push(Item::new(
+                    "plus",
                     "增加终端边距",
                     format!("{} px", self.settings.padding),
                     Padding(1.),

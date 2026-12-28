@@ -10,13 +10,28 @@ impl Desktop {
             .iter()
             .position(|t| t.root.leaves().contains(view))
     }
+    // Called only on focus/overlay transitions and changes to the active pane's mode.
+    pub(super) fn sync_ime(&mut self, w: &Window, cx: &App) {
+        let enabled = self.overlay != Layer::None || self.active().read(cx).ime_enabled();
+        if self.window_ime != Some(enabled) {
+            w.set_ime_enabled(enabled);
+            self.window_ime = Some(enabled);
+        }
+    }
     pub(super) fn watch(&mut self, p: &View, w: &mut Window, cx: &mut Context<Self>) {
         let subscription = cx.subscribe_in(p, w, |s, p, e, w, cx| {
             let Some(index) = s.find(p) else { return };
             match e {
+                Notice::ImeChanged => {
+                    if s.overlay == Layer::None && p.read(cx).focus_handle(cx).is_focused(w) {
+                        s.sync_ime(w, cx);
+                    }
+                    return;
+                }
                 Notice::Focus => {
                     s.tabs[index].active = p.clone();
                     s.tab = index;
+                    s.sync_ime(w, cx);
                     s.keys.reset();
                     s.prefix = false;
                 }

@@ -179,9 +179,6 @@ fn paint_perimeter(
 
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.overlay != Layer::None {
-            w.set_ime_enabled(true);
-        }
         let viewport = w.viewport_size();
         let tiled = sizing::tiled(w);
         let floating = !cfg!(target_os = "macos") && !tiled && self.settings.border;

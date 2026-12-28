@@ -76,6 +76,7 @@ impl Repaint {
 
 pub enum Notice {
     Focus,
+    ImeChanged,
     Changed,
     Closed,
     Found(Vec<RemoteSession>),
@@ -220,6 +221,7 @@ impl Pane {
                         if p.generation != generation {
                             return false;
                         }
+                        let ime_before = p.ime_enabled();
                         let epoch = p.vt.sync_epoch();
                         let mut painted = false;
                         let mut force = false;
@@ -280,6 +282,11 @@ impl Pane {
                                     cx.emit(Notice::Closed);
                                 }
                             }
+                        }
+                        // Input routing must not wait for a paint or synchronized output.
+                        // Only the last mode in this ordered batch can see the next key.
+                        if p.ime_enabled() != ime_before {
+                            cx.emit(Notice::ImeChanged);
                         }
                         if let Some(pty) = p.pty.as_ref() {
                             pty.output_drained();
@@ -428,6 +435,7 @@ impl Pane {
             _ if matches!(relay, Relay::Off) => Relay::Off,
             _ => Relay::Auto(crate::transport::session_id()),
         };
+        self.enable_ime(cx);
         self.ime_mode = ime::Ime::default();
         self.vt = Terminal::new(self.grid.0, self.grid.1);
         self.vt
@@ -464,8 +472,10 @@ impl Pane {
         !self.ime_mode.bypass
     }
     pub fn enable_ime(&mut self, cx: &mut Context<Self>) {
-        self.ime_mode.bypass = false;
-        cx.notify();
+        if self.ime_mode.bypass {
+            self.ime_mode.bypass = false;
+            cx.emit(Notice::ImeChanged);
+        }
     }
     pub fn kitty_keyboard(&self) -> bool {
         self.vt.kitty_keyboard()
