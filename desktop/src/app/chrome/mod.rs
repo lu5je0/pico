@@ -17,6 +17,8 @@ pub enum Drag {
         key: usize,
         origin: f32,
         pos: f32,
+        #[cfg(target_os = "macos")]
+        preview: Option<mac::TabPreview>,
         start: usize,
         width: f32,
     },
@@ -32,13 +34,12 @@ impl Desktop {
     fn drag_layer(&self, w: &Window, cx: &mut Context<Self>) -> Div {
         let pos = w.mouse_position();
         let sz = w.viewport_size();
-        let detached = !self.rail.inside(pos);
+        let detached = !cfg!(target_os = "macos") && !self.rail.inside(pos);
         div()
             .absolute()
             .inset_0()
             .occlude()
             .cursor(CursorStyle::ClosedHand)
-            .on_mouse_move(cx.listener(Self::move_drag))
             .when(detached, |layer| {
                 layer.child(
                     div()
@@ -67,6 +68,8 @@ impl Desktop {
     fn finish_drag(&mut self, e: &MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.take() else { return };
         if let Drag::Tab { key, .. } = drag {
+            #[cfg(target_os = "macos")]
+            drop(drag);
             self.motion.hover = None;
             if !self.rail.inside(e.position) {
                 self.drop_tab(key, e.position, w, cx);
@@ -76,15 +79,20 @@ impl Desktop {
         cx.notify();
     }
 
-    fn move_drag(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !e.dragging() {
-            if self.drag.take().is_some() {
-                cx.notify();
-            }
+    fn move_drag(&mut self, e: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.is_none() {
             return;
         }
-        match &self.drag {
+        if !e.dragging() {
+            self.drag = None;
+            cx.notify();
+            return;
+        }
+        cx.stop_propagation();
+        match &mut self.drag {
             Some(Drag::Tab {
+                #[cfg(target_os = "macos")]
+                preview,
                 key,
                 pos,
                 start,
@@ -97,10 +105,19 @@ impl Desktop {
                     return;
                 }
                 if !self.rail.inside(e.position) {
+                    #[cfg(target_os = "macos")]
+                    preview
+                        .get_or_insert_with(|| {
+                            mac::TabPreview::new(&self.tabs[self.tab].active.read(cx).title())
+                        })
+                        .move_to(_w, e.position);
                     cx.notify();
                     return;
                 }
-                let new = (*start as i32 + ((f32::from(e.position.x) - pos) / width).round() as i32)
+                #[cfg(target_os = "macos")]
+                preview.take();
+                let new = (*start as i32
+                    + ((f32::from(e.position.x) - *pos) / *width).round() as i32)
                     .clamp(0, self.tabs.len() as i32 - 1) as usize;
                 if self.tab != new {
                     let t = self.tabs.remove(self.tab);
@@ -123,7 +140,7 @@ impl Desktop {
                 });
                 self.tabs[self.tab]
                     .root
-                    .set_ratio(path, *initial + (pos - at) / span.max(1.));
+                    .set_ratio(path, *initial + (pos - *at) / span.max(1.));
                 cx.notify()
             }
             None => {}
@@ -260,12 +277,36 @@ impl Render for Desktop {
             .text_color(rgb(0xefe1bf))
             .text_size(px(14.))
             .track_focus(&self.focus)
+            .map(|d| {
+                #[cfg(target_os = "macos")]
+                let d = d.on_action(mac::confirm_quit);
+                d
+            })
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_move(cx.listener(Self::move_drag))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_drag))
-            // Occluding handles and the temporary drag layer exclude this
-            // root from the hover set. Catch releases there as well.
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_drag))
+            // Capture a grabbed pointer even beyond the source window, before
+            // any terminal or resize handle can consume the release.
+            .child({
+                let dragging = self.drag.is_some();
+                let motion = cx.listener(Self::move_drag);
+                let release = cx.listener(Self::finish_drag);
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, w, _| {
+                        w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                            if phase == DispatchPhase::Capture && (dragging || e.dragging()) {
+                                motion(e, w, cx);
+                            }
+                        });
+                        w.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
+                            if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                                release(e, w, cx);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0()
+            })
             .when(inset > 0., |d| {
                 let active = w.is_window_active();
                 d.child(
@@ -368,8 +409,7 @@ impl Render for Desktop {
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .cursor(splits::divider_cursor(vertical))
-                        .on_mouse_move(cx.listener(Self::move_drag)),
+                        .cursor(splits::divider_cursor(vertical)),
                 ),
                 _ => d,
             })

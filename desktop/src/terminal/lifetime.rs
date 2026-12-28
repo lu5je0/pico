@@ -13,6 +13,13 @@ pub(crate) struct OpenSessions {
 impl Global for OpenSessions {}
 
 impl OpenSessions {
+    /// The whole app is leaving. Release the PTY transports normally without
+    /// treating window destruction as explicit per-tab stop requests.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn detach_on_quit(cx: &mut App) {
+        cx.global_mut::<Self>().panes.clear();
+    }
+
     pub fn init(cx: &mut App) {
         let jobs = cx.default_global::<Self>().jobs.clone();
         // GPUI releases the last window between calling the quit observers
