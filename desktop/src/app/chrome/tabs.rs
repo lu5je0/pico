@@ -192,6 +192,8 @@ impl Desktop {
                             s.switch(i, w, cx);
                             s.drag = Some(Drag::Tab {
                                 key,
+                                #[cfg(target_os = "macos")]
+                                preview: None,
                                 origin: x,
                                 pos: f32::from(e.position.x),
                                 start: i,

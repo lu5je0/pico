@@ -34,8 +34,14 @@ impl Rail {
     pub fn inside(&self, p: Point<Pixels>) -> bool {
         let x = f32::from(p.x) - self.inset;
         let y = f32::from(p.y) - self.inset;
-        (-7. ..=super::chrome::BAR_HEIGHT + 7.).contains(&y)
-            && (-7. ..=self.width + 7.).contains(&x)
+        let (edge, below) = if cfg!(target_os = "macos") {
+            // A neighbouring window may start right at the edge of this one.
+            (0., 3.)
+        } else {
+            (7., 7.)
+        };
+        (-edge..=super::chrome::BAR_HEIGHT + below).contains(&y)
+            && (-edge..self.width + edge).contains(&x)
     }
 
     fn slot(&self, p: Point<Pixels>, count: usize) -> usize {
@@ -115,8 +121,13 @@ impl Desktop {
                             target.activate_window();
                         })
                     } else if s.tabs.len() > 1 {
-                        create_window(First::Detached(tab, s.pt - s.settings.font_size), cx)
-                            .map(|_| ())
+                        create_window(First::Detached(tab, s.pt - s.settings.font_size), cx).map(
+                            |_new| {
+                                #[cfg(target_os = "macos")]
+                                let _ =
+                                    _new.update(cx, |_, target, _| mac::offset_window(w, target));
+                            },
+                        )
                     } else {
                         return;
                     };
@@ -135,6 +146,9 @@ impl Desktop {
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 enum Pointer {
     Compositor,
+    #[cfg(target_os = "macos")]
+    Mac(Option<(isize, Point<Pixels>)>),
+    #[cfg(target_os = "linux")]
     Screen(Point<Pixels>),
     #[cfg(target_os = "linux")]
     X11(Vec<(Bounds<Pixels>, Point<Pixels>)>),
@@ -153,7 +167,14 @@ impl Pointer {
                 return Self::X11(path);
             }
         }
-        Self::Screen(w.bounds().origin + pos)
+        #[cfg(target_os = "macos")]
+        {
+            Self::Mac(mac::target(w, pos))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::Screen(w.bounds().origin + pos)
+        }
     }
 
     // Wayland has no global window origins. Enter gives us the target but
@@ -161,6 +182,11 @@ impl Pointer {
     fn over(&self, w: &Window) -> Option<Option<Point<Pixels>>> {
         match self {
             Pointer::Compositor => w.is_window_hovered().then_some(None),
+            #[cfg(target_os = "macos")]
+            Pointer::Mac(hit) => {
+                hit.and_then(|(id, p)| (mac::window_number(w) == Some(id)).then_some(Some(p)))
+            }
+            #[cfg(target_os = "linux")]
             Pointer::Screen(p) => w.bounds().contains(p).then(|| Some(*p - w.bounds().origin)),
             #[cfg(target_os = "linux")]
             Pointer::X11(path) => {
@@ -213,6 +239,19 @@ fn x11_pointer(scale: f32) -> Option<Vec<(Bounds<Pixels>, Point<Pixels>)>> {
 mod tests {
     use super::Rail;
     use gpui::{point, px, size};
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn short_drag_can_detach_or_enter_an_adjacent_window() {
+        let mut rail = Rail::default();
+        rail.update(size(px(900.), px(700.)), 900., 200., 0, 4);
+        assert!(rail.inside(point(px(180.), px(30.))));
+        assert!(!rail.inside(point(px(180.), px(32.))));
+        assert!(!rail.inside(point(px(180.), px(-1.))));
+        assert!(!rail.inside(point(px(900.), px(14.))));
+        assert_eq!(rail.slot(point(px(180.), px(14.)), 2), 0);
+        assert_eq!(rail.slot(point(px(180.), px(210.)), 2), 2);
+    }
+
     #[test]
     fn strip_drop_respects_shadows_and_hidden_tabs() {
         let mut rail = Rail::default();
