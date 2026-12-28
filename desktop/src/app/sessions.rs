@@ -58,6 +58,24 @@ pub(super) fn first_hop(p: &Profile) -> String {
 }
 
 impl Desktop {
+    pub(super) fn sessions_changed(&mut self, cx: &mut Context<Self>) {
+        for (server, token) in &cx.global::<terminal::OpenSessions>().closed {
+            let Some(server) = server else {
+                self.local_sessions.remove(token);
+                continue;
+            };
+            self.session_revision += 1;
+            for (key, rows) in &mut self.live {
+                if self.settings.profile(key).is_some_and(|p| {
+                    terminal::OpenSessions::matches(Some(&p.address), Some(server))
+                }) {
+                    rows.retain(|r| r.id != *token);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn connect(
         &mut self,
         p: &Profile,
@@ -240,7 +258,7 @@ impl Desktop {
                             if let Some(rows) = s.live.get_mut(&key) {
                                 rows.retain(|r| r.id != token);
                             }
-                            if let Err(e) = s.settings.forget(&profile, &token) {
+                            if let Err(e) = config::forget(&profile, &token) {
                                 s.message = format!("清除会话记录失败 · {e}");
                             }
                         }

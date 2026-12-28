@@ -88,6 +88,7 @@ fn main() {
         {
             eprintln!("无法加载内置字体 · {e}");
         }
+        terminal::OpenSessions::init(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit()

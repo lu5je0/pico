@@ -115,7 +115,7 @@ class RelayTests(unittest.TestCase):
         self.p.wait(timeout=4)
 
     def test_host_isolation(self):
-        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.7\n')
+        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.8\n')
         help_text=self.command('--help')
         self.assertEqual(help_text.returncode,0)
         for token in (b'list',b'--json',b'stop --all',b'resume',b'jump ID HOST PORT USER'):

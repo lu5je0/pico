@@ -79,7 +79,7 @@ impl Desktop {
             .child(
                 Self::menu_button(self.overlay == Layer::Settings)
                     .relative()
-                    .when_some(self.session_dot(), |d, color| {
+                    .when_some(self.session_dot(cx), |d, color| {
                         d.child(
                             div()
                                 .absolute()

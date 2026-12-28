@@ -178,7 +178,7 @@ fn ordinary(host: &SshHost, gateway: Option<&Control>) -> Command {
         "-o",
         "ControlMaster=no",
         "-o",
-        "SendEnv=COLORTERM",
+        "SendEnv=COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION",
     ]);
     proxy(&mut cmd, gateway);
     cmd.arg("--").arg(hostname(&host.host));
@@ -340,7 +340,7 @@ impl Control {
             "-o",
             "BatchMode=yes",
             "-o",
-            "SendEnv=COLORTERM",
+            "SendEnv=COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION",
             if tty { "-tt" } else { "-T" },
             "--",
             "pawssh",
@@ -540,10 +540,21 @@ impl Worker {
             }
             Relay::Off => unreachable!(),
         };
-        self.terminal(
+        let result = self.terminal(
             control.channel(true, Some(&enabled.interactive_command(&args))),
             Some((id, &control, enabled)),
-        )
+        );
+        if self.ending() {
+            // The master is still alive, including for password and jump sessions.
+            // This request must not use the worker cancellation flag.
+            let end = control.channel(false, Some(&format!("{command} end {id}")));
+            if let Err(err) =
+                linux::execute(None, end, &[], Instant::now() + Duration::from_secs(5))
+            {
+                eprintln!("结束远端会话失败 · {err:#}");
+            }
+        }
+        result
     }
 }
 

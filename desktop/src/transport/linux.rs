@@ -48,10 +48,13 @@ enum Action {
 struct State {
     local_pid: AtomicI32,
     closing: AtomicBool,
+    end_session: AtomicBool,
     output_paused: AtomicBool,
 }
 
 pub struct Pty {
+    thread: Option<thread::JoinHandle<()>>,
+    events: async_channel::WeakSender<Event>,
     actions: mpsc::Sender<Action>,
     signal: File,
     state: Arc<State>,
@@ -76,11 +79,11 @@ impl Pty {
             actions: rx,
             wake,
             state: state.clone(),
-            events,
+            events: events.clone(),
             size: size(cols, rows, width, height),
         };
         let target = target.clone();
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("pico-pty".into())
             .spawn(move || {
                 let result = match target {
@@ -93,10 +96,23 @@ impl Pty {
                 worker.state.closing.store(true, Ordering::Release);
             })?;
         Ok(Self {
+            thread: Some(thread),
+            events: events.downgrade(),
             actions,
             signal,
             state,
         })
+    }
+
+    /// Only the UI owner can request termination. Transport loss, reconnects
+    /// and a killed client must never be interpreted as a stop command.
+    pub fn end(mut self) -> thread::JoinHandle<()> {
+        self.state.end_session.store(true, Ordering::Release);
+        if let Some(events) = self.events.upgrade() {
+            events.close();
+        }
+        // Drop wakes poll even when the PTY has no pending output.
+        self.thread.take().expect("PTY worker")
     }
 
     fn wake(&self) {
@@ -404,6 +420,10 @@ fn read_ready(master: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 impl Worker {
+    pub(super) fn ending(&self) -> bool {
+        self.state.end_session.load(Ordering::Acquire)
+    }
+
     pub(super) fn running(&self) -> Result<()> {
         ensure!(
             !self.state.closing.load(Ordering::Acquire) && !self.events.is_closed(),
@@ -433,19 +453,29 @@ impl Worker {
                 let resuming = matches!(relay, Relay::Resume(_));
                 match local::attach(id, resuming, cwd, &self.size, true) {
                     Ok(link) => {
-                        self.emit(Event::Persistent(id.clone()))?;
-                        if let Ok(rows) = local::discover_local() {
-                            if let Some(row) = rows.iter().find(|r| &r.id == id) {
-                                self.state
-                                    .local_pid
-                                    .store(row.pid as i32, Ordering::Release);
+                        // Install the close path before notifying the UI. A tab can be
+                        // closed while its attach acknowledgement is still in flight.
+                        let result = (|| {
+                            self.emit(Event::Persistent(id.clone()))?;
+                            if let Ok(rows) = local::discover_local() {
+                                if let Some(row) = rows.iter().find(|r| &r.id == id) {
+                                    self.state
+                                        .local_pid
+                                        .store(row.pid as i32, Ordering::Release);
+                                }
+                                self.emit(Event::Sessions(rows))?;
                             }
-                            self.emit(Event::Sessions(rows))?;
+                            link.socket.set_nonblocking(true)?;
+                            let mut stream = File::from(std::os::fd::OwnedFd::from(link.socket));
+                            self.pump(&mut stream, None, None, Scope::Viewport, link.tty.as_ref())?;
+                            Ok("本地会话已结束".into())
+                        })();
+                        if self.ending()
+                            && let Err(err) = local::stop_local(id)
+                        {
+                            eprintln!("结束本地会话失败 · {err:#}");
                         }
-                        link.socket.set_nonblocking(true)?;
-                        let mut stream = File::from(std::os::fd::OwnedFd::from(link.socket));
-                        self.pump(&mut stream, None, None, Scope::Viewport, link.tty.as_ref())?;
-                        return Ok("本地会话已结束".into());
+                        return result;
                     }
                     Err(e) if resuming => return Err(e),
                     Err(e) => {
@@ -496,6 +526,8 @@ impl Worker {
         let (master, slave) = open_pair(&self.size).context("无法打开伪终端")?;
         cmd.env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
+            .env("TERM_PROGRAM", "pico")
+            .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
             .env_remove("LINES")
             .env_remove("COLUMNS")
             .stdin(slave.try_clone()?)
@@ -920,6 +952,8 @@ mod tests {
         let (signal, wake) = wake_pair().unwrap();
         let state = Arc::new(State::default());
         let pty = Pty {
+            thread: None,
+            events: events.downgrade(),
             actions: tx,
             signal,
             state: state.clone(),

@@ -1,0 +1,421 @@
+//! Resolve preferences per window. Keep the source so a menu edit can update
+//! just the winning key without serializing resolved values into the defaults.
+use super::{DEFAULT_PT, Insets, atomic, read_or};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use std::{env, path::Path, sync::Arc};
+use toml_edit::{DocumentMut, Item, Table, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Preferences {
+    pub font_size: f32,
+    pub safe_area: Insets,
+    pub step_resize: bool,
+    pub vsync: bool,
+    pub local_persistence: bool,
+    pub padding: f32,
+    pub border: bool,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            font_size: DEFAULT_PT,
+            safe_area: Insets::default(),
+            step_resize: true,
+            vsync: cfg!(target_os = "macos")
+                && env::var_os("PICO_METAL_VSYNC").as_deref() == Some(std::ffi::OsStr::new("1")),
+            local_persistence: true,
+            padding: 0.,
+            border: true,
+        }
+    }
+}
+impl Preferences {
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            (6.0..=40.0).contains(&self.font_size) && (0.0..=32.0).contains(&self.padding),
+            "字号或边距超过范围"
+        );
+        ensure!(self.safe_area.valid(), "每边安全区必须在 0 到 160 之间");
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Selector {
+    One(String),
+    Many(Vec<String>),
+}
+impl Selector {
+    fn values(&self) -> &[String] {
+        match self {
+            Self::One(s) => std::slice::from_ref(s),
+            Self::Many(v) => v,
+        }
+    }
+    fn matches(&self, name: &str) -> bool {
+        self.values().iter().any(|s| s.eq_ignore_ascii_case(name))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct When {
+    os: Option<Selector>,
+    host: Option<Selector>,
+    screen: Option<Selector>,
+}
+impl When {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.os.is_some() || self.host.is_some() || self.screen.is_some(),
+            "when 不能为空"
+        );
+        for (name, field, allowed) in [
+            ("os", &self.os, &["macos", "linux"][..]),
+            ("host", &self.host, &[][..]),
+            ("screen", &self.screen, &["main", "external"][..]),
+        ] {
+            if let Some(field) = field {
+                ensure!(!field.values().is_empty(), "{name} 不能为空数组");
+                for s in field.values() {
+                    ensure!(
+                        !s.trim().is_empty()
+                            && (allowed.is_empty() || allowed.contains(&s.as_str())),
+                        "无效的 {name} 条件 {s}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    fn matches(&self, host: &str, os: &str, screen: Option<&str>) -> bool {
+        self.host.as_ref().is_none_or(|m| m.matches(host))
+            && self.os.as_ref().is_none_or(|m| m.matches(os))
+            && self
+                .screen
+                .as_ref()
+                .is_none_or(|m| screen.is_some_and(|s| m.matches(s)))
+    }
+}
+
+pub(super) fn hostname() -> Result<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most buf.len() bytes.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let n = buf
+        .iter()
+        .position(|&c| c == 0 || c == b'.')
+        .context("主机名过长")?;
+    ensure!(n > 0, "主机名为空");
+    Ok(std::str::from_utf8(&buf[..n])?.to_owned())
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Rules {
+    source: String,
+    // No output reported, built-in panel, external display.
+    resolved: [Preferences; 3],
+    // Original array indices, in priority order.
+    matching: [Vec<usize>; 3],
+    pub uses_screen: bool,
+}
+fn index(builtin: Option<bool>) -> usize {
+    match builtin {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    }
+}
+fn decode<T: serde::de::DeserializeOwned>(table: Table) -> Result<T> {
+    let mut doc = DocumentMut::new();
+    *doc.as_table_mut() = table;
+    Ok(toml_edit::de::from_document(doc)?)
+}
+impl Rules {
+    pub fn load(dir: &Path) -> Result<Arc<Self>> {
+        let path = dir.join("config.toml");
+        let host = hostname()?;
+        if !path.try_exists()?
+            && (dir.join("settings.json").try_exists()? || dir.join("local.conf").try_exists()?)
+        {
+            let text = super::migration::convert(dir, &host)?;
+            let rules = Self::parse(text, &host, env::consts::OS)?;
+            atomic(&path, rules.source.as_bytes())?;
+            return Ok(Arc::new(rules));
+        }
+        Self::parse(read_or(&path, "")?, &host, env::consts::OS)
+            .map(Arc::new)
+            .with_context(|| format!("读取 {}", path.display()))
+    }
+
+    fn parse(source: String, host: &str, os: &str) -> Result<Self> {
+        let mut doc = source.parse::<DocumentMut>()?;
+        let mut out = Self {
+            source,
+            ..Default::default()
+        };
+        let mut tables = [Table::new(), Table::new(), Table::new()];
+        if let Some(item) = doc.remove("rules") {
+            let rows = item.as_array_of_tables().context("规则请使用 [[rules]]")?;
+            for (i, row) in rows.iter().enumerate() {
+                #[derive(Deserialize)]
+                struct Condition {
+                    when: When,
+                }
+                let mut values = row.clone();
+                let mut condition = Table::new();
+                condition.insert(
+                    "when",
+                    values
+                        .remove("when")
+                        .with_context(|| format!("规则 {} 缺少 when", i + 1))?,
+                );
+                let when = decode::<Condition>(condition)?.when;
+                when.validate().with_context(|| format!("规则 {}", i + 1))?;
+                ensure!(!values.is_empty(), "规则 {} 没有配置项", i + 1);
+                // Reject invalid rules on other machines too.
+                decode::<Preferences>(values.clone())?.check()?;
+                for (n, screen) in [None, Some("main"), Some("external")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if !when.matches(host, os, screen) {
+                        continue;
+                    }
+                    out.uses_screen |= when.screen.is_some();
+                    out.matching[n].push(i);
+                    for (key, item) in values.iter() {
+                        if !tables[n].contains_key(key) {
+                            tables[n].insert(key, item.clone());
+                        }
+                    }
+                }
+            }
+        }
+        decode::<Preferences>(doc.as_table().clone())?.check()?;
+        for (n, mut table) in tables.into_iter().enumerate() {
+            for (key, item) in doc.iter() {
+                if !table.contains_key(key) {
+                    table.insert(key, item.clone());
+                }
+            }
+            out.resolved[n] = decode(table)?;
+        }
+        Ok(out)
+    }
+
+    pub fn resolve(&self, builtin: Option<bool>) -> Preferences {
+        self.resolved[index(builtin)]
+    }
+
+    pub fn save(
+        self: &Arc<Self>,
+        dir: &Path,
+        builtin: Option<bool>,
+        new: Preferences,
+    ) -> Result<Arc<Self>> {
+        let old = self.resolve(builtin);
+        new.check()?;
+        if new == old {
+            return Ok(self.clone());
+        }
+        let path = dir.join("config.toml");
+        if read_or(&path, "")? != self.source {
+            bail!("config.toml 已修改，请重新加载后再试");
+        }
+        let mut doc = self.source.parse::<DocumentMut>()?;
+        let mut set = |key: &str, mut value: Value| {
+            let owner = self.matching[index(builtin)]
+                .iter()
+                .copied()
+                .find(|&i| doc["rules"][i].get(key).is_some());
+            let table = match owner {
+                Some(i) => doc["rules"][i].as_table_mut().unwrap(),
+                None => doc.as_table_mut(),
+            };
+            if let Some(previous) = table.get_mut(key).and_then(Item::as_value_mut) {
+                *value.decor_mut() = previous.decor().clone();
+                *previous = value;
+            } else {
+                table.insert(key, Item::Value(value));
+            }
+        };
+        if new.font_size != old.font_size {
+            set("font_size", Value::from(new.font_size as f64));
+        }
+        if new.padding != old.padding {
+            set("padding", Value::from(new.padding as f64));
+        }
+        for (key, before, after) in [
+            ("vsync", old.vsync, new.vsync),
+            ("step_resize", old.step_resize, new.step_resize),
+            (
+                "local_persistence",
+                old.local_persistence,
+                new.local_persistence,
+            ),
+            ("border", old.border, new.border),
+        ] {
+            if before != after {
+                set(key, Value::from(after));
+            }
+        }
+        if new.safe_area != old.safe_area {
+            set(
+                "safe_area",
+                toml_edit::ser::to_document(&new.safe_area)?
+                    .into_table()
+                    .into_inline_table()
+                    .into(),
+            );
+        }
+        let text = doc.to_string();
+        let verified = Self::parse(text, &hostname()?, env::consts::OS)?;
+        ensure!(verified.resolve(builtin) == new, "配置保存校验失败");
+        atomic(&path, verified.source.as_bytes())?;
+        Ok(Arc::new(verified))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    const EXAMPLE: &str = r#"
+font_size = 12.5
+padding = 0
+vsync = false
+safe_area = {top=0, right=2, bottom=0, left=2}
+[[rules]]
+when = {host="laptop-a", screen="main"}
+font_size = 14.5
+step_resize = false
+
+[[rules]]
+when = {os="macos", host=["laptop-a","laptop-b"], screen=["main","external"]}
+font_size = 13
+vsync = true
+padding = 3
+"#;
+    #[test]
+    fn per_key_order_and_multiple_screens() -> Result<()> {
+        let rules = Rules::parse(EXAMPLE.into(), "Laptop-A", "macos")?;
+        assert!(rules.uses_screen);
+        let main = rules.resolve(Some(true));
+        assert_eq!(main.font_size, 14.5);
+        assert!(!main.step_resize && main.vsync);
+        assert_eq!(main.padding, 3.);
+        let external = rules.resolve(Some(false));
+        assert_eq!(external.font_size, 13.);
+        assert!(external.step_resize && external.vsync);
+        assert_eq!(external.safe_area.right, 2.);
+        assert_eq!(rules.resolve(None).font_size, 12.5);
+        assert_eq!(rules.resolve(Some(true)), main);
+        Ok(())
+    }
+    #[test]
+    fn host_and_os_must_both_match() -> Result<()> {
+        let other = Rules::parse(EXAMPLE.into(), "laptop-b", "linux")?;
+        assert!(!other.uses_screen);
+        assert_eq!(other.resolve(Some(true)).font_size, 12.5);
+        let host = Rules::parse(EXAMPLE.into(), "laptop-b", "macos")?;
+        assert_eq!(host.resolve(Some(true)).font_size, 13.);
+        Ok(())
+    }
+    #[test]
+    fn rejects_invalid_values_and_conditions() {
+        for bad in [
+            "font_size=5",
+            "font_size=nan",
+            "font_size=41",
+            "padding=33",
+            "vsync=1",
+            "safe_area={top=-1}",
+            "safe_area={botom=2}",
+            "safe_area={left=161}",
+            "font_siz=12",
+            "[[rules]]\nfont_size=12",
+            "[[rules]]\nwhen={host='other'}\nvsync='no'",
+            "[[rules]]\nwhen={screen='typo'}\npadding=1",
+            "[[rules]]\nwhen={host=[]}\nvsync=true",
+            "[[rules]]\nwhen={user='x'}\nvsync=false",
+        ] {
+            assert!(Rules::parse(bad.into(), "host", "linux").is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn edit_only_the_winning_rule_preserves_other_values_and_comments() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let source = "# shared\nfont_size = 12.5\n\n[[rules]]\nwhen = { screen = 'main' }\n# panel\nfont_size=14.5 # notebook\n\n[[rules]]\nwhen = { screen = 'external' }\nfont_size = 13\n";
+        fs::write(&path, source)?;
+        let rules = Rules::load(dir.path())?;
+        let mut p = rules.resolve(Some(true));
+        p.font_size = 15.5;
+        rules.save(dir.path(), Some(true), p)?;
+        assert_eq!(fs::read_to_string(&path)?, source.replace("14.5", "15.5"));
+        assert!(rules.save(dir.path(), Some(true), p).is_err());
+        let updated = Rules::load(dir.path())?;
+        p.safe_area.bottom = 2.5;
+        p.local_persistence = false;
+        p.vsync = !p.vsync;
+        updated.save(dir.path(), Some(true), p)?;
+        let new = Rules::load(dir.path())?;
+        assert_eq!(new.resolve(Some(true)), p);
+        assert_eq!(new.resolve(Some(false)).font_size, 13.);
+        assert!(!new.resolve(None).local_persistence);
+        Ok(())
+    }
+    #[test]
+    fn import_once_keeps_local_values_on_this_host() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"font_size":12.5,"safe_area":{"top":1,"bottom":3},"padding":0,"border":true}"#,
+        )?;
+        fs::write(
+            dir.join("local.conf"),
+            "font_size 14.5 # laptop\nvsync yes\nstep_resize no\nsafe_area 1 2 3 4\n",
+        )?;
+        let book = Rules::load(dir)?;
+        let p = book.resolve(None);
+        assert_eq!(p.font_size, 14.5);
+        assert_eq!(p.safe_area.left, 4.);
+        assert!(p.vsync && !p.step_resize);
+        let other = Rules::parse(book.source.clone(), "other", "macos")?;
+        assert_eq!(other.resolve(None).font_size, 12.5);
+        assert_eq!(other.resolve(None).safe_area.left, 0.);
+        fs::write(dir.join("local.conf"), "font_size 9")?;
+        assert_eq!(Rules::load(dir)?.resolve(None), p);
+        fs::write(dir.join("config.toml"), "invalid!")?;
+        assert!(Rules::load(dir).is_err());
+        Ok(())
+    }
+    #[test]
+    fn invalid_migration_writes_nothing() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        fs::write(d.path().join("local.conf"), "step_resize maybe")?;
+        assert!(Rules::load(d.path()).is_err());
+        assert!(!d.path().join("config.toml").exists());
+        Ok(())
+    }
+    #[test]
+    fn defaults_and_first_save() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let cfg = Rules::load(d.path())?;
+        let mut p = cfg.resolve(None);
+        assert_eq!(p.font_size, DEFAULT_PT);
+        assert!(p.step_resize && p.local_persistence);
+        p.padding = 3.;
+        cfg.save(d.path(), None, p)?;
+        assert_eq!(Rules::load(d.path())?.resolve(None), p);
+        assert!(!d.path().join("servers.json").exists());
+        Ok(())
+    }
+}

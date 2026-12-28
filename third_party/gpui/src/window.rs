@@ -1817,6 +1817,12 @@ impl Window {
         self.platform_window.set_app_id(app_id);
     }
 
+    /// Control composition for this window without changing the system input source.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn set_ime_enabled(&self, enabled: bool) {
+        self.platform_window.set_ime_enabled(enabled);
+    }
+
     /// Choose refresh-paced or low-latency presentation for this window.
     pub fn set_vsync(&self, enabled: bool) {
         self.platform_window.set_vsync(enabled);
@@ -1831,6 +1837,12 @@ impl Window {
     /// Mark the window as dirty at the platform level.
     pub fn set_window_edited(&mut self, edited: bool) {
         self.platform_window.set_edited(edited);
+    }
+
+    /// Whether this window is on a built-in panel. None until the platform identifies it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn display_is_builtin(&self) -> Option<bool> {
+        self.platform_window.display_is_builtin()
     }
 
     /// Determine the display on which the window is visible.

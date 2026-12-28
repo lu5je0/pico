@@ -83,6 +83,10 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
 #endif
     setenv("TERM","xterm-256color",1);
     setenv("COLORTERM","truecolor",1);
+    setenv("TERM_PROGRAM","pico",1);
+#ifndef PICO_LOCAL
+    unsetenv("TERM_PROGRAM_VERSION");
+#endif
     unsetenv("LISTEN_PID"); unsetenv("LISTEN_FDS"); unsetenv("NOTIFY_SOCKET");
     on(SIGPIPE,SIG_DFL); on(SIGINT,SIG_DFL); on(SIGTERM,SIG_DFL); on(SIGHUP,SIG_DFL);
 #ifndef PICO_LOCAL
@@ -105,13 +109,13 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
                           "-oClearAllForwardings=yes","-oServerAliveInterval=30",
                           "-oNumberOfPasswordPrompts=1","-oKbdInteractiveAuthentication=no",
                           "-oPubkeyAuthentication=no","-oPreferredAuthentications=password",
-                          "-p",to->port,"-l",to->user,"--",to->host,NULL};
+                          "-oSendEnv=TERM_PROGRAM","-p",to->port,"-l",to->user,"--",to->host,NULL};
             fexecve(ticket->executable,args,environ);
             _exit(127);
         }
         char *args[]={"ssh","-tt","-oStrictHostKeyChecking=ask","-oForwardAgent=no",
                       "-oClearAllForwardings=yes","-oServerAliveInterval=30",
-                      "-p",to->port,"-l",to->user,"--",to->host,NULL};
+                      "-oSendEnv=TERM_PROGRAM","-p",to->port,"-l",to->user,"--",to->host,NULL};
         /* Only use identities on the gateway and prompt on the persistent PTY. */
         unsetenv("SSH_AUTH_SOCK");
         setenv("SSH_ASKPASS_REQUIRE","never",1);

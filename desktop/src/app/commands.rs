@@ -2,8 +2,10 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn sync_vsync(&self, cx: &mut Context<Self>) {
-        let enabled = self.settings.vsync;
+    // Re-evaluate each window using its own screen, even at equal scale factors.
+    pub(super) fn sync_layout(&self, cx: &mut Context<Self>) {
+        let layout = self.settings.layout.clone();
+        let origin = cx.entity_id();
         cx.defer(move |cx| {
             for handle in cx
                 .windows()
@@ -11,21 +13,28 @@ impl Desktop {
                 .filter_map(|h| h.downcast::<Desktop>())
             {
                 let _ = handle.update(cx, |desktop, w, cx| {
-                    desktop.settings.vsync = enabled;
-                    w.set_vsync(enabled);
-                    cx.notify();
+                    if cx.entity_id() == origin {
+                        return;
+                    }
+                    let delta = desktop.pt - desktop.settings.font_size;
+                    desktop.settings.layout = layout.clone();
+                    desktop.settings.select_display(w);
+                    w.set_vsync(desktop.settings.vsync);
+                    desktop.zoom(desktop.settings.font_size + delta, cx);
                 });
             }
         });
     }
 
-    pub(super) fn reload(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let next = Settings::load()?;
+    pub(super) fn reload(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let mut next = Settings::load()?;
+        next.select_display(w);
         let keys = config::shortcuts()?;
         self.key_text = keys;
         self.keys = KeyMap::from_config(&self.key_text);
         self.settings = next;
-        self.sync_vsync(cx);
+        w.set_vsync(self.settings.vsync);
+        self.sync_layout(cx);
         self.zoom(self.settings.font_size, cx);
         Ok(())
     }
@@ -47,6 +56,7 @@ impl Desktop {
         let command = self.keys.press(key);
         self.prefix = false;
         if command.is_none()
+            && v.read(cx).ime_enabled()
             && key.modifiers.is_subset_of(&Modifiers::shift())
             && key
                 .key_char
@@ -56,8 +66,14 @@ impl Desktop {
             return; // GPUI delivers committed text through EntityInputHandler, including IME input.
         }
         cx.stop_propagation();
-        let action =
-            command.unwrap_or_else(|| Action::Send(keys::encode(key, v.read(cx).app_cursor())));
+        let action = command.unwrap_or_else(|| {
+            let pane = v.read(cx);
+            Action::Send(keys::encode(
+                key,
+                pane.app_cursor(),
+                key.modifiers.platform && pane.kitty_keyboard(),
+            ))
+        });
         let n = self.tabs.len();
         match action {
             Action::Prefix => self.prefix = true,
@@ -94,8 +110,13 @@ impl Desktop {
             }
             Action::DetachWindow => {
                 if n > 1 || self.tabs[self.tab].root.leaves().len() > 1 {
-                    self.remove(&v, w, cx);
-                    open(First::Pane(v), cx);
+                    match create_window(First::Pane(v.clone()), cx) {
+                        Ok(_) => self.remove(&v, w, cx),
+                        Err(e) => {
+                            self.popup(Layer::Settings, w, cx);
+                            self.message = format!("无法分离窗口 · {e:#}");
+                        }
+                    }
                 }
             }
             Action::MoveToTab => self.popup(Layer::Move, w, cx),
@@ -114,7 +135,7 @@ impl Desktop {
             }
             Action::Settings => self.popup(Layer::Settings, w, cx),
             Action::Reload => {
-                if let Err(e) = self.reload(cx) {
+                if let Err(e) = self.reload(w, cx) {
                     self.popup(Layer::Settings, w, cx);
                     self.message = e.to_string()
                 }
@@ -125,6 +146,7 @@ impl Desktop {
             Action::FontDecrease => self.zoom(self.pt - 1., cx),
             Action::FontReset => self.zoom(self.settings.font_size, cx),
             Action::EnableIme => {
+                v.update(cx, |p, cx| p.enable_ime(cx));
                 w.blur();
                 v.read(cx).focus_handle(cx).focus(w);
             }

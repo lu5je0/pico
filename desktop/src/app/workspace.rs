@@ -54,7 +54,7 @@ impl Desktop {
                             {
                                 rows.retain(|r| r.id != id)
                             }
-                            if let Err(e) = s.settings.forget(profile, id) {
+                            if let Err(e) = config::forget(profile, id) {
                                 eprintln!("清除会话记录失败 · {e}")
                             }
                         }

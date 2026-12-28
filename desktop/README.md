@@ -14,13 +14,21 @@ Linux 和 macOS 的原生终端和 SSH 客户端。GPUI 绘制窗口和标签栏
 4. 「持久化」默认开启。普通连接只探测服务，未安装时回退到普通 SSH。要启用服务，请在已保存的服务器配置里点「安装或升级持久化服务」并核对安装主机。直连时安装到目标机，经跳板机时只安装到跳板机。详情见 [服务端指南](../server/README.md)。
 5. 跳板机上的持久化 Shell 用它自己的 OpenSSH 登录目标。已保存的目标密码会在新建持久化跳板会话时自动通过经过验证的 SSH 通道转交。**跳板机及其管理员能读取这次转交的密码**，请只配置可信的跳板机。恢复和后台查询不发送目标密码。桌面端没有把自己的私钥复制到跳板机。
 
+## 窗口缩放和输入法
+
+macOS 用 `⌘+`、`⌘-` 和 `⌘0`，Linux 用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。等号键也能放大。缩放只影响当前窗口的标签和分屏，按 0 组合键恢复配置字号。使用 `clear_all_shortcuts yes` 的自定义键表需要自行绑定 `increase_font_size`、`decrease_font_size` 和 `reset_font_size`。
+
+新启动的本地 Shell 可以通过 `TERM_PROGRAM=pico` 识别终端，`TERM` 保持 `xterm-256color`。普通 SSH 需要目标 sshd 接受 `TERM_PROGRAM`。已有 Shell 的环境不会随客户端更新。Neovim 启用 Kitty 键盘协议后，未绑定的 Command 字母和数字会以 Super 修饰键传入，例如 `<D-i>`。
+
+每个分屏单独处理 `OSC 1337;SetUserVar=tui-bridge=<base64>`。只识别 JSON 中 `module` 为 `ime` 的 `normal`（暂停输入法）与 `insert`（允许输入法）。退出编辑器时发送 `insert`，或用 `Ctrl+B I` 重新启用。不会切换系统全局输入源。
+
 ## 本地终端持久化
 
-Linux 和 macOS 默认开启。第一次新建本地终端时，pico 按需启动当前用户的本地服务。无需 SSH、管理员权限或额外安装。点击左上角猫脸 → **本地终端持久化** 可开关，设置保存在 `settings.json` 的 `local_persistence`，只影响之后新建的本地标签和分屏。
+Linux 和 macOS 默认开启。第一次新建本地终端时，pico 按需启动当前用户的本地服务。无需 SSH、管理员权限或额外安装。点击左上角猫脸 → **本地终端持久化** 可开关，设置保存在 `config.toml` 的 `local_persistence`，只影响之后新建的本地标签和分屏。
 
 - **蓝点**表示本地持久化，**绿点**表示 SSH 持久化。没有持久化标记的本地终端随标签关闭而结束。
-- 关闭带蓝点的标签、分屏或退出 pico 会断开画面。点击猫脸 → **恢复会话**，在「本机」行恢复、加入或切换。新加入的窗口等比预览，输入时接管终端尺寸。会话归当前系统用户所有，其他同用户进程也可接入。
-- 在 Shell 里执行 `exit`，或在恢复列表点 **×** 并确认，才会主动结束对应会话。最后一个会话结束后服务空闲约一分钟自动退出。后台进程或系统退出后无法恢复。
+- 主动关闭分屏、标签、窗口或正常退出 pico，会结束对应的 Shell。进程被强制终止后，点击猫脸 → **恢复会话** 可重新接入。恢复列表和菜单圆点会排除当前桌面进程所有窗口中已打开的会话。新加入的窗口等比预览，输入时接管终端尺寸。会话归当前系统用户所有，其他同用户进程也可接入。
+- 在 Shell 里执行 `exit`，或在恢复列表点 **×** 并确认，也会结束对应会话。最后一个会话结束后服务空闲约一分钟自动退出。后台进程或系统退出后无法恢复。
 - 本地服务只使用 Unix 套接字，优先使用 `$XDG_RUNTIME_DIR/pico-local/server.sock`，没有该环境变量时使用临时目录下按用户隔离的目录。它与通过 SSH 安装的服务独立运行。首次启动时继承桌面进程的 Shell 和环境，每次新建会话单独设置工作目录。
 
 ```sh
@@ -46,7 +54,7 @@ pico --local-server stop --all
 
 - 桌面点左上角的菜单按钮 → 恢复会话，手机点[顶部的恢复按钮](../docs/screenshots/recovery.png)。选中同一会话即可接入，绿色圆点表示已有持久会话。桌面按本机保存的目标筛选。Android 0.1.11 起也可从「其他跳板会话」加入未配置相同目标地址的既有会话。
 - 两端共享输入和画面，新接入的设备按比例预览完整终端，按键输入后接管远端尺寸。只有当前操作端的窗口调整会改变共享网格。查看[手机实测](../docs/screenshots/android-shared.png)可见同一进程先后收到两端命令。
-- 主动关闭桌面标签只断开该客户端。远端 Shell 正常退出后，自动关闭对应分屏或标签。网络异常保留重连入口。恢复列表右侧的 **×** 经确认后会结束远端会话，其他客户端也会断开。主机或服务重启后原有进程无法恢复。
+- 主动关闭桌面标签会结束对应的持久会话，共享同一 Shell 的其他设备也会断开。移动标签或把分屏拖到其他窗口会保留会话。远端 Shell 正常退出后，自动关闭对应分屏或标签。网络异常保留重连入口。恢复列表右侧的 **×** 经确认后会结束远端会话，其他客户端也会断开。主机或服务重启后原有进程无法恢复。
 
 ## 快捷键
 
@@ -76,7 +84,7 @@ map alt+t no_op
 
 | 用途 | 默认路径 | 环境变量 |
 | --- | --- | --- |
-| 外观与快捷键 | ~/.config/pico/settings.json 和 keys.conf | XDG_CONFIG_HOME |
+| 外观与快捷键 | ~/.config/pico/config.toml 和 keys.conf | XDG_CONFIG_HOME |
 | 服务器与密钥环引用 | ~/.local/share/pico/servers.json | XDG_DATA_HOME |
 | 本机恢复记录 | ~/.local/state/pico/sessions.json | XDG_STATE_HOME |
 
@@ -86,18 +94,34 @@ map alt+t no_op
 
 在「外观 → 安全区」里可以分别调整终端四边的留白。安全区作用于整个终端区，原有的终端边距则单独作用于每个分屏。步进缩放默认开启，调整窗口后按最接近的整行、整列对齐。全屏、平铺和最大化时使用所有可用空间。Wayland 由合成器管理外部窗口尺寸，pico 在阴影区域内调整可见窗口边缘。
 
-「外观 → 垂直同步」会立即应用到当前进程的所有窗口，并保存到 `settings.json` 的 `vsync`。默认关闭，优先降低按键回显延迟。开启后 Linux 使用 Vulkan FIFO，macOS 启用 Metal 图层同步。关闭时 Linux 优先使用 MAILBOX，实际呈现节奏仍受驱动和桌面合成器影响。macOS 在未配置此选项时也可用环境变量 `PICO_METAL_VSYNC=1` 默认开启。
+「外观 → 垂直同步」使用 `vsync` 控制。默认关闭，优先降低按键回显延迟。开启后 Linux 使用 Vulkan FIFO，macOS 启用 Metal 图层同步。关闭时 Linux 优先使用 MAILBOX，实际呈现节奏仍受驱动和桌面合成器影响。macOS 在未配置此选项时也可用环境变量 `PICO_METAL_VSYNC=1` 默认开启。
 
-可以在 `~/.config/pico/local.conf` 中覆盖这台电脑的字号、留白、步进缩放和垂直同步。每一行都可以省略，留白单位为逻辑像素，依次是上、右、下、左。
+### 按主机和屏幕配置
 
-```conf
-font_size 14.5
-safe_area 0 0 0 0
-step_resize yes
-vsync no
+编辑 `~/.config/pico/config.toml`，按 `Ctrl+B` 后再按 `R` 重载。首次运行时，若只有旧版的 `settings.json` 或 `local.conf`，pico 会一次性导入，原本的本机设置转为按当前主机名匹配的规则。创建 TOML 后只读取 TOML，格式错误时会报告错误。服务器和快捷键仍独立存放。
+
+```toml
+font_size = 12.5
+padding = 0
+step_resize = true
+safe_area = { top = 0, right = 0, bottom = 0, left = 0 }
+
+[[rules]]
+when = { host = "laptop", screen = "main" }
+font_size = 14.5
+padding = 2
+
+[[rules]]
+when = { os = "macos", host = ["laptop", "office"], screen = "external" }
+font_size = 13
+vsync = true
 ```
 
-这个文件优先于同目录的 `settings.json`。在外观菜单里修改本机覆盖项时只回写本机的值。Wayland 浮动窗口拖动时按终端网格调整，松手后再校正尺寸。最大化、平铺和全屏遵循桌面分配的空间。共享 dotfiles 时请忽略 `local.conf`。未指定字号时，Linux 默认 12.5 pt，macOS 默认 14 pt。
+- 全局项放在第一条 `[[rules]]` 前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`padding`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
+- 同一条规则的条件需全部满足。省略的条件不限，数组内任意值匹配即可。`host` 匹配本机短主机名，忽略大小写，与 SSH 目标无关。`os` 可选 `linux` 或 `macos`。
+- `screen = "main"` 指内置屏，`"external"` 指外接屏，和主屏幕设置无关。macOS 使用系统的内置标记，Linux 将 eDP、LVDS、DSI 接口识别为内置屏。无法获得屏幕信息时仅匹配不限制屏幕的规则。Wayland 跨屏时，在窗口完全离开原屏幕后切换。
+- 每个配置项从上到下取首条匹配且包含该项的规则，未覆盖的项使用全局值。`safe_area` 整体匹配，四边以逻辑像素为单位。将更具体的规则排在前面。
+- 每个窗口独立匹配。跨屏移动会保留临时缩放的增减量，复位键恢复当前屏幕的配置字号。菜单保存只更新该项所属的规则或全局值，编辑服务器不会改写 TOML。未指定字号时 Linux 为 12.5 pt，macOS 为 14 pt。
 
 把文件或文件夹拖到指定分屏，会按顺序粘贴带 Shell 转义的本机绝对路径。不会读取文件内容、上传文件或自动发送回车。SSH 终端收到的仍是本机路径。含换行或控制字符的文件名会使整次拖放取消。
 
