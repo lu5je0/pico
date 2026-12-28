@@ -116,7 +116,7 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
         unsetenv("SSH_AUTH_SOCK");
         setenv("SSH_ASKPASS_REQUIRE","never",1);
         execvp(args[0],args);
-        perror("Relay SSH: unable to start ssh on the gateway");
+        perror("pico: unable to start ssh on the gateway");
         _exit(127);
     }
 #endif

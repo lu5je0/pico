@@ -121,10 +121,10 @@ static void pty_event(struct session *s,short events) {
         unsigned char data[BLOCK];
         ssize_t n=read(s->fd,data,sizeof(data));
         if (n>0) {
-#ifdef PICO_LOCAL
-            // Drain only immediately available PTY bytes, at most one block
-            // per poll turn. Never wait to fill the buffer on an interactive echo.
-            while (n<(ssize_t)sizeof(data)) {
+            // Coalesce bulk output only, bounded to one block per poll turn.
+            // A short interactive echo goes straight to the reader.
+            const ssize_t bulk_threshold=4095;
+            while (n>=bulk_threshold && n<(ssize_t)sizeof(data)) {
                 ssize_t next=read(s->fd,data+n,sizeof(data)-(size_t)n);
                 if (next<=0) break;
                 n+=next;
@@ -139,13 +139,10 @@ static void pty_event(struct session *s,short events) {
                 if (wrote<0) wrote=0;
                 if (wrote<n) queue_bytes(p,data+wrote,(unsigned)(n-wrote));
             } else p=-1;
-#endif
             if (s->vt) ghostty_terminal_vt_write(s->vt,data,(size_t)n);
             unsigned boundary=(unsigned)remember(&s->history,data,n);
             s->activity=time(NULL);
-#ifdef PICO_LOCAL
             if (p>=0) return;
-#endif
             broadcast(s,data,(unsigned)n,boundary);
         } else if (n==0 || !retry()) {
             // A child may exit just after its last write. Drain pending output

@@ -1,0 +1,14 @@
+# pico managed unit v1
+[Unit]
+Description=pico terminal sessions
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pico-server serve
+WorkingDirectory=%h
+UMask=0077
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -82,6 +82,7 @@ enum Op {
     LocalPersistence,
     Resume(SessionSource, String),
     Stop(SessionSource, String),
+    ForgetHandle(String, String),
     End,
     Tab(usize),
     Hint(String),

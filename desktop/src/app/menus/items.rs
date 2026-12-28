@@ -66,7 +66,17 @@ impl Desktop {
                 } else {
                     "台"
                 };
-                format!("{} × {}   ·   {} {unit}在线", r.cols, r.rows, r.clients)
+                let creator = if source == SessionSource::Local {
+                    Some("桌面端".to_owned())
+                } else {
+                    r.creator()
+                }
+                .map(|n| format!("{n} 发起  ·  "))
+                .unwrap_or_default();
+                format!(
+                    "{creator}{} × {}   ·   {} {unit}在线",
+                    r.cols, r.rows, r.clients
+                )
             }
             None => "本机记录".into(),
         };
@@ -94,7 +104,10 @@ impl Desktop {
                 if seen.insert((key.clone(), id.to_owned())) {
                     items.push(self.session_item(
                         SessionSource::Ssh(p.id.clone()),
-                        &p.name,
+                        &match self.settings.via(p) {
+                            Some(via) => format!("{} · 经 {}", p.name, via.name),
+                            None => format!("{} · 直连", p.name),
+                        },
                         id,
                         row,
                         cx,
@@ -204,7 +217,7 @@ impl Desktop {
                     rows.push(Item::new("copy", "复制服务器", "", Duplicate));
                     rows.push(Item::new(
                         "server",
-                        "安装或升级持久化服务",
+                        "安装或升级 pico-server",
                         "已保存的配置",
                         Go(Layer::Install(p.id.clone())),
                     ));
@@ -218,15 +231,35 @@ impl Desktop {
             }
             Layer::Delete(_) => rows.push(Item::new("close", "确认删除", "", Drop)),
             Layer::Install(_) => rows.push(Item::new("server", "安装并连接", "", Install)),
-            Layer::End(source, _) => rows.push(Item::new(
-                "close",
-                match source {
-                    SessionSource::Local => "结束本地会话",
-                    SessionSource::Ssh(_) => "结束远端会话",
-                },
-                "",
-                End,
-            )),
+            Layer::End(source, token) => {
+                rows.push(Item::new(
+                    "close",
+                    match source {
+                        SessionSource::Local => "结束本地会话",
+                        SessionSource::Ssh(_) => "结束远端会话",
+                    },
+                    "",
+                    End,
+                ));
+                if let SessionSource::Ssh(profile) = source
+                    && self
+                        .settings
+                        .profile(profile)
+                        .is_some_and(|p| !self.live.contains_key(&first_hop(p)))
+                    && self
+                        .settings
+                        .handles()
+                        .iter()
+                        .any(|h| h.profile == *profile && h.id == *token)
+                {
+                    rows.push(Item::new(
+                        "history",
+                        "仅移除本机记录",
+                        "保留远端会话",
+                        ForgetHandle(profile.clone(), token.clone()),
+                    ));
+                }
+            }
             Layer::Appearance => {
                 rows.push(Item::new(
                     "plus",

@@ -10,21 +10,28 @@ pub(super) fn tiled(w: &Window) -> bool {
         || matches!(w.window_decorations(),Decorations::Client{tiling,..} if tiling.top||tiling.bottom||tiling.left||tiling.right)
 }
 
-fn axis(n: f32, base: f32, cell: f32, minimum: f32, scale: f32) -> f32 {
+fn axis(n: f32, base: f32, cell: f32, minimum: f32) -> f32 {
     let count = ((n - base) / cell)
         .round()
         .max(((minimum - base) / cell).ceil())
         .max(1.);
-    let raw = base + count * cell;
-    // Never round away the final row. A macOS frame may end on a half point.
-    if cfg!(target_os = "macos") {
-        raw.ceil()
-    } else {
-        ((raw * scale).round() / scale).ceil()
+    // Cell metrics are already quantized in physical pixels. Rounding the
+    // total a second time can steal a full column from the floor-based grid.
+    (base + count * cell).ceil()
+}
+
+pub(super) fn wayland() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        gpui::guess_compositor() == "Wayland"
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Steps {
     cell: (f32, f32),
     base: (f32, f32),
@@ -66,7 +73,6 @@ impl Steps {
                     self.base.0,
                     self.cell.0,
                     480. - extra,
-                    self.scale,
                 )),
             px(extra
                 + axis(
@@ -74,7 +80,6 @@ impl Steps {
                     self.base.1,
                     self.cell.1,
                     360. - extra,
-                    self.scale,
                 )),
         )
     }
@@ -84,12 +89,6 @@ impl Desktop {
     pub(super) fn schedule_resize(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.resize_task = None;
         if !self.settings.step_resize || tiled(w) {
-            return;
-        }
-        self.resized = true;
-        // On Wayland only the compositor can choose the outer size. Keep
-        // the spare pixels inside the transparent shadow margin.
-        if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
             return;
         }
         let before = w.viewport_size();
@@ -112,8 +111,14 @@ impl Desktop {
                         } else {
                             0.
                         };
-                        let next = Steps::new(s.pt, &s.settings, w.scale_factor(), stroke)
-                            .nearest(before, 0.);
+                        let next = Steps::new(s.pt, &s.settings, w.scale_factor(), stroke).nearest(
+                            before,
+                            if wayland() && s.settings.border {
+                                chrome::SHADOW_MARGIN
+                            } else {
+                                0.
+                            },
+                        );
                         if (next.width - before.width).abs() > px(0.75)
                             || (next.height - before.height).abs() > px(0.75)
                         {
@@ -145,6 +150,21 @@ mod tests {
         assert_eq!(steps.hints(), (18, 39, 16, 68));
     }
     #[test]
+    fn wayland_shadow_is_outside_the_grid() {
+        let steps = Steps {
+            cell: (10., 22.),
+            base: (2., 35.),
+            scale: 1.,
+        };
+        let outer = steps.nearest(size(px(1149.), px(857.)), 72.);
+        assert_eq!(outer, size(px(1146.), px(861.)));
+        assert_eq!(steps.nearest(outer, 72.), outer);
+        assert_eq!(
+            steps.nearest(size(px(1005.), px(713.)), 0.),
+            size(px(1002.), px(717.))
+        );
+    }
+    #[test]
     fn fractional_scale_stabilizes_after_one_adjustment() {
         let scale = 5. / 3.;
         let steps = Steps {
@@ -152,6 +172,13 @@ mod tests {
             base: (2., 35.),
             scale,
         };
+        // 91 cells need 928.2 logical pixels plus the two border pixels.
+        let visible = steps.nearest(size(px(931.), px(740.)), 0.);
+        assert_eq!(visible.width, px(931.));
+        assert_eq!(
+            ((f32::from(visible.width) - 2.) / steps.cell.0).floor(),
+            91.
+        );
         for n in 480..1900 {
             let rounded = steps.nearest(size(px(n as f32), px(n as f32)), 0.);
             assert_eq!(steps.nearest(rounded, 0.), rounded);

@@ -5,6 +5,9 @@
  * Y probes resize notifications, M input modes, F control-frame boundaries.
  * A/R/J accept an optional trailing byte 1
  * for per-client viewport OSC. Classic clients receive the original stream.
+ * On hosts advertising O, A/J may instead end in 2 and the creator's
+ * hex-encoded display name. Q+2 opts into this extra field. Q+1 stays
+ * byte-compatible with clients which reject unknown JSON fields.
  * After 'K' the server sends terminal output; client packets are D+bytes or W.
  * I lists sessions, Q returns JSON metadata, T+prefix stops a unique match,
  * X stops all sessions. P stages a jump password after V checks support.
@@ -35,7 +38,16 @@ static int short_id(const struct session *s) {
     return len;
 }
 
-static void list_sessions(int p,bool json) {
+#ifndef PICO_LOCAL
+static bool valid_origin(const char *hex,size_t n) {
+    if (!n || n>ORIGIN_HEX || n%2) return false;
+    for (size_t i=0;i<n;i++)
+        if (!((hex[i]>='0' && hex[i]<='9') || (hex[i]>='a' && hex[i]<='f'))) return false;
+    return true;
+}
+#endif
+
+static void list_sessions(int p,bool json,bool origins) {
     // valid_destination permits only a safe ASCII subset in host/user. The
     // initial zeroed destination represents direct logins. Never expose text.
     char buf[LIST_SIZE];
@@ -52,9 +64,10 @@ static void list_sessions(int p,bool json) {
         if (json) {
             n=snprintf(buf+len,sizeof(buf)-len,
                        "%s{\"id\":\"%.*s\",\"pid\":%ld,\"clients\":%u,\"rows\":%u,\"cols\":%u,"
-                       "\"host\":\"%s\",\"user\":\"%s\",\"port\":%d,\"last_activity\":%lld}",
+                       "\"host\":\"%s\",\"user\":\"%s\",\"port\":%d,\"last_activity\":%lld%s%s%s}",
                        first?"":",",IDLEN,s->id,(long)s->pid,count,(unsigned)ws.ws_row,
-                       (unsigned)ws.ws_col,s->to.host,s->to.user,atoi(s->to.port),(long long)s->activity);
+                       (unsigned)ws.ws_col,s->to.host,s->to.user,atoi(s->to.port),(long long)s->activity,
+                       origins?",\"origin_hex\":\"":"",origins?s->origin:"",origins?"\"":"");
         } else {
             n=snprintf(buf+len,sizeof(buf)-len,"%.*s\t%ld\t%s\t%u\t%u\n",
                        short_id(s),s->id,(long)s->pid,count?"attached":"detached",
@@ -93,12 +106,14 @@ static void stop_session(int p,const char *prefix,size_t len) {
 static void request(int p,const char *buf,ssize_t n) {
 #ifndef PICO_LOCAL
     if (buf[0]=='U') { askpass_request(p,buf+1,n-1); return; }
-    if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V' || buf[0]=='Y' || buf[0]=='M' || buf[0]=='F')) {
+    if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V' || buf[0]=='Y' || buf[0]=='M' || buf[0]=='F' || buf[0]=='H' || buf[0]=='O')) {
         reply(p,'K'); return;
     }
 #endif
-    if (n==1 && buf[0]=='I') { list_sessions(p,false); return; }
-    if (buf[0]=='Q' && (n==1 || (n==2 && buf[1]==1))) { list_sessions(p,true); return; }
+    if (n==1 && buf[0]=='I') { list_sessions(p,false,false); return; }
+    if (buf[0]=='Q' && (n==1 || (n==2 && (buf[1]==1 || buf[1]==2)))) {
+        list_sessions(p,true,n==2 && buf[1]==2); return;
+    }
     if (buf[0]=='T') { stop_session(p,buf+1,n-1); return; }
     if (n==1 && buf[0]=='X') {
         for (int i=0;i<SLOTS;i++) {
@@ -129,8 +144,13 @@ static void request(int p,const char *buf,ssize_t n) {
     bool end=buf[0]=='E',resume=buf[0]=='R',jump=buf[0]=='J';
     struct destination to;
     size_t expected=1+IDLEN+(end ? 0 : sizeof(struct winsize))+(jump ? sizeof(to) : 0);
-    bool notify=!end && (size_t)n==expected+1 && buf[expected]==1;
-    if ((!end && !resume && !jump && buf[0]!='A') || (size_t)n!=expected+notify ||
+    size_t origin=0;
+    if ((buf[0]=='A' || jump) && (size_t)n>expected+1 && buf[expected]==2) {
+        origin=(size_t)n-expected-1;
+        if (!valid_origin(buf+expected+1,origin)) { reply(p,'E'); return; }
+    }
+    bool notify=origin || (!end && (size_t)n==expected+1 && buf[expected]==1);
+    if ((!end && !resume && !jump && buf[0]!='A') || (size_t)n!=expected+notify+origin ||
         !valid_prefix(buf+1,IDLEN)) { reply(p,'E'); return; }
 #endif
     struct winsize ws={0};
@@ -188,6 +208,9 @@ static void request(int p,const char *buf,ssize_t n) {
         if (!start_session(&sessions[match],buf+1,&ws,cwd)) { reply(p,'E'); return; }
 #else
         if (!start_session(&sessions[match],buf+1,&ws,jump?&to:NULL)) { reply(p,'E'); return; }
+        // Only a newly created PTY has an origin. Resume never changes it.
+        if (origin) memcpy(sessions[match].origin,buf+expected+1,origin);
+        sessions[match].origin[origin]=0;
 #endif
     }
     peers[p].slot=match;

@@ -25,7 +25,7 @@ impl Desktop {
             Layer::Hints => ("选择路径", 74., 470.),
             Layer::TabMenu => ("当前标签", 74., 265.),
             Layer::Delete(_) => ("删除服务器", 5., 320.),
-            Layer::Install(_) => ("安装持久化服务", 5., 365.),
+            Layer::Install(_) => ("安装 pico-server", 5., 365.),
             Layer::End(..) => ("结束会话", 5., 365.),
             _ => ("切换标签", 74., 320.),
         };
@@ -33,6 +33,7 @@ impl Desktop {
         let x = x.clamp(5., (width - size - 5.).max(5.));
         let rows = self.menu_items(cx);
         let info = match &self.overlay {
+            Layer::Sessions if self.remote_stopping.is_some() => "正在结束远端会话…".into(),
             Layer::Sessions if self.local_sessions.stopping.is_some() => "正在结束本地会话…".into(),
             Layer::Sessions if self.local_sessions.querying => "正在查询会话…".into(),
             Layer::Sessions if self.local_sessions.failed => {
@@ -81,7 +82,13 @@ impl Desktop {
                 "这会结束本机 {} 的 Shell 及其中的程序，所有窗口都会断开。",
                 &token[..8]
             ),
-            Layer::End(SessionSource::Ssh(_), _) => "这会关闭所有已连接设备上的同一会话。".into(),
+            Layer::End(SessionSource::Ssh(profile), token) => format!(
+                "结束 {} 的会话 {}？所有已连接设备都会断开。",
+                self.settings
+                    .profile(profile)
+                    .map_or("远端", |p| p.name.as_str()),
+                &token[..8]
+            ),
             Layer::Appearance => "JetBrains Mono NL   ·   Gruvbox".into(),
             Layer::SafeArea => "调整整个终端区的留白，左右键微调".into(),
             Layer::Binding => "使用 Kitty 的 map 语法。清空并保存可取消映射。".into(),
@@ -251,11 +258,36 @@ impl Desktop {
             let color = if alert { 0xf1a28f } else { 0xe1e1dc };
             let detail = r.detail;
             let op = r.op;
+            let session = matches!(op, Op::Resume(..));
+            let title = div().text_color(rgb(color)).child(r.name);
+            let caption = div()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(rgb(0xb6b9b5))
+                .child(detail);
+            let content = if session {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(title.w_full().whitespace_nowrap().overflow_hidden())
+                    .child(caption.w_full())
+            } else {
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .child(title.flex_1().min_w_0().truncate())
+                    .child(caption.max_w(px(size * 0.51)))
+            };
             let mut strip = div()
                 .flex()
                 .items_center()
                 .flex_shrink_0()
-                .h(px(35.))
+                .h(px(if session { 50. } else { 35. }))
                 .child(
                     div()
                         .id(("entry", idx))
@@ -275,22 +307,7 @@ impl Desktop {
                         .hover(|d| d.bg(rgb(0x4b4c4a)))
                         .on_click(cx.listener(move |s, _, w, cx| s.perform(op.clone(), w, cx)))
                         .child(icon(r.icon, 15., if alert { color } else { 0xb8bcb8 }))
-                        .child(
-                            div()
-                                .text_color(rgb(color))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(r.name),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(size * 0.51))
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(rgb(0xb6b9b5))
-                                .child(detail),
-                        ),
+                        .child(content),
                 );
             if let Some(extra) = r.extra {
                 let name = if matches!(extra, Op::Stop(..)) {

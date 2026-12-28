@@ -79,13 +79,12 @@ def main():
         dist = ROOT / "dist"
         manifest = json.loads((dist / "latest.json").read_text())
         version = manifest["version_name"]
-        if manifest["filename"] != f"RelaySSH-{version}.apk" or "/" in version:
+        if manifest["filename"] != f"pico-{version}.apk" or "/" in version:
             raise ValueError("unexpected update filename")
-        for copy in (dist / manifest["filename"], dist / f"pico-{version}.apk"):
-            with copy.open("rb") as stream:
-                if digest(stream) != manifest["sha256"] or copy.stat().st_size != manifest["size"]:
-                    raise ValueError(f"{copy}: does not match latest.json")
-        args.apk = copy
+        args.apk = dist / manifest["filename"]
+        with args.apk.open("rb") as stream:
+            if digest(stream) != manifest["sha256"] or args.apk.stat().st_size != manifest["size"]:
+                raise ValueError(f"{args.apk}: does not match latest.json")
         args.desktop = dist / "pico"
     if args.apk:
         check_apk(args.apk, android_files())

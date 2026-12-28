@@ -2,7 +2,7 @@
 
 [功能与操作](../docs/android.md) · [版本发布](../docs/releasing.md)
 
-`:android` 是 Gradle 应用模块，支持 Android 8.0 及以上的 arm64-v8a、x86_64 设备。包名保持 `dev.relay.ssh`。以下命令均从仓库根目录运行。
+`:android` 是 Gradle 应用模块，支持 Android 8.0 及以上的 arm64-v8a、x86_64 设备。从 0.1.30 起包名为 `io.pico.android`。以下命令均从仓库根目录运行。
 
 ## 构建
 
@@ -16,13 +16,13 @@ nix develop ./tools/android -c bash tools/build.sh --max-workers=2 :android:asse
 nix develop --offline ./tools/android -c bash tools/build.sh --offline --max-workers=2 assembleRelease
 ```
 
-[构建脚本](../tools/build.sh) 使用根目录的 Gradle Wrapper 和 `.signing/`，从 `android/build/outputs/apk/release/` 读取签名包，验证签名后生成 `dist/pico-<版本>.apk`、兼容旧更新地址的 `dist/RelaySSH-<版本>.apk` 和 `dist/latest.json`。构建不会上传文件。已安装应用的覆盖升级需要原签名，迁移开发环境时请保留完整的 `.signing/`。
+[构建脚本](../tools/build.sh) 使用根目录的 Gradle Wrapper 和 `.signing/`，从 `android/build/outputs/apk/release/` 读取签名包，验证签名后生成 `dist/pico-<版本>.apk` 和 `dist/latest.json`。构建不会上传文件。已安装应用的覆盖升级需要原签名，迁移开发环境时请保留完整的 `.signing/`。
 
 在 [build.gradle.kts](build.gradle.kts) 中维护版本号、SDK 版本和依赖。GitHub 发布仓库名和各版本说明位于 [releases/android](../releases/android/)。APK、服务端和离线词典的日常构建互相独立。
 
 ## 代码入口
 
-Java 源文件位于 [src/main/java/dev/relay/ssh](src/main/java/dev/relay/ssh/)。
+Java 源文件位于 [src/main/java/io/pico/android](src/main/java/io/pico/android/)。
 
 | 改动内容 | 主要文件 |
 | --- | --- |
@@ -65,19 +65,21 @@ bash tools/build-core.sh
 
 ## 主机测试
 
-测试代码位于 [tests](tests/)，由脚本临时编译，不进入 APK。准备支持 2024 edition 的 Rust 工具链、C 编译器、JDK 17 或更高版本、Python 3 和 `asyncssh`、`bcrypt`。恢复与传输测试使用 Gradle 缓存中的 `org.json`，也可用 `JSON_JAR` 指向本地 JAR。文件传输测试还需要 `trz` 和 `tsz`。
+测试代码位于 [tests](tests/)，由脚本临时编译，不进入 APK。准备支持 2024 edition 的 Rust 工具链、C 编译器、JDK 17 或更高版本、Python 3 和 `asyncssh`、`bcrypt`。SSH、恢复与传输测试使用 Gradle 缓存中的 `org.json`，也可用 `JSON_JAR` 指向本地 JAR。文件传输测试还需要 `trz` 和 `tsz`。
 
 ```sh
 cargo test --locked --manifest-path shared/pico-core/Cargo.toml --features ffi -j 2
 bash tools/build-core.sh --host
 python3 -B tools/test-mi-key-click.py
 mkdir -p android/build/host
-javac --release 17 -d android/build/host android/src/main/java/dev/relay/ssh/{GitHubAssets,UpdateFeed}.java android/tests/{GitHubAssets,UpdateFeed}Test.java
-java -cp android/build/host dev.relay.ssh.GitHubAssetsTest
-java -cp android/build/host dev.relay.ssh.UpdateFeedTest
+javac --release 17 -d android/build/host android/src/main/java/io/pico/android/KeyboardLayout.java android/tests/KeyboardLayoutTest.java
+java -cp android/build/host io.pico.android.KeyboardLayoutTest
+javac --release 17 -d android/build/host android/src/main/java/io/pico/android/{GitHubAssets,UpdateFeed}.java android/tests/{GitHubAssets,UpdateFeed}Test.java
+java -cp android/build/host io.pico.android.GitHubAssetsTest
+java -cp android/build/host io.pico.android.UpdateFeedTest
 bash tools/check-ssh-deps.sh
-javac --release 17 -d android/build/host android/src/main/java/dev/relay/ssh/TermuxSession.java android/tests/TermuxSessionTest.java
-java -cp android/build/host dev.relay.ssh.TermuxSessionTest
+javac --release 17 -d android/build/host android/src/main/java/io/pico/android/TermuxSession.java android/tests/TermuxSessionTest.java
+java -cp android/build/host io.pico.android.TermuxSessionTest
 
 python3 -B tools/test-ssh.py
 python3 -B tools/test-recovery.py

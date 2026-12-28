@@ -21,6 +21,14 @@ fn cell_for(pt: f32, scale: f32, mac: bool) -> (f32, f32, f32) {
     (fs, snap(fs * 0.6), snap(fs * if mac { 1.32 } else { 1.34 }))
 }
 
+// The drawable and glyph masks both occupy whole physical pixels. With
+// fractional DPI, dividing logical floats may count 45.999996 as 45.
+pub(super) fn whole_cells(available: f32, cell: f32, scale: f32, minimum: u16) -> u16 {
+    let extent = (available * scale).round() as u32;
+    let pitch = ((cell * scale).round() as u32).max(1);
+    (extent / pitch).clamp(minimum as u32, 512) as u16
+}
+
 pub(super) fn centered_origin(start: f32, available: f32, used: f32, scale: f32) -> f32 {
     let unused = (available - used).max(0.);
     // Kitty puts the odd spare pixel on the trailing side.
@@ -40,6 +48,19 @@ pub(super) fn preview_scale(
 }
 #[cfg(test)]
 mod viewport_tests {
+    #[test]
+    fn fractional_pixel_edges_keep_the_final_row() {
+        let scale = 5. / 3.;
+        let ch = 37. / scale;
+        for n in 1..=120 {
+            let edge = n as f32 * ch;
+            assert_eq!(super::whole_cells(edge - 0.001, ch, scale, 1), n);
+            assert_eq!(
+                super::whole_cells(edge - 1. / scale, ch, scale, 1),
+                (n - 1).max(1)
+            );
+        }
+    }
     #[test]
     fn mac_grid_at_retina_scale() {
         assert_eq!(super::cell_for(14.5, 2., true), (14.5, 9., 19.5));

@@ -11,15 +11,15 @@ require(repository.matches(Regex("[A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*")))
 val releases = "https://github.com/$repository/releases"
 
 android {
-    namespace = "dev.relay.ssh"
+    namespace = "io.pico.android"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
     defaultConfig {
-        applicationId = "dev.relay.ssh"
+        applicationId = "io.pico.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = "0.1.21"
+        versionCode = 32
+        versionName = "0.1.31"
         buildConfigField("String", "RELEASES", "\"$releases/\"")
     }
     androidResources.noCompress += "zip"

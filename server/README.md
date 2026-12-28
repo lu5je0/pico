@@ -1,39 +1,41 @@
-# Relay Server 1.3.3
+# pico-server 1.3.7
 
-Relay Server 在 Linux 主机上为每个持久会话保留一个伪终端（PTY）和子进程。手机、电脑使用同一台托管主机上的同一 Linux 账号登录 SSH 后，可以查找并加入同一会话。服务本身只监听用户私有的 Unix 套接字，无需开放新的网络端口。
+pico-server 在 Linux 主机上为每个持久会话保留一个伪终端（PTY）和子进程。手机、电脑使用同一台托管主机上的同一 Linux 账号登录 SSH 后，可以查找并加入同一会话。服务本身只监听用户私有的 Unix 套接字，无需开放新的网络端口。
 
 **加入会话就能看到终端输出并发送按键。** 所有接入端都能操作同一个 Shell，没有只读角色。拥有该 Linux 账号访问权限的其他进程也能列出、加入或结束会话。请勿用共用账号承载需要相互隔离的工作。
+
+新版客户端仍能探测和连接旧版服务。手动安装时，安装器会核对已有安装的标记和摘要。如有在线或断开的会话，旧服务会继续运行。结束这些会话后可再次安装，迁移到 `~/.local/bin/pico-server` 和 `pico-server.service`。内部套接字目录保留原路径以兼容已有会话。
 
 ## 安装到哪台主机
 
 | 连接方式 | 托管位置 | 登录过程 |
 | --- | --- | --- |
 | 直连 | 目标机 | 服务启动该账号的登录 Shell |
-| 持久跳板连接 | 跳板机 | 服务在跳板机的 PTY 内启动 OpenSSH，连接内网目标。内网目标无须安装 Relay Server |
+| 持久跳板连接 | 跳板机 | 服务在跳板机的 PTY 内启动 OpenSSH，连接内网目标。内网目标无须安装 pico-server |
 | 普通 SSH | 无 | 客户端自己建立连接，不使用服务端的 PTY |
 
 托管机需要 Linux x86_64 或 aarch64、可用的 `systemd --user` 和常用命令行工具，包括 `sh`、`sha256sum`、`base64`、`od`、`grep`、`tr`、`mktemp` 和 `systemctl`。跳板机还需要用户服务的 `PATH` 能找到 OpenSSH 的 `ssh`。客户端通过已经验证的 SSH 连接执行探测和安装。
 
-1. 在客户端选中服务器，选择「安装持久化服务」，核对将要安装的主机和账号。使用跳板时特别注意安装位置。
-2. 确认后，客户端上传对应架构的静态程序和用户服务单元，启用并启动 `relay-ssh.service`。普通的会话查询不会上传文件。
+1. 在客户端选中服务器，选择「安装 pico-server」，核对将要安装的主机和账号。使用跳板时特别注意安装位置。
+2. 确认后，客户端上传对应架构的静态程序和用户服务单元，启用并启动 `pico-server.service`。普通的会话查询不会上传文件。
 3. 在托管机的同一账号下执行以下只读检查。若程序所在目录已加入 `PATH`，可以省略 `$HOME/.local/bin/`。
 
 ```sh
-systemctl --user status relay-ssh.service
-"$HOME/.local/bin/relay-server" version
-"$HOME/.local/bin/relay-server" status
-"$HOME/.local/bin/relay-server" resize-status
-"$HOME/.local/bin/relay-server" modes-status
-"$HOME/.local/bin/relay-server" frames-status
-"$HOME/.local/bin/relay-server" list --json
+systemctl --user status pico-server.service
+"$HOME/.local/bin/pico-server" version
+"$HOME/.local/bin/pico-server" status
+"$HOME/.local/bin/pico-server" resize-status
+"$HOME/.local/bin/pico-server" modes-status
+"$HOME/.local/bin/pico-server" frames-status
+"$HOME/.local/bin/pico-server" list --json
 ```
 
-`status`、`resize-status`、`modes-status` 和 `frames-status` 成功时退出码均为 0，无须解析输出。1.3.0 及以上版本在没有会话时，`list --json` 也应返回 `{"version":1,"sessions":[]}`。如需排查启动问题，运行 `journalctl --user -u relay-ssh.service`。
+`status`、`resize-status`、`modes-status` 和 `frames-status` 成功时退出码均为 0，无须解析输出。1.3.0 及以上版本在没有会话时，`list --json` 也应返回 `{"version":1,"sessions":[]}`。如需排查启动问题，运行 `journalctl --user -u pico-server.service`。
 
 | 用途 | 路径 |
 | --- | --- |
-| 程序 | `~/.local/bin/relay-server` |
-| systemd 用户单元 | `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/relay-ssh.service` |
+| 程序 | `~/.local/bin/pico-server` |
+| systemd 用户单元 | `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/pico-server.service` |
 | 套接字 | `$XDG_RUNTIME_DIR/relay-ssh/server.sock` |
 
 配置目录必须是绝对路径，否则安装器使用 `~/.config`。未设置运行目录时使用 `/run/user/<uid>`。SSH 与用户服务要看到相同的运行目录。运行目录及 `relay-ssh` 子目录必须由当前用户拥有、权限为 0700。套接字权限为 0600，通信双方都核对对端 UID。
@@ -95,6 +97,10 @@ systemctl --user status relay-ssh.service
 
 1.3.2 从 libghostty 的当前状态恢复已经开启的鼠标跟踪及坐标格式、应用方向键（1）、焦点报告（1004）和括号粘贴（2004）。在启用像素鼠标模式的程序中，重新接入后仍会使用 SGR 像素坐标（1016）。如果程序已切回 SGR 字符坐标（1006）或关闭跟踪，重连时会遵循新的状态。服务只生成允许的模式序列，不转发历史查询。带内尺寸报告（2048）启用时会立即产生一次回复，因此只向启用视口通知的客户端恢复该模式，预览端应抑制自动回复。
 
+1.3.5 用 `poll()` 在单个事件循环中处理 PTY 和客户端连接。单客户端没有待发数据且不在重放或等待控制串边界时，先尝试非阻塞发送，再更新 libghostty 快照和文本历史。多客户端保留独立输出队列。短回显立即发送，大段输出每轮最多合并 16 KiB，避免一个会话长期占用循环。安装器还会在能读取主进程信息时核对运行文件与磁盘文件是否一致。
+
+1.3.4 在超出历史行长度限制后仍跟踪 UTF-8 字符边界，避免中文的后续字节被当成控制串起点，导致重连后只有初始画面。运行 `pico-server utf8-status` 可检查后台是否包含该修复。通过跳板机持久化时应在跳板机上检查。
+
 1.3.3 在完整控制序列之间发送视口通知。Neovim 侧栏等程序通过 Kitty 图形协议分包发送图片时，正常接收端会继续收到完整的数据流。若新设备加入、断线重连或慢端重新同步时恰逢图片包传输，缺少包头的接收端会跳过这段残缺的数据，从下一个完整序列继续显示。重新打开图片预览可以触发完整重绘。
 
 回放只保留约 32 KiB 的近期内容及当前行，单行上限为 4096 字节。超过 512 列或 256 行、格式化失败等情况会退回有限的文本和样式回放，光标及全屏布局可能不完整。图片、文件传输进度、完整滚动历史和未列出的终端模式没有恢复保证。早期版本已经丢弃的颜色和光标状态无法追溯恢复。
@@ -105,29 +111,30 @@ systemctl --user status relay-ssh.service
 
 | 命令 | 用途 |
 | --- | --- |
-| `relay-server list` 或 `ls` | 列出短 ID、PID、连接状态、行数和列数。短 ID 默认 8 位，碰撞时自动加长 |
-| `relay-server list --json` 或 `ls --json` | 读取完整 ID 和会话元数据 |
-| `relay-server attach ID` | 创建直连会话或接回已断开的直连会话。重复接入已有活跃会话请用 `resume` |
-| `relay-server jump ID HOST PORT USER` | 从跳板机创建新的内层 SSH 会话 |
-| `relay-server prepare-jump ID HOST PORT USER` | 通过非 PTY 标准输入准备一次性密码，仅供已授权的客户端调用 |
-| `relay-server resume ID` | 加入现有直连或跳板会话。找不到时返回 4，不新建 Shell |
-| `relay-server end ID` | 按完整 ID 结束会话或清除待用凭据。会话已不存在也返回成功 |
-| `relay-server stop PREFIX` | 按 8–32 位唯一小写十六进制前缀结束会话。歧义、过短或无匹配时拒绝执行 |
-| `relay-server stop --all` | 结束所有会话并清除待用凭据，保留服务本身 |
-| `relay-server status`、`color-status`、`version` | 分别查看服务是否可达、是否支持彩色回放、磁盘上的程序版本 |
-| `relay-server resize-status` | 以退出码 0 确认后台支持 1.3.1 的尺寸策略和视口通知 |
-| `relay-server modes-status` | 以退出码 0 确认后台支持 1.3.2 的鼠标和键盘输入模式恢复 |
-| `relay-server frames-status` | 以退出码 0 确认后台支持 1.3.3 的图片分包边界处理 |
-| `relay-server serve` | 前台运行守护进程，通常由 systemd 用户服务负责 |
-| `relay-server --help` | 查看参数摘要 |
+| `pico-server list` 或 `ls` | 列出短 ID、PID、连接状态、行数和列数。短 ID 默认 8 位，碰撞时自动加长 |
+| `pico-server list --json` 或 `ls --json` | 读取完整 ID 和会话元数据 |
+| `pico-server attach ID` | 创建直连会话或接回已断开的直连会话。重复接入已有活跃会话请用 `resume` |
+| `pico-server jump ID HOST PORT USER` | 从跳板机创建新的内层 SSH 会话 |
+| `pico-server prepare-jump ID HOST PORT USER` | 通过非 PTY 标准输入准备一次性密码，仅供已授权的客户端调用 |
+| `pico-server resume ID` | 加入现有直连或跳板会话。找不到时返回 4，不新建 Shell |
+| `pico-server end ID` | 按完整 ID 结束会话或清除待用凭据。会话已不存在也返回成功 |
+| `pico-server stop PREFIX` | 按 8–32 位唯一小写十六进制前缀结束会话。歧义、过短或无匹配时拒绝执行 |
+| `pico-server stop --all` | 结束所有会话并清除待用凭据，保留服务本身 |
+| `pico-server status`、`color-status`、`version` | 分别查看服务是否可达、是否支持彩色回放、磁盘上的程序版本 |
+| `pico-server resize-status` | 以退出码 0 确认后台支持 1.3.1 的尺寸策略和视口通知 |
+| `pico-server modes-status` | 以退出码 0 确认后台支持 1.3.2 的鼠标和键盘输入模式恢复 |
+| `pico-server utf8-status` | 以退出码 0 确认后台支持 1.3.4 的长行 UTF-8 解析 |
+| `pico-server frames-status` | 以退出码 0 确认后台支持 1.3.3 的图片分包边界处理 |
+| `pico-server serve` | 前台运行守护进程，通常由 systemd 用户服务负责 |
+| `pico-server --help` | 查看参数摘要 |
 
 JSON 顶层的 `version` 是清单格式版本 1，`sessions` 是数组。每项包含 `id`、`pid`、`clients`、`rows`、`cols`、`host`、`user`、`port`、`last_activity`。时间以 Unix 秒表示。直连的主机名和用户名为空字符串，端口为 0。跳板会话显示内层目标。清单不包含终端内容、命令行或密码，但主机名、用户名等元数据本身也可能敏感。
 
-交互式命令的退出码 0 表示服务端关闭连接，1 表示请求或通信失败，2 表示会话冲突或正在关闭，3 表示外层 PTY 挂断或收到中断信号，4 表示没有匹配会话，64 表示参数错误。这里只报告 Relay Server 的状态，不能据此推断内层 SSH 登录是否成功。
+交互式命令的退出码 0 表示服务端关闭连接，1 表示请求或通信失败，2 表示会话冲突或正在关闭，3 表示外层 PTY 挂断或收到中断信号，4 表示没有匹配会话，64 表示参数错误。这里只报告 pico-server 的状态，不能据此推断内层 SSH 登录是否成功。
 
 ## 目录与职责
 
-[入口程序](src/relay-server.c) 负责参数解析、运行状态和命令分派。[内部头文件](src/relay.h) 定义共享的数据结构和资源上限。各模块通过 `.inc` 文件组成同一个 C 编译单元，保留静态函数的可见范围和原有编译优化。构建时只需编译入口程序一次。
+[入口程序](src/pico-server.c) 负责参数解析、运行状态和命令分派。[内部头文件](src/relay.h) 定义共享的数据结构和资源上限。各模块通过 `.inc` 文件组成同一个 C 编译单元，保留静态函数的可见范围和原有编译优化。构建时只需编译入口程序一次。
 
 | 文件 | 职责 |
 | --- | --- |
@@ -141,6 +148,12 @@ JSON 顶层的 `version` 是清单格式版本 1，`sessions` 是数组。每项
 | [assets/relay](assets/relay) | 两种 Linux 架构的发布程序、安装与探测模板、systemd 用户服务 |
 | [tests](tests) | 服务端及安装器的测试实现 |
 
+## 发起设备
+
+从 1.3.6 起，客户端在新建会话时可通过 `PICO_ORIGIN` 提交设备显示名。值为最多 64 字节 UTF-8 文本的小写十六进制表示，随首次创建的 PTY 保存在内存中。会话加入、恢复、尺寸接管都不修改此字段。名称由客户端提供，仅用于界面展示，不参与鉴权和路由匹配。
+
+使用 `PICO_ORIGINS=1 pico-server list --json` 获取可选的 `origin_hex`。默认 JSON 格式保持不变。新客户端通过本地套接字的 O 请求探测能力，旧守护进程仍可继续处理原有请求。
+
 ## 构建与回归
 
 从项目根目录执行。仓库已提供两种 Linux 架构的静态库，头文件和库位于 [third_party/ghostty](../third_party/ghostty)。如需重建 libghostty-vt，运行 `bash third_party/ghostty/rebuild.sh --linux-only`，无需 Android NDK。服务端使用 Zig 0.17.1、`file` 和 GNU binutils，可用 `ZIG` 指定编译器路径。
@@ -153,8 +166,19 @@ python3 -I server/tests/test_relay_sessions.py
 python3 -I server/tests/test_relay_installation.py
 ```
 
-需要保留试编译结果时，用 `bash tools/build-server.sh --output DIR` 指定其他输出目录。无参数运行 `bash tools/build-server.sh` 会更新 `server/assets/relay/relay-server-x86_64` 和 `server/assets/relay/relay-server-aarch64`，用于下一次打包。更新发布程序时应同步检查旧版本摘要和能力探测的兼容性。
+需要保留试编译结果时，用 `bash tools/build-server.sh --output DIR` 指定其他输出目录。无参数运行 `bash tools/build-server.sh` 会更新 `server/assets/relay/pico-server-x86_64` 和 `server/assets/relay/pico-server-aarch64`，用于下一次打包。更新发布程序时应同步检查旧版本摘要和能力探测的兼容性。
 
 原有的 `tools/test_relay_server.py` 和 `tools/test_relay_install.py` 继续作为兼容入口，支持直接运行和 `unittest discover -s tools`。终端测试运行本机架构的程序，使用独立的临时用户目录、运行目录、Unix 套接字和真实 PTY。它覆盖共享输入、三端尺寸切换、预览通知、慢端同步、Kitty 图形分包和超长控制串、重连时切换及关闭鼠标模式、跳板参数、元数据、权限和退出行为。安装测试只调用临时模拟的 `systemctl`，不触碰本机用户服务。
 
 真实 OpenSSH 回环测试需要 `ssh` 和安装了 `asyncssh` 的 Python 环境。用该环境的 Python 执行同一条终端测试命令即可。测试只在本机回环地址启动临时 SSH 端点，使用临时主机密钥和随机测试密码，核对拒绝指纹、首次确认、密码错误和重连回放。不具备依赖时该项会显示跳过。
+
+## 回显与吞吐测试
+
+`tools/bench-relay.py` 在独立临时目录里用相同的回显程序交替测量直接 PTY 和持久化 PTY，默认各测 1000 次单字节往返，报告 P50、P95 和 P99（微秒）。随后校验约 3.84 MiB 纯文本的传输内容并报告吞吐。加 `--busy` 可让同一测试后台的另一条 PTY 持续输出。计时不包含登录、屏幕渲染或键盘触控。测试结束会清理临时服务，正式会话不参与。
+
+```sh
+python3 tools/bench-relay.py --binary server/assets/relay/pico-server-x86_64
+python3 tools/bench-relay.py --ssh user@host --busy
+```
+
+SSH 测试需要远端具备 Python 3、可执行的临时目录和 `~/.local/bin/pico-server`，也可用 `--binary` 指定远端程序路径。使用启用批处理的 OpenSSH，关闭按键定时混淆，以测量链路和后台开销。

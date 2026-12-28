@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 library=$1
 shift
 case "$library" in
-  relay|relayime) ;;
+  picovt|picoime) ;;
   *) echo "未知的 JNI 库 $library" >&2; exit 1 ;;
 esac
 
@@ -33,17 +33,17 @@ for abi in "$@"; do
     out="src/main/jniLibs/$abi/lib$library.so"
     mkdir -p "$work" "$(dirname "$out")"
     case "$library" in
-        relay)
+        picovt)
             "$compiler" "${cflags[@]}" -DGHOSTTY_STATIC -I "$ghostty/include" \
-                -c "$src/relay.c" -o "$work/relay.o"
-            "$compiler" -shared -Wl,--no-undefined,-soname,librelay.so,--exclude-libs,ALL \
-                "${ldflags[@]}" -Wl,--gc-sections "$work/relay.o" "$ghostty/$abi/libghostty-vt.a" \
-                -lm -llog -ldl -ljnigraphics -o "$work/librelay.so"
-            "$tools/llvm-strip" --strip-unneeded -o "$out" "$work/librelay.so"
+                -c "$src/relay.c" -o "$work/picovt.o"
+            "$compiler" -shared -Wl,--no-undefined,-soname,libpicovt.so,--exclude-libs,ALL \
+                "${ldflags[@]}" -Wl,--gc-sections "$work/picovt.o" "$ghostty/$abi/libghostty-vt.a" \
+                -lm -llog -ldl -ljnigraphics -o "$work/libpicovt.so"
+            "$tools/llvm-strip" --strip-unneeded -o "$out" "$work/libpicovt.so"
             ;;
-        relayime)
+        picoime)
             "$compiler" "${cflags[@]}" -I native/rime/include -shared "$src/rime_bridge.c" -ldl \
-                -Wl,--no-undefined,-soname,librelayime.so,--strip-all "${ldflags[@]}" -o "$out"
+                -Wl,--no-undefined,-soname,libpicoime.so,--strip-all "${ldflags[@]}" -o "$out"
             ;;
     esac
     echo "android/$out"

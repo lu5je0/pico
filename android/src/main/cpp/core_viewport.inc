@@ -7,14 +7,14 @@ extern float pico_viewport_fit(int32_t width, int32_t height,
                                int32_t virtual_width, int32_t virtual_height);
 
 JNIEXPORT jfloat JNICALL
-Java_dev_relay_ssh_RelayViewport_fit(JNIEnv *env, jclass cls, jint w, jint h, jint vw, jint vh) {
+Java_io_pico_android_RelayViewport_fit(JNIEnv *env, jclass cls, jint w, jint h, jint vw, jint vh) {
     (void)env;
     (void)cls;
     return pico_viewport_fit(w, h, vw, vh);
 }
 
 JNIEXPORT jint JNICALL
-Java_dev_relay_ssh_RelayViewport_next(JNIEnv *env, jclass cls, jbyteArray input, jint pos,
+Java_io_pico_android_RelayViewport_next(JNIEnv *env, jclass cls, jbyteArray input, jint pos,
                                      jbyteArray prefix, jint used, jint max_rows, jintArray result) {
     (void)cls;
     if (!input || !prefix || !result || pos < 0 || used < 0 || max_rows <= 0 || max_rows > 512) return -3;

@@ -1,13 +1,22 @@
 #!/bin/sh
 set -eu
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-bin="$HOME/.local/bin/relay-server"
+bin="$HOME/.local/bin/pico-server"
+prefix=
+if [ ! -e "$bin" ] && [ ! -L "$bin" ]; then
+    bin="$HOME/.local/bin/relay-server"
+    prefix=OLD_
+fi
 if [ -x "$bin" ] && [ -f "$bin" ] && [ ! -L "$bin" ]; then
     digest=$(sha256sum < "$bin")
     # Verify the executable separately from the running daemon. A previous
     # daemon may still be hosting sessions after the binary is replaced.
     case "${digest%% *}" in
         __RELAY_SHA256__) ready=RELAY_READY ;;
+        a44d4a857681d3775c362ea92354a0c67b73fd60acb20a064c97cf10129d01ea|423079b9dd11b091678e5da9c92bfd628a5e8552c14fa48d3f3a357c3f9198c1) ready=RELAY_READY ;;
+        073353d04dd73974dc24e24797d922ef028b8ff486f6f604e91a99cb00c8cd72|7c77d24fdba02de709bf3fbbdcb0f50b7bd2462fd457675257251cab30c8694c) ready=RELAY_READY ;;
+        2d63d669f4e15b3970cdd0a956aa9cf60aae14a780310170d0292da2f3453d7f|a03006f6d61c05c66ef2ead13549c8333fe301df23e9d374f994eb9e392eeab5) ready=RELAY_READY ;;
+        772f687bd1ac830ea56ee5fbaddef3adb4eb9b828f90a0b294733efbc334eac3|a4287c80aefb4ad7518352363644f3135e1d900542762bc0d75d771a320f5e32) ready=RELAY_READY ;;
         de4e8b92cb38ed313c4f08cdbf4fc9f81bf5b72144ef4a6941de74636d848ad0|a02d0fe9d680a142fc38fb7920231b84682e190686ee3f914f49a18f82ff524b) ready=RELAY_READY ;;
         e0b225a97d32ebd27ece5a8d949f112106e8338a8a78d35c6db9b6218a2c6cc0|8d08131f4400be0f30841d0c837681b9c8e163301faf3dc0c3c482fd01513710) ready=RELAY_READY ;;
         9b71a88fd0465fd6619938ba697d91b02c6d29445197a28e15332e7141a0378b|709e1e903ce384bd788b71a94141840c9ea717700d07885ca539f49e5ca0dcda) ready=RELAY_SHARED ;;
@@ -25,7 +34,7 @@ if [ -x "$bin" ] && [ -f "$bin" ] && [ ! -L "$bin" ]; then
                 ready=RELAY_SHARED
             fi
         fi
-        echo "$ready"
+        echo "$prefix$ready"
         exit 0
     fi
 fi

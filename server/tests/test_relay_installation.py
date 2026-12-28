@@ -11,8 +11,8 @@ import unittest
 
 RELAY = Path(__file__).resolve().parents[1] / "assets" / "relay"
 SCRIPT = (RELAY / "install.sh").read_bytes()
-UNIT = (RELAY / "relay-ssh.service").read_bytes()
-NAME = "relay-ssh.service"
+UNIT = (RELAY / "pico-server.service").read_bytes()
+NAME = "pico-server.service"
 
 
 class RelayInstall(unittest.TestCase):
@@ -40,6 +40,8 @@ int main(int argc, char **argv) {
         return access("v130", F_OK) == 0 || getenv("RESIZE_FAIL") != NULL;
     if (argc == 2 && !strcmp(argv[1], "modes-status"))
         return access("v131", F_OK) == 0 || getenv("MODES_FAIL") != NULL;
+    if (argc == 2 && !strcmp(argv[1], "utf8-status"))
+        return access("v133", F_OK) == 0;
     if (argc == 2 && !strcmp(argv[1], "frames-status"))
         return access("v132", F_OK) == 0;
     if (argc == 3 && !strcmp(argv[1], "list") && !strcmp(argv[2], "--json")) {
@@ -54,7 +56,7 @@ int main(int argc, char **argv) {
         fputs(listing ? listing : "ID\tPID\tSTATE\tROWS\tCOLS\n", stdout);
         return getenv("LIST_FAIL") != NULL;
     }
-    puts("Relay SSH managed file: relay-server v1");
+    puts("pico managed file: pico-server v1");
     return 1;
 }
 """
@@ -65,12 +67,12 @@ int main(int argc, char **argv) {
         tmp = tempfile.TemporaryDirectory(prefix="relay installer ")
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
-        self.bin = self.home / ".local/bin/relay-server"
+        self.bin = self.home / ".local/bin/pico-server"
         self.unit = self.home / ".config/systemd/user" / NAME
         self.calls = self.home / "calls"
         tools = self.home / "tools"
         tools.mkdir()
-        self.env = {"HOME": str(self.home), "PATH": str(tools), "XDG_RUNTIME_DIR": str(self.home / "run")}
+        self.env = {"TEST_PID": str(os.getpid()), "HOME": str(self.home), "PATH": str(tools), "XDG_RUNTIME_DIR": str(self.home / "run")}
         # Do not inherit PATH. Even a broken fake systemctl must never reach real systemd.
         for dep in "uname id base64 od tr grep mktemp mkdir chmod mv rm sha256sum flock".split():
             path = shutil.which(dep)
@@ -85,9 +87,11 @@ case "$1" in
     show)
         case "$3" in
             Version) test -z "$MANAGER_FAIL" ;;
+            MainPID) if test -f "$HOME/old_process"; then echo "$TEST_PID"; fi ;;
             FragmentPath)
-                if test -n "$FRAGMENT"; then printf '%s\\n' "$FRAGMENT"
-                elif test -f "$HOME/loaded"; then printf '%s\\n' "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/relay-ssh.service"
+                if test "$5" = relay-ssh.service; then echo "$HOME/.config/systemd/user/relay-ssh.service"
+                elif test -n "$FRAGMENT"; then printf '%s\\n' "$FRAGMENT"
+                elif test -f "$HOME/loaded"; then printf '%s\\n' "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/pico-server.service"
                 fi ;;
             NeedDaemonReload) printf 'no\\n' ;;
             *) exit 84 ;;
@@ -95,14 +99,17 @@ case "$1" in
     daemon-reload) test -z "$RELOAD_FAIL" && : > "$HOME/loaded" ;;
     is-enabled) test -f "$HOME/enabled" ;;
     is-active) test -f "$HOME/active" ;;
+    disable)
+        test "$2" = --now && test "$3" = relay-ssh.service || exit 86
+        rm -f "$HOME/active" "$HOME/enabled" ;;
     enable) : > "$HOME/enabled"; test "$2" != --now || : > "$HOME/active" ;;
     start) : > "$HOME/active" ;;
     restart)
-        test "$2" = relay-ssh.service || exit 85
+        test "$2" = pico-server.service || exit 85
         # A new client opening the same directory must be blocked here.
         if (exec 8<"$HOME/.local/bin"; flock -n 8); then exit 86; fi
         test -z "$RESTART_FAIL" || exit 87
-        if test -z "$RESTART_STALE"; then rm -f "$HOME/legacy" "$HOME/v121" "$HOME/v130" "$HOME/v131" "$HOME/v132"; fi ;;
+        if test -z "$RESTART_STALE"; then rm -f "$HOME/old_process" "$HOME/legacy" "$HOME/v121" "$HOME/v130" "$HOME/v131" "$HOME/v132" "$HOME/v133"; fi ;;
     *) exit 83 ;;
 esac
 """)
@@ -124,6 +131,33 @@ esac
             self.assertNotIn(b"RELAY_READY", done.stdout)
         return done
 
+    def test_legacy_path_migrates_only_when_idle_and_verified(self):
+        old = self.bin.with_name("relay-server")
+        unit = self.unit.with_name("relay-ssh.service")
+        old.parent.mkdir(parents=True)
+        unit.parent.mkdir(parents=True)
+        old.write_bytes(self.binary + b"Relay SSH managed file: relay-server v1")
+        old.chmod(0o700)
+        digest = hashlib.sha256(old.read_bytes()).hexdigest()
+        manifest = (f"# relay-server-sha256={digest}\n# Relay SSH managed unit v1\n"
+                    "ExecStart=%h/.local/bin/relay-server serve\n")
+        (self.home / "active").touch()
+        probe = (RELAY / "probe.sh").read_text().replace("__RELAY_SHA256__", digest)
+        result = subprocess.run(["/bin/sh", "-s"], input=probe, env=self.env, cwd=self.home,
+                                capture_output=True, text=True, check=True, timeout=5)
+        self.assertEqual(result.stdout.strip(), "OLD_RELAY_READY")
+        unit.write_text(manifest.replace(digest, "0" * 64))
+        self.install(success=False)
+        unit.write_text(manifest)
+        self.install(LISTING="busy", pending=True)
+        self.assertTrue(old.exists() and unit.exists())
+        self.assertFalse(self.bin.exists())
+        self.assertNotIn("disable", self.calls.read_text())
+        self.install()
+        self.assertIn("disable --now relay-ssh.service", self.calls.read_text())
+        self.assertFalse(old.exists() or unit.exists())
+        self.assertTrue(self.bin.exists() and self.unit.exists())
+
     def test_read_only_probe(self):
         digest = hashlib.sha256(self.binary).hexdigest()
         template = (RELAY / "probe.sh").read_text()
@@ -144,6 +178,10 @@ esac
         self.assertEqual(probe(current, MODES_FAIL="1"), "RELAY_READY")
         self.assertEqual(probe(current, STATUS_FAIL="1"), "RELAY_INSTALL")
         for old, state in (
+            ("2d63d669f4e15b3970cdd0a956aa9cf60aae14a780310170d0292da2f3453d7f", "RELAY_READY"),
+            ("a03006f6d61c05c66ef2ead13549c8333fe301df23e9d374f994eb9e392eeab5", "RELAY_READY"),
+            ("772f687bd1ac830ea56ee5fbaddef3adb4eb9b828f90a0b294733efbc334eac3", "RELAY_READY"),
+            ("a4287c80aefb4ad7518352363644f3135e1d900542762bc0d75d771a320f5e32", "RELAY_READY"),
             ("de4e8b92cb38ed313c4f08cdbf4fc9f81bf5b72144ef4a6941de74636d848ad0", "RELAY_READY"),
             ("a02d0fe9d680a142fc38fb7920231b84682e190686ee3f914f49a18f82ff524b", "RELAY_READY"),
             ("e0b225a97d32ebd27ece5a8d949f112106e8338a8a78d35c6db9b6218a2c6cc0", "RELAY_READY"),
@@ -169,9 +207,9 @@ esac
         self.install()
         self.assertEqual(self.bin.read_bytes(), self.binary)
         self.assertEqual(self.bin.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(self.unit.read_bytes(), b"# relay-server-sha256=" +
+        self.assertEqual(self.unit.read_bytes(), b"# pico-server-sha256=" +
                          hashlib.sha256(self.binary).hexdigest().encode() + b"\n" + UNIT)
-        self.assertIn("ExecStart=%h/.local/bin/relay-server serve", self.unit.read_text())
+        self.assertIn("ExecStart=%h/.local/bin/pico-server serve", self.unit.read_text())
         originals = [f.stat().st_ino for f in (self.bin, self.unit)]
         self.install()
         self.assertEqual(originals, [f.stat().st_ino for f in (self.bin, self.unit)])
@@ -196,6 +234,10 @@ esac
         self.install(XDG_CONFIG_HOME="")
         self.assertFalse((self.home / "relative").exists())
         self.assertTrue(self.unit.exists())
+
+    @unittest.skipUnless(Path("/proc/self/exe").exists(), "Linux procfs needed")
+    def test_compatible_patch_keeps_live_sessions_until_idle(self):
+        self.check_pending_upgrade("old_process")
 
     def test_modes_capable_update_never_restarts(self):
         self.install()
@@ -276,16 +318,22 @@ esac
         self.assertFalse((self.home / "v131").exists())
 
     def test_132_daemon_keeps_live_tabs_until_image_frame_upgrade_is_safe(self):
+        self.check_pending_upgrade("v132")
+
+    def test_133_daemon_keeps_live_tabs_until_utf8_upgrade_is_safe(self):
+        self.check_pending_upgrade("v133")
+
+    def check_pending_upgrade(self, version):
         self.install()
-        (self.home / "v132").touch()
-        upgraded = self.binary + b"1.3.3"
+        (self.home / version).touch()
+        upgraded = self.binary + b"1.3.5"
         for state in ("attached", "detached"):
             self.install(program=upgraded, pending=True,
                          LISTING=f"ID\tPID\tSTATE\tROWS\tCOLS\nbadc0ffe\t52\t{state}\t30\t80\n")
         self.assertNotIn("restart ", self.calls.read_text())
         self.install(program=upgraded)
         self.install(program=upgraded)
-        self.assertFalse((self.home / "v132").exists())
+        self.assertFalse((self.home / version).exists())
         self.assertEqual(self.calls.read_text().splitlines().count("restart "+NAME),1)
 
     def test_no_restart_without_positive_idle_check(self):
@@ -337,7 +385,7 @@ esac
             self.install(success=False)
             self.assertTrue(path.is_symlink())
             path.unlink()
-        self.install(FRAGMENT="/other/relay-ssh.service", success=False)
+        self.install(FRAGMENT="/other/pico-server.service", success=False)
         self.assertFalse(self.bin.exists())
 
     def test_malformed_payload_and_wrong_architecture(self):

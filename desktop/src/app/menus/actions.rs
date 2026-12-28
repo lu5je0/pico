@@ -190,11 +190,14 @@ impl Desktop {
                 }
             }
             Stop(source, token) => self.popup(Layer::End(source, token), w, cx),
+            ForgetHandle(profile, token) => {
+                self.settings.forget(&profile, &token)?;
+                self.popup(Layer::Sessions, w, cx);
+            }
             End => match &self.overlay {
                 Layer::End(SessionSource::Local, token) => self.end_local(token.clone(), w, cx)?,
                 Layer::End(SessionSource::Ssh(id), token) => {
-                    let p = self.settings.profile(id).context("配置不存在")?.clone();
-                    self.connect(&p, Some(Relay::End(token.clone())), w, cx);
+                    self.end_remote(id.clone(), token.clone(), w, cx)?;
                 }
                 _ => {}
             },

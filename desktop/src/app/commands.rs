@@ -112,7 +112,10 @@ impl Desktop {
             }
             Action::Send(data) => {
                 if v.read(cx).exit.is_some() && key.key == "enter" {
-                    v.update(cx, |p, cx| p.restart(cx))
+                    if let Err(e) = self.restart_pane(&v, cx) {
+                        self.popup(Layer::Sessions, w, cx);
+                        self.message = e.to_string();
+                    }
                 } else {
                     v.update(cx, |p, cx| p.send(&data, cx));
                     if !had_prefix {

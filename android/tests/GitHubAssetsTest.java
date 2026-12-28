@@ -1,4 +1,4 @@
-package dev.relay.ssh;
+package io.pico.android;
 
 import java.io.IOException;
 import java.net.URI;
@@ -19,7 +19,7 @@ public final class GitHubAssetsTest {
         URI start = GitHubAssets.asset(base, "latest.json");
         URI tag = GitHubAssets.follow(start, "/test/pico/releases/download/android-v2/latest.json", 0);
         check(tag.toString().equals(root + "download/android-v2/latest.json"));
-        check(GitHubAssets.asset(base, "RelaySSH-2.apk").equals(tag.resolve("RelaySSH-2.apk")));
+        check(GitHubAssets.asset(base, "pico-2.apk").equals(tag.resolve("pico-2.apk")));
         check(GitHubAssets.redirect(302) && GitHubAssets.redirect(307) && !GitHubAssets.redirect(304));
         String cdn = "https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=x%2By";
         check(GitHubAssets.follow(tag, cdn, 1).toString().equals(cdn));

@@ -1,10 +1,10 @@
 # 构建和发布
 
-下列命令从仓库根目录运行。桌面版的安装步骤见 [桌面说明](../desktop/README.md)。
+下列命令从仓库根目录运行。桌面端的安装步骤见 [桌面说明](../desktop/README.md)。
 
 ## Android 构建与签名
 
-仓库已包含 JNI 库，在项目根目录执行以下命令即可构建、验证签名并生成 `dist/pico-<版本>.apk`。为兼容已安装客户端，更新目录沿用内容相同的 `RelaySSH-<版本>.apk` 和原包名 `dev.relay.ssh`。
+仓库已包含 JNI 库，在项目根目录执行以下命令即可构建、验证签名并生成 `dist/pico-<版本>.apk`。从 0.1.30 起包名为 `io.pico.android`。旧版用户请先使用 0.1.29 [导出并迁移](android.md#备份和迁移)。
 
 ```sh
 nix develop ./tools/android -c bash tools/build.sh
@@ -14,25 +14,33 @@ nix develop ./tools/android -c bash tools/build.sh
 
 仅在修改原生层时需要 NDK r28c。设置 `ANDROID_NDK_HOME` 后，修改 JNI 桥接代码 `android/src/main/cpp/relay.c` 时运行 `bash tools/build-native.sh`，再重新打包。若要从源码重建 libghostty-vt 1.1.0，先运行 `bash third_party/ghostty/rebuild.sh`，它会下载并校验上游源码、依赖和 Zig 0.17.1。
 
-修改中文输入桥接后运行 `bash tools/build-rime-jni.sh`，重建依赖见 [Rime 引擎](../android/native/rime/README.md) 和 [万象拼音](../android/native/wanxiang/README.md)。服务端也链接 libghostty-vt。单独重建 Linux 静态库可运行 `bash third_party/ghostty/rebuild.sh --linux-only`，无需 Android NDK。修改 `server/src/relay-server.c` 后用 Zig 0.17.1 执行 `bash tools/build-server.sh`，更新 APK 内的两个静态 Linux 程序。
+修改中文输入桥接后运行 `bash tools/build-rime-jni.sh`，重建依赖见 [Rime 引擎](../android/native/rime/README.md) 和 [万象拼音](../android/native/wanxiang/README.md)。服务端也链接 libghostty-vt。单独重建 Linux 静态库可运行 `bash third_party/ghostty/rebuild.sh --linux-only`，无需 Android NDK。修改 `server/src/pico-server.c` 后用 Zig 0.17.1 执行 `bash tools/build-server.sh`，更新 APK 内的两个静态 Linux 程序。
 
-## 发布到 GitHub Releases
+## 发布 Android APK
 
 1. 递增 `android/build.gradle.kts` 中的 `versionCode` 和 `versionName`，在 `releases/android/notes/<versionName>.txt` 写中文更新说明。
 2. 运行上面的签名构建命令，同时生成 `dist/latest.json`。运行 `python3 -B -m unittest discover -s tools -p 'test_*.py'` 检查清单和发布逻辑。
-3. 用已登录的 `gh` 发布。确认 [repository.txt](../releases/android/repository.txt) 指向目标仓库，代码已经推送。发布脚本只上传签名 APK 和 `latest.json`，用 `android-v<versionName>` 作为标签。Android 的「检查更新」从最新正式版获取清单，按版本标签下载 APK。发布模型和桌面包时务必指定 `--latest=false`，保留这个入口。
+3. 默认只更新 transfer 的签名 APK 和 `pico.json`。发布时将本地清单映射为这个文件名。未配置或校验失败时停止，不会改发 GitHub。
 
 ```sh
 nix develop ./tools/android -c python3 -B tools/publish.py
 ```
 
-首次发布 Android 版本时增加 `--create`。后续发布会校验已有版本，拒绝降级和同一版本的不同安装包。自行签名构建的用户应在构建前修改仓库名并独立发布，Android 无法跨签名覆盖安装。
+### 配置 transfer 固定目录
 
-### 可选的固定下载目录
+在 `$XDG_STATE_HOME/pico/publish/`（默认 `~/.local/state/pico/publish/`）放置仅本人可读写的 `transfer-url.txt`，其中只写一行固定目录的 HTTPS 地址。在同级 `model/` 目录放与线上完全一致的已签名 `model.json`、对应的模型和署名文件。地址、认证信息和模型均保留在仓库外。
 
-有现成 transfer 目录时，可以先发布到该目录再发布 GitHub。发布者在 `$XDG_STATE_HOME/pico/publish/`（默认 `~/.local/state/pico/publish/`）放置仅本人可读写的 `transfer-url.txt`，其中只写一行固定目录的 HTTPS 地址。在同级 `model/` 目录放已签名的 `model.json`、对应的模型和署名文件。地址、认证信息和模型均保留在仓库外。
+发布脚本使用本机已配置的 `transfer` 命令。它校验并保留 0.1.29 的导出 APK 和旧版专用的 `latest.json`，新包使用独立的 `pico.json`。由于 transfer 按目录更新，脚本会校验原有文件和证书，原样保留模型、模型清单和说明，更新后逐一回读比对。失败时先检查目录现状，再用同一份构建重试。
 
-`tools/publish.py` 使用本机已配置的 `transfer` 命令。它只接受已包含 APK、模型、说明和两份清单的专用目录。先验证原有文件和证书，更新后逐一回读比对，再继续 GitHub 发布。失败时先检查目录现状，再用同一份构建重试。未配置时只发布到 GitHub。
+### 单独发布到 GitHub Releases
+
+仅在明确要求发布 GitHub 时，确认 [repository.txt](../releases/android/repository.txt) 指向目标仓库，代码已经推送，使用已登录的 `gh` 和以下命令。此命令不更新 transfer。
+
+```sh
+nix develop ./tools/android -c python3 -B tools/publish.py --github
+```
+
+首次创建时使用 `--github --create`。发布脚本只上传签名 APK 和 `latest.json`，用 `android-v<versionName>` 作为标签。GitHub 更新源从最新正式版获取清单，按版本标签下载 APK。发布模型和桌面包时务必指定 `--latest=false`，保留这个入口。两个渠道均拒绝降级和同一版本的不同安装包。Android 无法跨签名覆盖安装。
 
 ## 单独发布万象模型
 
@@ -46,7 +54,7 @@ python3 -B tools/publish_model.py --file /path/to/wanxiang-lts-zh-hans.gram --co
 
 Android 16 模拟器已从带有更新入口的低版本测试构建，通过 Android 系统安装器升级到正式的 0.1.2，升级后保留原有的三条服务器配置。测试还覆盖了拒绝授权后重试、已是最新、清单格式错误、校验值不符、异包、异签和拒绝降级。正式版 0.1.1 中没有更新入口。
 
-`bash tools/check-ssh-deps.sh` 校验 SSH 依赖。安装 Python 的 `asyncssh` 和 `bcrypt` 并准备 JDK 17 或更高版本后，运行 `python3 tools/test-ssh.py`。该测试用两个临时回环服务验证密码、带口令的 Ed25519 私钥、单跳、指纹不匹配拒绝、中文及控制键收发、PTY 调整和关闭，不访问个人服务器。
+`bash tools/check-ssh-deps.sh` 校验 SSH 依赖。安装 Python 的 `asyncssh` 和 `bcrypt` 并准备 JDK 17 或更高版本及 `org.json`（自动查找 Gradle 缓存，也可用 `JSON_JAR` 指定本地 JAR 路径）后，运行 `python3 tools/test-ssh.py`。该测试用两个临时回环服务验证密码、带口令的 Ed25519 私钥、单跳、指纹不匹配拒绝、中文及控制键收发、PTY 调整和关闭，不访问个人服务器。
 
 `python3 -B -m unittest discover -s tools -p 'test_*.py'` 覆盖发布、隔离安装、真实 PTY、会话恢复和 CLI。安装测试在临时 HOME 中模拟 systemctl，不会启动本机的用户服务。服务端测试还覆盖多端并发输入、慢端同步、旧版升级保护和跳板机密码自动转交。安装 OpenSSH 和 Python 的 `asyncssh` 后，可运行本机回环认证测试。准备好 trz、tsz、JDK 和 org.json 后可运行 `bash tools/trzsz-test.sh`。
 

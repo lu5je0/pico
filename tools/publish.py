@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""发布已签名的 pico APK。若配置了固定下载目录，先更新并回读，再发布 GitHub Releases。"""
+"""默认只发布签名 APK 和清单到 transfer。显式指定 --github 时仅发布到 GitHub Releases。"""
 import argparse
 import fcntl
 import hashlib
@@ -51,7 +51,7 @@ def check_version(current, live):
             or type(live.get("size")) is not int or not 1 <= live["size"] <= MAX_APK
             or not isinstance(live.get("version_name"), str)
             or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", live["version_name"])
-            or live.get("filename") != f"RelaySSH-{live['version_name']}.apk"
+            or live.get("filename") != f"pico-{live['version_name']}.apk"
             or not isinstance(live.get("sha256"), str)
             or not re.fullmatch(r"[a-f0-9]{64}", live["sha256"])):
         raise ValueError("无效的 Android 版本清单")
@@ -173,8 +173,10 @@ def latest_android(github):
     return rows, latest[0]["tagName"]
 
 
-def publish(root=ROOT, create=False, *, transfer=False):
-    github = GitHub(root)
+def publish(root=ROOT, create=False, *, github_release=False):
+    if create and not github_release:
+        raise ValueError("--create 仅可与 --github 一起使用")
+    github = GitHub(root) if github_release else None
     with (root / "dist" / ".publish.lock").open("a") as lock, tempfile.TemporaryDirectory() as tmp:
         fcntl.flock(lock, fcntl.LOCK_EX)
         directory = Path(tmp)
@@ -184,9 +186,10 @@ def publish(root=ROOT, create=False, *, transfer=False):
         manifest = directory / "latest.json"
         if manifest.stat().st_size > MAX_MANIFEST:
             raise ValueError("Android 清单超出大小限制")
-        if transfer:
-            from transfer_release import publish_if_configured
-            publish_if_configured(root, directory, release)
+        if github is None:
+            from transfer_release import publish_transfer
+            publish_transfer(root, directory, release)
+            return
         rows, latest = latest_android(github)
         check_initial(latest is not None, create)
         if latest:
@@ -212,10 +215,12 @@ def publish(root=ROOT, create=False, *, transfer=False):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--create", action="store_true", help="首次创建 Android 发布")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--github", action="store_true", help="仅发布到 GitHub Releases")
+    parser.add_argument("--create", action="store_true", help="首次创建 GitHub Android 发布")
+    args = parser.parse_args()
     try:
-        publish(create=parser.parse_args().create, transfer=True)
+        publish(create=args.create, github_release=args.github)
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         reason = str(error) if isinstance(error, ValueError) else type(error).__name__
         raise SystemExit(f"发布失败，{reason}") from None

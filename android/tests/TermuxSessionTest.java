@@ -1,4 +1,4 @@
-package dev.relay.ssh;
+package io.pico.android;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;

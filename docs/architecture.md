@@ -1,6 +1,6 @@
 # pico 架构与维护指南
 
-一个仓库维护两个独立客户端和一个可选的 Linux 用户服务。客户端直接使用 SSH。新建持久化会话时，SSH 在托管主机上运行 `relay-server` 客户端，后者通过当前用户的 Unix 套接字与常驻进程通信。普通连接只探测服务，安装入口才会写入程序和 systemd 单元。
+一个仓库维护两个独立客户端和一个可选的 Linux 用户服务。客户端直接使用 SSH。新建持久化会话时，SSH 在托管主机上运行 `pico-server` 客户端，后者通过当前用户的 Unix 套接字与常驻进程通信。普通连接只探测服务，安装入口才会写入程序和 systemd 单元。
 
 ## 在哪里改
 
@@ -9,7 +9,7 @@
 | 桌面窗口、标签、分屏、设置 | [desktop/src/app](../desktop/src/app/) | 桌面测试与实际窗口 |
 | 网格绘制、鼠标、输入法、VT | [desktop/src/terminal](../desktop/src/terminal/) 和 [C 桥](../desktop/native/vt.c) | 字符、图片和坐标单测 |
 | Linux PTY、OpenSSH、密钥环和发现 | [desktop/src/transport](../desktop/src/transport/) | 传输单测、回环 SSH |
-| 手机界面、连接、中文输入、文件传输 | [Android 源码](../android/src/main/java/dev/relay/ssh/) | [Android 主机测试](../android/README.md#主机测试) 与模拟器 |
+| 手机界面、连接、中文输入、文件传输 | [Android 源码](../android/src/main/java/io/pico/android/) | [Android 主机测试](../android/README.md#主机测试) 与模拟器 |
 | Android 原生接口和词典 | [JNI](../android/src/main/cpp/) 与 [原生依赖](../android/native/) | 重建对应 ABI，检查 APK |
 | 桌面本机服务与管理命令 | [Unix 客户端](../desktop/src/transport/local.rs)、[本地入口](../desktop/native/local_server.c)、[共享 PTY 主机](../server/src/host.inc) | [本机隔离回归](../desktop/tests/local_sessions.py) |
 | 常驻进程、快照、共享输入、认证 | [server/src](../server/src/) | [server/tests](../server/tests/) |
@@ -28,7 +28,7 @@ Android 是独立的 Gradle `:android` 模块。运行代码位于 `src/main`，
 
 1. 每台设备独立报告物理窗口能容纳的列数、行数和像素尺寸。托管端以最近输入者为准，在写入新输入前切换 PTY 尺寸。
 2. 新加入的设备用服务端网格显示快照和实时输出。预览缩放仅影响绘制与坐标换算。预览端不会自动回复终端查询，防止抢占输入权。
-3. 修改视口消息时，同时检查 [服务端协议](../server/README.md)、[共享解析](../shared/pico-core/src/viewport.rs)、[桌面适配](../desktop/src/transport/viewport.rs) 和 [Android 流解析](../android/src/main/java/dev/relay/ssh/RelayViewport.java)。覆盖消息被分在不同数据包、非法尺寸、同尺寸切换操作方和旧服务回退。
+3. 修改视口消息时，同时检查 [服务端协议](../server/README.md)、[共享解析](../shared/pico-core/src/viewport.rs)、[桌面适配](../desktop/src/transport/viewport.rs) 和 [Android 流解析](../android/src/main/java/io/pico/android/RelayViewport.java)。覆盖消息被分在不同数据包、非法尺寸、同尺寸切换操作方和旧服务回退。
 4. 一次性转交目标密码仅用于用户新建的持久化跳板会话。主机指纹验证和用户登录不依赖终端输出字符串。查找、预览或恢复时不应再次转交目标密码。
 
 ## 共享资源和发布
@@ -62,5 +62,7 @@ python3 -B tools/check-artifacts.py
 打开一个新的本地标签，在项目根目录运行 `python3 -B tools/bench-terminal.py`。脚本会清屏、产生约 24 MiB 回滚内容并读取终端响应。窗口至少保留 100 列、35 行，运行中请勿打字或改变大小。对比版本时使用相同的字体、缩放、行列和物理像素尺寸，交替运行。输出中的网格依次为行数、列数、总像素宽度与高度。
 
 吞吐量以 MiB/s 计，每批通过光标位置查询确认终端已处理输入。回显和整屏更新用同样的查询统计中位数和第 95 百分位耗时。画面测试按每秒 60 次发送 35 行输出。要测显示延迟，还需记录输入事件与合成器第一次显示变化的帧时间。
+
+macOS 上用单独的测试窗口运行原始模式 PTY，收到空格后立即切换固定区域的背景色。向测试进程定向发送按键，用同一个主机时钟记录发送、子进程读入和 ScreenCaptureKit 首个变色帧的 `displayTime`。按键间隔应大于最慢一次回显，并与刷新周期错开。比较普通本地标签和本地持久化标签时，保持窗口网格一致。这个测量包含合成器延迟，不包含实体键盘和屏幕面板的响应时间。
 
 绘制过程按行合批。字形缓存只保留字体编号、字形编号与基线，颜色、选区和光标每帧重新计算。组合字与彩色 Emoji 沿用 GPUI 完整排版。高吞吐量测试还应覆盖 PTY 输出队列已满时的输入与缩放，避免读写相互阻塞。

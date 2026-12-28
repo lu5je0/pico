@@ -53,7 +53,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *java_vm, void *reserved) {
     vm = java_vm;
     JNIEnv *env = NULL;
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
-    jclass local = (*env)->FindClass(env, "dev/relay/ssh/KittyGraphics");
+    jclass local = (*env)->FindClass(env, "io/pico/android/KittyGraphics");
     if (!local) return JNI_ERR;
     image_class = (*env)->NewGlobalRef(env, local);
     (*env)->DeleteLocalRef(env, local);
@@ -93,7 +93,7 @@ static jint step_animation(Vt *v) {
 
 #define IDATA(k) GHOSTTY_RENDER_STATE_IMAGE_DATA_##k
 #define GDATA(k) GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_##k
-JNIEXPORT jintArray JNICALL Java_dev_relay_ssh_KittyGraphics_placements(
+JNIEXPORT jintArray JNICALL Java_io_pico_android_KittyGraphics_placements(
         JNIEnv *env, jclass cls, jlong id) {
     (void)cls;
     Vt *v = acquire(id);
@@ -146,7 +146,7 @@ done:
 }
 
 // Copy directly into a software bitmap. Android Canvas expects premultiplied RGBA.
-JNIEXPORT jboolean JNICALL Java_dev_relay_ssh_KittyGraphics_upload(
+JNIEXPORT jboolean JNICALL Java_io_pico_android_KittyGraphics_upload(
         JNIEnv *env, jclass cls, jlong id, jint image_id, jobject bitmap) {
     (void)cls;
     Vt *v=acquire(id);

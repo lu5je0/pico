@@ -124,6 +124,6 @@ mod viewport;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use linux::Pty;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use ssh::discover;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use ssh::validate;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use ssh::{discover, stop_remote};

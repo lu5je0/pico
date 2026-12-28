@@ -5,12 +5,12 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "android/src/main/java/dev/relay/ssh/MiKeyClick.java"
+SOURCE = ROOT / "android/src/main/java/io/pico/android/MiKeyClick.java"
 
 STUBS = {
     "HapticPlayer.java": """
 package PROVIDER.os;
-import dev.relay.ssh.MiKeyClickTest;
+import io.pico.android.MiKeyClickTest;
 
 public class HapticPlayer {
     static {
@@ -29,7 +29,7 @@ public class HapticPlayer {
 """,
     "DynamicEffect.java": """
 package PROVIDER.os;
-import dev.relay.ssh.MiKeyClickTest;
+import io.pico.android.MiKeyClickTest;
 
 public class DynamicEffect {
     public record Pulse(float intensity, float sharpness) {}
@@ -51,7 +51,7 @@ public class DynamicEffect {
 }
 
 TEST = """
-package dev.relay.ssh;
+package io.pico.android;
 import java.util.StringJoiner;
 
 public class MiKeyClickTest {
@@ -107,7 +107,7 @@ def run(root):
                 path.append(root / provider)
                 props.append(f"-D{provider}={mode}")
         result = subprocess.run(["java", "-ea", *props, "-cp", os.pathsep.join(map(str, path)),
-                                 "dev.relay.ssh.MiKeyClickTest", manufacturer, brand, outcome, events],
+                                 "io.pico.android.MiKeyClickTest", manufacturer, brand, outcome, events],
                                 cwd=root, timeout=10, capture_output=True, text=True)
         if result.returncode or result.stdout or result.stderr:
             raise AssertionError(f"{manufacturer}/{brand} {miui=} {android=}: "

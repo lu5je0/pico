@@ -385,6 +385,18 @@ impl Settings {
             relay: policy,
         })
     }
+    pub fn matches_target(&self, p: &Profile, target: &Target) -> bool {
+        let Target::Ssh { host, jump, .. } = target else {
+            return false;
+        };
+        same_host(&p.address, host)
+            && match (self.via(p), jump) {
+                (None, None) => p.jump.is_none(),
+                (Some(g), Some(saved)) => same_host(&g.address, saved),
+                _ => false,
+            }
+    }
+
     pub fn handles(&self) -> Vec<Handle> {
         let path = state_path();
         let mut handles: Vec<Handle> = read_or(&path, "[]")
@@ -472,6 +484,10 @@ mod tests {
             panic!()
         };
         assert_eq!(jump.unwrap().host, "gw");
+        let old = config.target(&config.servers[1], Relay::Off).unwrap();
+        assert!(config.matches_target(&config.servers[1], &old));
+        config.servers[0].address.host = "another".into();
+        assert!(!config.matches_target(&config.servers[1], &old));
         config.servers.push(server("bad", Some("app")));
         assert!(config.check().is_err());
     }

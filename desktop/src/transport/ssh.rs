@@ -21,7 +21,7 @@ use std::{
 
 #[path = "discovery.rs"]
 mod discovery;
-pub use discovery::discover;
+pub use discovery::{discover, stop_remote};
 
 // Finder launches apps outside the user's login shell. Use the same system
 // OpenSSH for the master, gateway proxy and mux channels on macOS.
@@ -40,18 +40,18 @@ const INSTALL: &str = include_str!(concat!(
 ));
 const UNIT: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../server/assets/relay/relay-ssh.service"
+    "/../server/assets/relay/pico-server.service"
 ));
 const X86: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../server/assets/relay/relay-server-x86_64"
+    "/../server/assets/relay/pico-server-x86_64"
 ));
 const ARM: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../server/assets/relay/relay-server-aarch64"
+    "/../server/assets/relay/pico-server-aarch64"
 ));
 const ENDED: &str = "远端会话已结束";
-const LIST: &str = r#"exec "$HOME/.local/bin/relay-server" list --json"#;
+const LIST: &str = r#"PICO_ORIGINS=1 exec "$HOME/.local/bin/pico-server" list --json"#;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Capability {
@@ -59,6 +59,15 @@ enum Capability {
     Legacy,
     Shared,
     Viewport,
+}
+
+// Only new sessions receive a creator label. Do not disclose the hostname.
+fn device_hex() -> String {
+    "桌面端"
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 impl Capability {
@@ -69,7 +78,7 @@ impl Capability {
             "RELAY_LEGACY" if !install => Self::Legacy,
             "RELAY_DIRECT" if !install && !via => Self::Legacy,
             "RELAY_SHARED" | "RELAY_LEGACY" | "RELAY_DIRECT" | "RELAY_INSTALL" => Self::Absent,
-            _ => bail!("无法确认 Relay Server 状态"),
+            _ => bail!("无法确认 pico-server 状态"),
         })
     }
 
@@ -83,7 +92,14 @@ impl Capability {
         } else {
             ""
         };
-        format!(r#"{prefix}exec "$HOME/.local/bin/relay-server" {args}"#)
+        let mut command = prefix.to_owned();
+        if self == Self::Viewport && (args.starts_with("attach ") || args.starts_with("jump ")) {
+            let label = device_hex();
+            if !label.is_empty() {
+                command.push_str(&format!("PICO_ORIGIN={label} "));
+            }
+        }
+        format!(r#"{command}exec "$HOME/.local/bin/pico-server" {args}"#)
     }
 }
 
@@ -181,6 +197,7 @@ fn proxy(cmd: &mut Command, gateway: Option<&Control>) {
 }
 
 struct Control {
+    legacy_path: std::cell::Cell<bool>,
     dir: PathBuf,
     socket: PathBuf,
 }
@@ -190,6 +207,7 @@ impl Control {
         let dir = PathBuf::from(format!("/tmp/pico-{}", session_id()));
         DirBuilder::new().mode(0o700).create(&dir)?;
         Ok(Self {
+            legacy_path: std::cell::Cell::new(false),
             socket: dir.join("control"),
             dir,
         })
@@ -298,7 +316,7 @@ impl Control {
         shared: bool,
     ) -> Result<()> {
         if shared {
-            let command = format!(r#"exec "$HOME/.local/bin/relay-server" prepare-jump {route}"#);
+            let command = format!(r#"exec "$HOME/.local/bin/pico-server" prepare-jump {route}"#);
             let prepared = credentials::jump_password(worker, target)
                 .and_then(|password| self.request(worker, &command, &password.0));
             if prepared.is_ok_and(|reply| reply.is_empty()) {
@@ -328,7 +346,14 @@ impl Control {
             "pawssh",
         ]);
         if let Some(command) = command {
-            cmd.arg(command);
+            if self.legacy_path.get() {
+                cmd.arg(command.replace(
+                    "$HOME/.local/bin/pico-server",
+                    "$HOME/.local/bin/relay-server",
+                ));
+            } else {
+                cmd.arg(command);
+            }
         }
         cmd
     }
@@ -351,13 +376,18 @@ impl Control {
         let program = match platform.as_str() {
             "Linux x86_64" | "Linux amd64" => X86,
             "Linux aarch64" | "Linux arm64" => ARM,
-            _ => bail!("Relay Server 需要 Linux x86_64 或 aarch64"),
+            _ => bail!("pico-server 需要 Linux x86_64 或 aarch64"),
         };
         let probe = PROBE.replace(
             "__RELAY_SHA256__",
             &format!("{:x}", Sha256::digest(program)),
         );
-        Ok((program, exec("sh -s", probe.as_bytes())?))
+        let status = exec("sh -s", probe.as_bytes())?;
+        self.legacy_path.set(status.starts_with("OLD_"));
+        Ok((
+            program,
+            status.strip_prefix("OLD_").unwrap_or(&status).to_owned(),
+        ))
     }
 
     fn ready(&self, worker: &Worker, relay: &Relay, via: bool) -> Result<Capability> {
@@ -369,7 +399,7 @@ impl Control {
             return Ok(current);
         }
         worker.emit(Event::Data(
-            "\r\n正在安装 Relay Server…\r\n".as_bytes().to_vec(),
+            "\r\n正在安装 pico-server…\r\n".as_bytes().to_vec(),
         ))?;
         // Only the explicitly confirmed Install variant reaches this branch.
         let script = INSTALL
@@ -377,12 +407,15 @@ impl Control {
             .replace("__RELAY_UNIT_B64__", &STANDARD.encode(UNIT));
         let result = self.request(worker, "sh -s", script.as_bytes())?;
         match result.lines().last() {
-            Some("RELAY_READY") => Ok(Capability::Viewport),
+            Some("RELAY_READY") => {
+                self.legacy_path.set(false);
+                Ok(Capability::Viewport)
+            }
             Some("RELAY_PENDING") => {
-                worker.emit(Event::Data("\r\n文件已更新，现有持久会话已保留。结束全部持久会话后，请再次安装以启用新版。\r\n本次使用普通 SSH。\r\n".as_bytes().to_vec()))?;
+                worker.emit(Event::Data("\r\n升级待完成，现有持久会话已保留。结束全部持久会话后，请再次安装以启用新版。\r\n本次使用普通 SSH。\r\n".as_bytes().to_vec()))?;
                 Ok(Capability::Absent)
             }
-            _ => bail!("Relay Server 安装未完成"),
+            _ => bail!("pico-server 安装未完成"),
         }
     }
 }
@@ -486,7 +519,7 @@ impl Worker {
                 );
             }
         }
-        let command = r#"exec "$HOME/.local/bin/relay-server""#;
+        let command = r#"exec "$HOME/.local/bin/pico-server""#;
         let (id, args) = match relay {
             Relay::End(id) => {
                 control.request(self, &format!("{command} end {id}"), &[])?;
@@ -518,6 +551,33 @@ impl Worker {
 mod tests {
     use super::*;
     #[test]
+    fn probe_selects_binary_per_ssh_control() {
+        let control = Control::new().unwrap();
+        for (status, binary) in [
+            ("OLD_RELAY_READY", "relay-server"),
+            ("RELAY_READY", "pico-server"),
+        ] {
+            let (_, state) = control
+                .probe(|cmd, _| {
+                    Ok(if cmd == "uname -sm" {
+                        "Linux x86_64"
+                    } else {
+                        status
+                    }
+                    .to_string())
+                })
+                .unwrap();
+            assert_eq!(state, "RELAY_READY");
+            let attach = Capability::Viewport.interactive_command("attach example");
+            for command in [LIST, &attach] {
+                let ssh = control.channel(false, Some(command));
+                let remote = ssh.get_args().last().unwrap().to_str().unwrap();
+                assert_eq!(remote, command.replace("pico-server", binary));
+            }
+        }
+    }
+
+    #[test]
     fn viewport_is_only_enabled_for_new_interactive_channels() {
         let previous = Capability::probe("RELAY_SHARED", false, true).unwrap();
         assert_eq!(previous, Capability::Shared);
@@ -530,14 +590,22 @@ mod tests {
         assert!(current.shared());
         for verb in ["attach", "resume", "jump"] {
             let args = format!("{verb} {}", session_id());
-            let old = format!(r#"exec "$HOME/.local/bin/relay-server" {args}"#);
+            let old = format!(r#"exec "$HOME/.local/bin/pico-server" {args}"#);
             assert_eq!(previous.interactive_command(&args), old);
+            let label = device_hex();
+            let field = if verb == "resume" || label.is_empty() {
+                String::new()
+            } else {
+                format!("PICO_ORIGIN={label} ")
+            };
+            assert_eq!(label, "e6a18ce99da2e7abaf");
+            assert!(label.bytes().all(|b| b.is_ascii_hexdigit()) && label.len() <= 128);
             assert_eq!(
                 current.interactive_command(&args),
-                format!("PAWSSH_VIEWPORT=1 {old}")
+                format!("PAWSSH_VIEWPORT=1 {field}{old}")
             );
         }
-        assert!(LIST.starts_with("exec "));
+        assert!(LIST.starts_with("PICO_ORIGINS=1 exec "));
     }
     #[test]
     fn only_new_persistent_jumps_use_the_saved_target_password() {

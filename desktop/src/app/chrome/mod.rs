@@ -135,7 +135,7 @@ impl Render for Desktop {
         let viewport = w.viewport_size();
         let tiled = sizing::tiled(w);
         let floating = !cfg!(target_os = "macos") && !tiled && self.settings.border;
-        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let wayland = sizing::wayland();
         let inset = if floating && wayland {
             SHADOW_MARGIN
         } else {
@@ -149,11 +149,24 @@ impl Render for Desktop {
             .then(|| sizing::Steps::new(self.pt, &self.settings, w.scale_factor(), stroke));
         #[cfg(target_os = "macos")]
         mac::style(w, steps.map(|s| s.step()));
-        let sz = if inset > 0. && self.resized {
-            steps.map_or(viewport, |s| s.nearest(viewport, inset))
-        } else {
-            viewport
-        };
+        // Wayland applies the grid to actual configure events. Painting at
+        // a different size would desynchronize the frame and resize grips.
+        let grid = steps
+            .filter(|_| wayland && !tiled)
+            .map(|step| (step, inset));
+        if self.resize_grid != grid {
+            self.resize_grid = grid;
+            // Initial size, scale, safe area and zoom can change without
+            // an interactive configure. Align the first settled frame too.
+            if grid.is_some() {
+                self.schedule_resize(w, cx);
+            }
+            w.set_resize_constraint(grid.map(|(step, inset)| {
+                Box::new(move |size| step.nearest(size, inset))
+                    as Box<dyn Fn(Size<Pixels>) -> Size<Pixels>>
+            }));
+        }
+        let sz = viewport;
         let width = (f32::from(sz.width) - 2. * (inset + stroke)).max(100.);
         let height = (f32::from(sz.height) - 2. * (inset + stroke) - BAR_HEIGHT).max(1.);
         let safe = self.settings.safe_area;

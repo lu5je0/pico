@@ -86,8 +86,8 @@ class PublishTest(unittest.TestCase):
         self.dist = self.root / "dist"
         self.dist.mkdir()
         self.data = b"signed APK fixture"
-        self.release = dict(package_name="dev.relay.ssh", version_code=3, version_name="0.1.2",
-                            filename="RelaySSH-0.1.2.apk", size=len(self.data),
+        self.release = dict(package_name="io.pico.android", version_code=3, version_name="0.1.2",
+                            filename="pico-0.1.2.apk", size=len(self.data),
                             sha256=hashlib.sha256(self.data).hexdigest(), notes="检查更新")
         (self.dist / "other.apk").touch()
         self.stage()
@@ -102,7 +102,7 @@ class PublishTest(unittest.TestCase):
         (self.dist / self.release["filename"]).write_bytes(self.data)
 
     def test_publish_immutable_versions_and_verify_again(self):
-        publish.publish(self.root, create=True)
+        publish.publish(self.root, github_release=True, create=True)
         tag = "android-v0.1.2"
         self.assertEqual(set(self.git.files[tag]), {"latest.json", self.release["filename"]})
         self.assertEqual(self.git.files[tag][self.release["filename"]], self.data)
@@ -111,11 +111,11 @@ class PublishTest(unittest.TestCase):
             ("upload", self.release["filename"]), ("read", self.release["filename"]),
             ("upload", "latest.json"), ("read", "latest.json"), ("edit", tag)])
         self.git.actions.clear()
-        publish.publish(self.root)
+        publish.publish(self.root, github_release=True)
         self.assertTrue(all(action == "read" for action, name in self.git.actions))
-        self.release.update(version_code=4, version_name="0.1.3", filename="RelaySSH-0.1.3.apk")
+        self.release.update(version_code=4, version_name="0.1.3", filename="pico-0.1.3.apk")
         self.stage()
-        publish.publish(self.root)
+        publish.publish(self.root, github_release=True)
         self.assertFalse(self.git.rows[tag]["isLatest"])
         self.assertTrue(self.git.rows["android-v0.1.3"]["isLatest"])
         self.assertEqual(len(self.git.files), 2)
@@ -125,37 +125,37 @@ class PublishTest(unittest.TestCase):
                      "https://example.test/team/pico", "--help/pico", "user/pico?query"):
             self.config.write_text(repo)
             with self.subTest(repo=repo), self.assertRaises(ValueError):
-                publish.publish(self.root, create=True)
+                publish.publish(self.root, github_release=True, create=True)
         self.run.assert_not_called()
 
     def test_bad_local_manifest_apk_or_signature_stops_before_network(self):
         (self.dist / "latest.json").write_bytes(b"{}")
         with self.assertRaises(ValueError):
-            publish.publish(self.root, create=True)
+            publish.publish(self.root, github_release=True, create=True)
         self.stage()
         (self.dist / self.release["filename"]).write_bytes(b"!" * len(self.data))
         with self.assertRaises(ValueError):
-            publish.publish(self.root, create=True)
+            publish.publish(self.root, github_release=True, create=True)
         self.stage()
         self.git.signer_error = True
         with self.assertRaises(subprocess.CalledProcessError):
-            publish.publish(self.root, create=True)
+            publish.publish(self.root, github_release=True, create=True)
         self.assertEqual(self.run.call_count, 1)
 
     def test_no_implicit_creation_on_cli_error_or_missing_manifest(self):
         with self.assertRaises(ValueError):
-            publish.publish(self.root)
+            publish.publish(self.root, github_release=True)
         self.git.fail = "list"
         with self.assertRaises(subprocess.CalledProcessError):
-            publish.publish(self.root, create=True)
+            publish.publish(self.root, github_release=True, create=True)
         self.assertFalse(self.git.actions)
         self.git.fail = None
-        publish.publish(self.root, create=True)
+        publish.publish(self.root, github_release=True, create=True)
         self.git.actions.clear()
         self.git.files["android-v0.1.2"].pop("latest.json")
         for create in (False, True):
             with self.assertRaises(ValueError):
-                publish.publish(self.root, create=create)
+                publish.publish(self.root, github_release=True, create=create)
         self.assertFalse(self.git.actions)
 
     def test_remote_rollback_and_replacement_are_rejected(self):
@@ -167,11 +167,11 @@ class PublishTest(unittest.TestCase):
     def test_failed_readback_leaves_retryable_draft(self):
         self.git.corrupt = self.release["filename"]
         with self.assertRaises(ValueError):
-            publish.publish(self.root, create=True)
+            publish.publish(self.root, github_release=True, create=True)
         self.assertTrue(self.git.rows["android-v0.1.2"]["isDraft"])
         self.assertNotIn("latest.json", self.git.files["android-v0.1.2"])
         self.git.corrupt = None
-        publish.publish(self.root, create=True)
+        publish.publish(self.root, github_release=True, create=True)
         self.assertEqual(self.git.actions.count(("upload", self.release["filename"])), 1)
 
 

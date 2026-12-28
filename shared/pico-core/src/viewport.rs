@@ -1,4 +1,4 @@
-//! Opt-in Relay Server 1.3.1+ viewport records. Scan borrowed bytes without
+//! Opt-in pico-server 1.3.1+ viewport records. Scan borrowed bytes without
 //! buffering unrelated OSCs, ANSI, Kitty images or partial UTF-8 characters.
 const PREFIX: &[u8] = b"\x1b]777;PawSSH;size;";
 pub const MAX_PENDING: usize = PREFIX.len() + b"512;512;1".len();

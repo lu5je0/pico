@@ -111,6 +111,8 @@ pub struct WaylandWindowState {
     hovered: bool,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
+    interactive_resize: bool,
+    resize_constraint: Option<Box<dyn Fn(Size<Pixels>) -> Size<Pixels>>>,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -181,6 +183,8 @@ impl WaylandWindowState {
             window_bounds: options.bounds,
             in_progress_configure: None,
             resize_throttle: false,
+            interactive_resize: false,
+            resize_constraint: None,
             client,
             appearance,
             handle,
@@ -393,12 +397,20 @@ impl WaylandWindowStatePtr {
                     } else if configure.resizing {
                         state.resize_throttle = true;
                     }
+                    let resizing = configure.resizing || state.interactive_resize;
+                    state.interactive_resize = configure.resizing;
                     if !configure.fullscreen && !configure.maximized {
                         configure.size = if got_unmaximized {
                             Some(state.window_bounds.size)
                         } else {
                             compute_outer_size(state.inset(), configure.size, state.tiling)
                         };
+                        let tiles = state.tiling;
+                        if resizing && !(tiles.top || tiles.bottom || tiles.left || tiles.right) {
+                            if let Some(constrain) = &state.resize_constraint {
+                                configure.size = configure.size.map(constrain);
+                            }
+                        }
                         if let Some(size) = configure.size {
                             state.window_bounds = Bounds {
                                 origin: Point::default(),
@@ -415,20 +427,7 @@ impl WaylandWindowStatePtr {
             let mut state = self.state.borrow_mut();
             state.xdg_surface.ack_configure(serial);
 
-            let window_geometry = inset_by_tiling(
-                state.bounds.map_origin(|_| px(0.0)),
-                state.inset(),
-                state.tiling,
-            )
-            .map(|v| v.0 as i32)
-            .map_size(|v| if v <= 0 { 1 } else { v });
-
-            state.xdg_surface.set_window_geometry(
-                window_geometry.origin.x,
-                window_geometry.origin.y,
-                window_geometry.size.width,
-                window_geometry.size.height,
-            );
+            set_geometry(&state);
 
             let request_frame_callback = !state.acknowledged_first_configure;
             if request_frame_callback {
@@ -838,22 +837,37 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().bounds.size
     }
 
+    fn set_resize_constraint(
+        &mut self,
+        constraint: Option<Box<dyn Fn(Size<Pixels>) -> Size<Pixels>>>,
+    ) {
+        self.borrow_mut().resize_constraint = constraint;
+    }
+
     fn resize(&mut self, size: Size<Pixels>) {
-        let state = self.borrow();
         let state_ptr = self.0.clone();
-        let dp_size = size.to_device_pixels(self.scale_factor());
-
-        state.xdg_surface.set_window_geometry(
-            state.bounds.origin.x.0 as i32,
-            state.bounds.origin.y.0 as i32,
-            dp_size.width.0,
-            dp_size.height.0,
-        );
-
-        state
+        self.borrow()
             .globals
             .executor
-            .spawn(async move { state_ptr.resize(size) })
+            .spawn(async move {
+                {
+                    let mut state = state_ptr.state.borrow_mut();
+                    let t = state.tiling;
+                    if state.maximized
+                        || state.fullscreen
+                        || t.top
+                        || t.bottom
+                        || t.left
+                        || t.right
+                        || state.interactive_resize
+                    {
+                        return;
+                    }
+                    state.window_bounds.size = size;
+                }
+                state_ptr.resize(size);
+                set_geometry(&state_ptr.state.borrow());
+            })
             .detach();
     }
 
@@ -1099,6 +1113,23 @@ impl PlatformWindow for WaylandWindow {
     }
 }
 
+// xdg_surface geometry is in logical surface coordinates, excluding shadows.
+fn set_geometry(state: &WaylandWindowState) {
+    let window_geometry = inset_by_tiling(
+        state.bounds.map_origin(|_| px(0.0)),
+        state.inset(),
+        state.tiling,
+    )
+    .map(|v| v.0 as i32)
+    .map_size(|v| if v <= 0 { 1 } else { v });
+
+    state.xdg_surface.set_window_geometry(
+        window_geometry.origin.x,
+        window_geometry.origin.y,
+        window_geometry.size.width,
+        window_geometry.size.height,
+    );
+}
 fn update_window(mut state: RefMut<WaylandWindowState>) {
     let opaque = !state.is_transparent();
 

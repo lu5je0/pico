@@ -35,6 +35,13 @@ pico --local-server stop --all
 
 ## 手机和电脑共用会话
 
+在线编辑主机或跳板机只影响后续连接。当前标签保留原来的连接。重新连接时，客户端核对目标和跳板机，地址变化后不会把旧会话 ID 交给新主机。
+
+新建持久 SSH 会话时，发起设备统一记为「桌面端」。服务 1.3.6 起会记住发起设备，之后加入或恢复不改变该名称。所有能查看此账号会话的设备都能看到该信息。设备名仅用于展示。
+
+结束远端会话时，桌面端在后台通过已有登录凭据检查托管服务上的目标，确认后再结束，不打开临时标签页。后台无法登录时，可选择「仅移除本机记录」，以后查询成功时仍会列出活动会话。
+
+
 两端分别保存相同的服务器和跳板关系。安装 1.3.3 服务后，启动客户端会自动查询已开启持久化的服务器。后台只使用已知指纹、可用密钥或已解锁的已存密码，最多同时查询两台。看不到列表时先手动连接核对身份。凭据和配置各自保存在本机。
 
 - 桌面点左上角的菜单按钮 → 恢复会话，手机点[顶部的恢复按钮](../docs/screenshots/recovery.png)。选中同一会话即可接入，绿色圆点表示已有持久会话。桌面按本机保存的目标筛选。Android 0.1.11 起也可从「其他跳板会话」加入未配置相同目标地址的既有会话。
@@ -87,7 +94,7 @@ safe_area 0 0 0 0
 step_resize yes
 ```
 
-这个文件优先于同目录的 `settings.json`。在外观菜单里修改本机覆盖项时只回写本机的值。共享 dotfiles 时请忽略 `local.conf`。未指定字号时，Linux 默认 12.5 pt，macOS 默认 14 pt。
+这个文件优先于同目录的 `settings.json`。在外观菜单里修改本机覆盖项时只回写本机的值。Wayland 浮动窗口拖动时按终端网格调整，松手后再校正尺寸。最大化、平铺和全屏遵循桌面分配的空间。共享 dotfiles 时请忽略 `local.conf`。未指定字号时，Linux 默认 12.5 pt，macOS 默认 14 pt。
 
 把文件或文件夹拖到指定分屏，会按顺序粘贴带 Shell 转义的本机绝对路径。不会读取文件内容、上传文件或自动发送回车。SSH 终端收到的仍是本机路径。含换行或控制字符的文件名会使整次拖放取消。
 
@@ -100,6 +107,8 @@ step_resize yes
 ## 构建
 
 macOS 需要 Rust 和 Xcode Command Line Tools。`bash desktop/build.sh` 会下载并校验与仓库版本一致的 libghostty-vt XCFramework。在 Apple Silicon Mac 上运行 `bash desktop/package.sh`，解开 `dist/pico-macos-aarch64.zip` 即得到独立的 `pico.app`，可拖进「应用程序」。该应用使用本地签名，未经 Apple 公证。
+
+macOS 默认在收到按键回显后立即提交 Metal 画面。若外接显示器出现撕裂，可在完全退出应用后运行 `PICO_METAL_VSYNC=1 ~/Applications/pico.app/Contents/MacOS/pico` 恢复图层垂直同步。
 
 [Desktop packages](../.github/workflows/desktop.yml) 在推送 master 或手动触发时生成上述 macOS 应用与 `pico-linux-x86_64.tar.gz`，各含一份 SHA-256 校验文件，保留 30 天。Linux 用户解压后可在目录内运行 `./install.sh`。工作流不发布公开 Release。
 

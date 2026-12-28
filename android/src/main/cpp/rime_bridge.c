@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <rime_api.h>
 
-#define JNI(name) Java_dev_relay_ssh_RimeEngine_##name
+#define JNI(name) Java_io_pico_android_RimeEngine_##name
 enum { MAX_CANDIDATES = 40, FIELDS = 4 };
 
 static RimeApi* api;
@@ -39,7 +39,7 @@ static void initialize_engine(RimeApi* engine, int first) {
     RIME_STRUCT(RimeTraits, traits);
     traits.shared_data_dir = shared;
     traits.user_data_dir = user;
-    traits.distribution_name = "Relay SSH";
+    traits.distribution_name = "pico";
     traits.distribution_code_name = "relay";
     traits.app_name = "rime.relay";
     traits.log_dir = "";

@@ -1,4 +1,4 @@
-package dev.relay.ssh;
+package io.pico.android;
 
 import java.io.IOException;
 import java.net.URI;
@@ -6,7 +6,7 @@ import java.net.URI;
 /** Host-only URI tests. No Android runtime, credentials or network required. */
 public final class UpdateFeedTest {
     private static final String ROOT = "https://files.example:2345";
-    private static final String APK = "RelaySSH-1.2.3.apk";
+    private static final String APK = "pico-1.2.3.apk";
     private static final String MODEL = "wanxiang-lts-zh-hans-42.gram";
 
     private interface Request { void run() throws IOException; }

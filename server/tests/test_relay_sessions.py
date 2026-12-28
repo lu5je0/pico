@@ -1,4 +1,4 @@
-"""Run the native Relay SSH helper in a private temporary runtime and real PTYs."""
+"""Run the native pico helper in a private temporary runtime and real PTYs."""
 import asyncio
 import base64
 import fcntl
@@ -24,7 +24,7 @@ import unittest
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVER = ROOT/'assets/relay'/('relay-server-' + platform.machine())
+SERVER = ROOT/'assets/relay'/('pico-server-' + platform.machine())
 SESSION = '0123456789abcdef' * 2
 
 
@@ -115,7 +115,7 @@ class RelayTests(unittest.TestCase):
         self.p.wait(timeout=4)
 
     def test_host_isolation(self):
-        self.assertEqual(self.command('version').stdout, b'relay-server 1.3.3\n')
+        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.7\n')
         help_text=self.command('--help')
         self.assertEqual(help_text.returncode,0)
         for token in (b'list',b'--json',b'stop --all',b'resume',b'jump ID HOST PORT USER'):
@@ -134,6 +134,7 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.sock.parent.stat().st_mode),0o700)
         self.assertEqual(stat.S_IMODE(self.sock.stat().st_mode),0o600)
         self.assertEqual(self.command('frames-status').returncode,0)
+        self.assertEqual(self.command('utf8-status').returncode,0)
         self.assertTrue(stat.S_ISSOCK(self.sock.stat().st_mode))
         self.assertNotEqual(self.command('serve').returncode, 0)
         with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as idle:
@@ -597,6 +598,41 @@ while os.read(0,1):
             packets.append(b'\x1b_G'+args+b'm='+more+b';'+data[i:i+4096]+b'\x1b\\')
         return packets
 
+    def test_jump_resume_after_long_utf8_row_still_delivers_echo(self):
+        # Full-screen programs move the cursor for many frames without LF.
+        # The last byte of 话 is 0x9d (OSC when misread as an 8-bit control).
+        prefix = b'\x1b[?1049h' + b'\x1b[Habcdefgh' * 540 + '话'.encode()
+        echo = b'\x1b[7;3Habc'
+        primary = self.image_jump([prefix, echo])
+        os.write(primary.master, b'x')
+        self.assertEqual(primary.until(prefix), prefix)
+        joining = Terminal(self.env, op='resume')
+        try:
+            joining.until(b'\x1b[?25h')
+            os.write(joining.master, b'y')
+            self.assertIn(echo, primary.until(echo))
+            self.assertEqual(joining.until(echo, timeout=1), echo)
+        finally:
+            joining.detach()
+
+    def test_jump_resume_inside_utf8_after_overflow_skips_only_the_suffix(self):
+        glyph = '话'.encode()
+        first = b'x' * 4096 + glyph[:2]
+        primary = self.image_jump([first, glyph[2:] + b'ALIVE'])
+        os.write(primary.master, b'x')
+        self.assertEqual(primary.until(first), first)
+        joining = Terminal(self.env, op='resume')
+        try:
+            joining.until(b'\x1b[?25h')
+            os.write(joining.master, b'y')
+            # The joiner took ownership. Notify the original viewer only
+            # after the last continuation byte has completed the glyph.
+            self.assertEqual(primary.until(b'ALIVE'),
+                             glyph[2:] + b'\x1b]777;PawSSH;size;80;24;0\x07ALIVE')
+            self.assertEqual(joining.until(b'ALIVE'), b'ALIVE')
+        finally:
+            joining.detach()
+
     def test_jump_apc_resume_does_not_expose_an_unframed_suffix(self):
         frame=self.png_packets()[0]
         splits=[1,2,4095,len(frame)-1]  # ESC | _G, ESC_ | G, payload, ESC | backslash
@@ -770,9 +806,24 @@ while input()!='exit':
                 with conn:
                     self.assertTrue(conn.recv(1024).startswith(b'J'+SESSION.encode()))
                     conn.sendall(b'E')
-                    self.assertIn(b'restart relay-ssh.service',term.until(b'restart relay-ssh.service'))
+                    self.assertIn(b'restart pico-server.service',term.until(b'restart pico-server.service'))
                     self.assertEqual(term.p.wait(timeout=2),1)
             finally:term.detach()
+
+    def test_origin_is_creation_only_and_opt_in(self):
+        self.start()
+        origin="测试手机".encode().hex()
+        env=dict(self.env, PAWSSH_VIEWPORT='1', PICO_ORIGIN=origin)
+        one=Terminal(env)
+        self.addCleanup(one.detach)
+        one.until(b'READY> ')
+        two=Terminal(dict(env,PICO_ORIGIN='616263'),op='resume')
+        self.addCleanup(two.detach)
+        wait_for(lambda: self.metadata()[SESSION]['clients']==2)
+        self.assertNotIn('origin_hex',self.metadata()[SESSION])
+        self.env['PICO_ORIGINS']='1'
+        data=json.loads(self.command('list','--json').stdout)
+        self.assertEqual(data['sessions'][0]['origin_hex'],origin)
 
     def test_stop_and_list(self):
         self.start()

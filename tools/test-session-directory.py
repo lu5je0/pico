@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "android/src/main/java/dev/relay/ssh"
+SOURCE = ROOT / "android/src/main/java/io/pico/android"
 
 STUBS = {
     "Context.java": """
@@ -15,7 +15,7 @@ public class Context {
     public java.io.InputStream open(String path) {
         String text=switch(path){
             case "relay/probe.sh" -> "probe __RELAY_SHA256__";
-            case "relay/relay-server-x86_64" -> "test binary";
+            case "relay/pico-server-x86_64" -> "test binary";
             default -> throw new AssertionError("Unexpected asset "+path);
         };
         return new java.io.ByteArrayInputStream(text.getBytes());
@@ -59,7 +59,7 @@ public class JSONObject {
 }
 """,
     "SessionDirectoryTest.java": """
-package dev.relay.ssh;
+package io.pico.android;
 import android.app.Activity;
 import android.os.SystemClock;
 import org.json.JSONObject;
@@ -78,7 +78,7 @@ class RelaySessions {
     }
 }
 class Ssh {
-    interface Remote {String exec(String command,byte[] data) throws Exception;}
+    interface Remote {default void legacyPath(boolean old){} String exec(String command,byte[] data) throws Exception;}
     interface PinCheck {boolean accept(String host,int port,byte[] fingerprint);}
     interface Inspection<T> {T read(Remote channel) throws Exception;}
     static class Host {}
@@ -154,5 +154,5 @@ if __name__ == "__main__":
         subprocess.run(["javac", "--release", "17", "-encoding", "UTF-8", "-d", temp,
                         SOURCE / "SessionDirectory.java", SOURCE / "RelayInstaller.java",
                         *STUBS], cwd=temp, check=True)
-        subprocess.run(["java", "-ea", "-cp", temp, "dev.relay.ssh.SessionDirectoryTest"],
+        subprocess.run(["java", "-ea", "-cp", temp, "io.pico.android.SessionDirectoryTest"],
                        cwd=temp, timeout=10, check=True)

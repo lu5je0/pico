@@ -39,11 +39,12 @@ class TransferTest(unittest.TestCase):
         raw = b"test model"
         info = dict(version_code=1, version_name="lts", size=len(raw), sha256=sha256(raw).hexdigest())
         info["signature"] = b64encode(sha256(publish_model.canonical(info)).digest()).decode()
-        old = dict(fixture.release, version_code=2, version_name="0.1.1", filename="RelaySSH-0.1.1.apk")
+        old = dict(fixture.release, version_code=2, version_name="0.1.1", filename="pico-0.1.1.apk")
         self.files = {self.gram: raw, "NOTICE-1.txt": b"Notice", "model.json": encoded(info)}
         for name, data in self.files.items():
             (self.model / name).write_bytes(data)
         self.files.update({"latest.json": encoded(old), old["filename"]: fixture.data})
+        self.enterContext(patch.object(transfer, "EXPORT_MANIFEST_SHA256", sha256(self.files["latest.json"]).hexdigest()))
         self.previous = self.files.copy()
         self.updates = []
         self.reads = []
@@ -86,7 +87,7 @@ class TransferTest(unittest.TestCase):
                 lines.extend(f"            下载 {self.url}{name}" for name in self.files)
                 return subprocess.CompletedProcess(args, 0, stdout="\n".join(lines).encode())
             self.assertEqual(args[1:4], ["--yes", "--update", self.bundle])
-            self.assertEqual(len(args[4:]), 5)
+            self.assertIn(len(args[4:]), (5, 7))
             self.assertFalse(self.fixture.git.actions)
             for path in args[4:]:
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
@@ -103,19 +104,19 @@ class TransferTest(unittest.TestCase):
             digest = b"a" if self.bad_cert and args[-1].name.endswith("0.1.1.apk") else b"b"
             return subprocess.CompletedProcess(args, 0, stdout=b"Signer #1 certificate SHA-256 digest: " + digest * 64)
         if args[1:3] == ["dump", "badging"]:
-            previous = json.loads(self.files["latest.json"])
+            previous = json.loads(self.files.get("pico.json", self.files["latest.json"]))
             code = 5 if self.bad_version else previous["version_code"]
-            text = f"package: name='dev.relay.ssh' versionCode='{code}' versionName='{previous['version_name']}'"
+            text = f"package: name='io.pico.android' versionCode='{code}' versionName='{previous['version_name']}'"
             return subprocess.CompletedProcess(args, 0, stdout=text)
         if any(str(a).endswith("SignModel.java") for a in args):
             ok = args[-1] == b64encode(sha256(kwargs["input"]).digest()).decode()
             return subprocess.CompletedProcess(args, 0 if ok else 1)
-        if args[0] == "gh" and self.cfg.exists():
-            self.assertEqual(set(self.reads), set(self.files))
+        if args[0] == "gh":
+            self.fail("transfer must never run gh")
         return self.fixture.git.run(args, **kwargs)
 
-    def publish(self, create=True):
-        publish.publish(self.fixture.root, create=create, transfer=True)
+    def publish(self):
+        publish.publish(self.fixture.root)
 
     def rejected(self):
         with self.assertRaises(transfer.MirrorError) as failure:
@@ -124,22 +125,37 @@ class TransferTest(unittest.TestCase):
         self.assertNotIn(self.bundle, str(failure.exception))
         self.assertFalse(self.fixture.git.actions)
 
-    def test_mirror_is_first_exact_and_idempotent(self):
+    def test_default_is_transfer_only_exact_and_idempotent(self):
         self.publish()
         self.assertEqual(len(self.updates), 1)
-        self.assertEqual(set(self.files), {"latest.json", "RelaySSH-0.1.2.apk",
+        self.assertEqual(set(self.files), {"latest.json", "pico-0.1.1.apk", "pico.json", "pico-0.1.2.apk",
                                            "model.json", self.gram, "NOTICE-1.txt"})
-        self.assertEqual(self.files[self.gram], self.previous[self.gram])
-        self.assertEqual(set(self.fixture.git.files["android-v0.1.2"]), {"latest.json", "RelaySSH-0.1.2.apk"})
+        for name in self.previous:
+            self.assertEqual(self.files[name], self.previous[name])
+        self.assertFalse(self.fixture.git.actions)
+        self.assertEqual(set(self.reads), set(self.files))
         self.reads.clear()
-        self.publish(False)
+        self.publish()
         self.assertEqual(len(self.updates), 1)
 
-    def test_missing_setting_keeps_github_only(self):
-        self.cfg.unlink()
+    def test_reject_changed_pico_manifest_and_unknown_files_after_migration(self):
         self.publish()
-        self.assertFalse(self.reads or self.updates)
-        self.assertIn("android-v0.1.2", self.fixture.git.files)
+        current = self.files.copy()
+        for changes in ({"extra": b"x"}, {"pico.json": encoded(dict(self.fixture.release, version_code=5))},
+                        {"pico-0.1.1.apk": b"changed"}):
+            self.files = dict(current, **changes)
+            self.rejected()
+        self.assertEqual(len(self.updates), 1)
+
+    def test_missing_setting_never_falls_back_to_github(self):
+        self.cfg.unlink()
+        self.rejected()
+        self.assertFalse(self.reads or self.updates or self.fixture.git.files)
+
+    def test_create_requires_explicit_github_target(self):
+        with self.assertRaisesRegex(ValueError, "--github"):
+            publish.publish(self.fixture.root, create=True)
+        self.assertFalse(self.reads or self.updates or self.fixture.git.actions)
 
     def test_configuration_must_be_private_and_canonical(self):
         self.cfg.chmod(0o644)
@@ -154,7 +170,7 @@ class TransferTest(unittest.TestCase):
 
     def test_reject_unknown_files_downgrades_corruption_unsigned_or_wrong_signer(self):
         for changes in ({"extra": b"unexpected"}, {self.gram: b"changed"}, {"model.json": b"{}"},
-                        {"NOTICE-1.txt": b"other"}, {"RelaySSH-0.1.1.apk": b"bad"},
+                        {"NOTICE-1.txt": b"other"}, {"pico-0.1.1.apk": b"bad"},
                         {"latest.json": encoded(dict(self.fixture.release, version_code=4))}):
             self.files = dict(self.previous, **changes)
             self.rejected()
@@ -192,15 +208,10 @@ class TransferTest(unittest.TestCase):
         self.assertEqual(len(self.updates), 1)
         self.assertEqual(self.files["latest.json"], b'{"new":true}')
 
-    def test_retry_after_github_failure_does_not_upload_again(self):
-        self.fixture.git.fail = "list"
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.publish()
-        self.fixture.git.fail = None
-        self.reads.clear()
-        self.publish()
-        self.assertEqual(len(self.updates), 1)
-        self.assertTrue(self.fixture.git.rows["android-v0.1.2"]["isLatest"])
+    def test_apk_update_cannot_replace_model_manifest(self):
+        self.files["model.json"] += b"\n"
+        self.rejected()
+        self.assertFalse(self.updates)
 
 
 if __name__ == "__main__":

@@ -14,8 +14,16 @@ archive when updating.
   frame between scheduled callbacks. The desktop terminal requests this only
   from the foreground executor after releasing its entity borrow. See
   `desktop/src/terminal/echo.rs` for rate limiting.
+- On macOS, `src/window.rs` skips the one-second burst of identical frames
+  after input. `src/platform/mac/metal_renderer.rs` lets Metal submit echoes
+  between DisplayLink ticks. Set `PICO_METAL_VSYNC=1` before launch to restore
+  layer synchronization for displays that exhibit tearing.
 - `src/platform/linux/wayland/client.rs` waits for a keyboard map before
   handling modifiers and key codes on a newly attached seat.
+- `src/window.rs` and `src/platform.rs` expose an optional constraint for
+  interactive Wayland resizes. `src/platform/linux/wayland/window.rs` applies
+  it to floating configure events and commits logical geometry excluding
+  shadows on programmatic resizes. Test both paths at fractional scales.
 - `src/taffy.rs` specifies the floating-point type for grid defaults.
 
 - The macOS Metal shader has normalized indentation in two matrix literals.

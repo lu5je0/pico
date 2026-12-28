@@ -1,4 +1,4 @@
-package dev.relay.ssh;
+package io.pico.android;
 
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
@@ -29,6 +29,7 @@ public final class RecoveryTest implements Ssh.Listener {
         return !mode.equals("wrong-pin")&&Arrays.equals(pin,raw);
     }
     @Override public boolean resuming(){return mode.equals("resume")||mode.equals("view-resume");}
+    @Override public String deviceName(){return "小米 ' $1";}
     @Override public boolean viewport(){return mode.startsWith("view-");}
     @Override public String prepareRelay(Ssh.Remote remote) throws Exception {
         if(mode.equals("ordinary"))return null;
@@ -58,8 +59,20 @@ public final class RecoveryTest implements Ssh.Listener {
     private static void routes(RelaySessions result) throws Exception {
         JSONObject gate=profile(10,"gateway","me",22,0);
         JSONObject target=profile(11,"box.local","dev",2222,10);
+        require(RelaySessions.sameProfile(target,new JSONObject(target.toString()).put("saved",true)));
+        for(Object[] field:new Object[][]{{"host","elsewhere"},{"port",22},{"user","root"},
+                {"jump",0},{"name","new"},{"auth","key"},{"persistent",false}}){
+            JSONObject edit=new JSONObject(target.toString()).put((String)field[0],field[1]);
+            require(!RelaySessions.sameProfile(target,edit));
+        }
+        JSONObject moved=profile(10,"other","me",22,0);
+        require(!RelaySessions.sameProfile(gate,moved));
+        require(!RelaySessions.route(target,gate).equals(RelaySessions.route(target,moved)));
         RelaySessions.Entry box=result.find(ID);
         require(result.items.size()==24&&box.clients==2&&result.items.get(0)==box);
+        require(box.creator.equals("测试手机"));
+        require(RelaySessions.creator(RelaySessions.deviceHex("手机".repeat(15))).equals("手机".repeat(10)+"手"));
+        require(RelaySessions.creator("0a").isEmpty());
         require(box.matches(target,gate));
         require(!box.matches(gate,gate));
         require(!box.matches(target,profile(20,"other","me",22,0)));
@@ -148,7 +161,39 @@ public final class RecoveryTest implements Ssh.Listener {
         require(RelayViewport.fit(600,300,300,150)==1f);
     }
 
+    private static void backoff(){
+        Reconnect r=new Reconnect();
+        long now=0;
+        for(int seconds:new int[]{1,2,4,8,15,15}){
+            r.schedule(now);
+            require(r.pending()&&r.remaining(now)==seconds*1000L);
+            now+=seconds*1000L;
+            require(r.remaining(now)==0);
+            r.cancel();
+            require(!r.pending());
+        }
+        r.schedule(now);
+        r.available(now);
+        require(r.pending()&&r.remaining(now)==0);
+        r.connected(now);
+        now+=5000;
+        r.schedule(now);
+        require(r.remaining(now)==2000);
+        r.connected(now);
+        now+=30000;
+        r.schedule(now);
+        require(r.remaining(now)==1000);
+        r.reset();
+        r.available(now);
+        require(!r.pending());
+        require(Ssh.retryable(new java.net.SocketTimeoutException()));
+        require(Ssh.retryable(new com.jcraft.jsch.JSchException("connection is closed by foreign host")));
+        require(!Ssh.retryable(new com.jcraft.jsch.JSchException("Auth fail for methods 'password'")));
+        require(!Ssh.retryable(new com.jcraft.jsch.JSchException("HostKey has been changed")));
+    }
+
     public static void main(String[] args) throws Exception {
+        backoff();
         viewportRecords();
         for(String bad:new String[]{"","\n","bad\rvalue","bad\0value","x".repeat(4097),"中".repeat(1366)})
             require(Ssh.passwordBytes(bad)==null);

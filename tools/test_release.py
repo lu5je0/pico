@@ -18,11 +18,11 @@ class ReleaseTest(unittest.TestCase):
         (self.root / "dist").mkdir()
         self.gradle = self.root / "android/build.gradle.kts"
         self.gradle.write_text('versionName = "0.1.2"\nversionCode = 3\nbuildToolsVersion = "36.0.0"\n')
-        self.apk = self.root / "dist" / "RelaySSH-0.1.2.apk"
+        self.apk = self.root / "dist" / "pico-0.1.2.apk"
         self.apk.write_bytes(b"apk data")
         self.notes = self.root / "releases/android/notes" / "0.1.2.txt"
         self.notes.write_text("新增检查更新。\n", encoding="utf-8")
-        self.badging = "package: name='dev.relay.ssh' versionCode='3' versionName='0.1.2' sdkVersion='26'\n"
+        self.badging = "package: name='io.pico.android' versionCode='3' versionName='0.1.2' sdkVersion='26'\n"
 
     def test_manifest_matches_local_apk(self):
         with patch.dict("os.environ", ANDROID_HOME="/sdk"), \
@@ -32,13 +32,13 @@ class ReleaseTest(unittest.TestCase):
         target = self.root / "dist" / "latest.json"
         write_manifest(target, release)
         self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {
-            "package_name": "dev.relay.ssh", "version_code": 3, "version_name": "0.1.2",
-            "filename": "RelaySSH-0.1.2.apk", "size": 8,
+            "package_name": "io.pico.android", "version_code": 3, "version_name": "0.1.2",
+            "filename": "pico-0.1.2.apk", "size": 8,
             "sha256": hashlib.sha256(b"apk data").hexdigest(), "notes": "新增检查更新。",
         })
 
     def test_wrong_package_or_version_fails(self):
-        for output in ("", self.badging.replace("relay", "other"),
+        for output in ("", self.badging.replace("io.pico.android", "io.other.android"),
                        self.badging.replace("'3'", "'4'"), self.badging.replace("0.1.2", "0.1.1")):
             with self.subTest(output=output), patch("release.subprocess.check_output", return_value=output):
                 with self.assertRaises(ValueError):

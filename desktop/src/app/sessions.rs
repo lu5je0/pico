@@ -95,7 +95,13 @@ impl Desktop {
                 .into_iter()
                 .find(|v| {
                     let p = v.read(cx);
-                    source.matches(&p.target, p.profile.as_deref()) && p.session_id() == Some(token)
+                    source.matches(&p.target, p.profile.as_deref())
+                        && p.session_id() == Some(token)
+                        && p.profile.as_ref().is_none_or(|id| {
+                            self.settings
+                                .profile(id)
+                                .is_some_and(|s| self.settings.matches_target(s, &p.target))
+                        })
                 })
                 .map(|v| (i, v))
         })
@@ -110,11 +116,20 @@ impl Desktop {
         if source == SessionSource::Local {
             self.local_sessions.check(&token)?;
         }
+        if let SessionSource::Ssh(profile) = &source {
+            anyhow::ensure!(
+                !self
+                    .remote_stopping
+                    .as_ref()
+                    .is_some_and(|(p, id)| p == profile && id == &token),
+                "正在结束该会话"
+            );
+        }
         if let Some((idx, view)) = self.open_session(&source, &token, cx) {
             self.tabs[idx].active = view.clone();
             self.switch(idx, w, cx);
             if view.read(cx).exit.is_some() {
-                view.update(cx, |p, cx| p.restart(cx))
+                self.restart_pane(&view, cx)?;
             }
             return Ok(());
         }
@@ -159,6 +174,89 @@ impl Desktop {
         .detach();
     }
 
+    pub(super) fn restart_pane(&self, view: &View, cx: &mut Context<Self>) -> Result<()> {
+        let pane = view.read(cx);
+        if let Some(id) = &pane.profile {
+            let profile = self
+                .settings
+                .profile(id)
+                .ok_or_else(|| anyhow::anyhow!("配置不存在"))?;
+            let same = self.settings.matches_target(profile, &pane.target);
+            let existing = pane.session_id().filter(|_| same);
+            let policy = match existing {
+                Some(id) => Relay::Resume(id.into()),
+                None if profile.persistent => Relay::Auto(transport::session_id()),
+                None => Relay::Off,
+            };
+            let target = self.settings.target(profile, policy)?;
+            view.update(cx, |p, cx| {
+                if !same {
+                    p.id = None;
+                }
+                p.target = target;
+                p.label = profile.name.clone();
+                p.restart(cx)
+            });
+        } else {
+            view.update(cx, |p, cx| p.restart(cx));
+        }
+        Ok(())
+    }
+
+    pub(super) fn end_remote(
+        &mut self,
+        profile: String,
+        token: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        anyhow::ensure!(self.remote_stopping.is_none(), "请等待上一个远端会话结束");
+        let p = self
+            .settings
+            .profile(&profile)
+            .ok_or_else(|| anyhow::anyhow!("配置不存在"))?;
+        let key = first_hop(p);
+        let target = self.settings.target(p, Relay::End(token.clone()))?;
+        let Target::Ssh { host, jump, .. } = target.clone() else {
+            unreachable!()
+        };
+        self.remote_stopping = Some((profile.clone(), token.clone()));
+        self.popup(Layer::Sessions, w, cx);
+        cx.spawn(async move |s, cx| {
+            let id = token.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { transport::stop_remote(&host, jump.as_ref(), &id) })
+                .await;
+            let _ = s.update(cx, |s, cx| {
+                s.remote_stopping = None;
+                match result {
+                    Ok(()) => {
+                        s.session_revision += 1;
+                        if s.settings
+                            .profile(&profile)
+                            .is_some_and(|p| s.settings.matches_target(p, &target))
+                        {
+                            if let Some(rows) = s.live.get_mut(&key) {
+                                rows.retain(|r| r.id != token);
+                            }
+                            if let Err(e) = s.settings.forget(&profile, &token) {
+                                s.message = format!("清除会话记录失败 · {e}");
+                            }
+                        }
+                    }
+                    Err(e) if s.overlay == Layer::Sessions => {
+                        s.message = format!("结束远端会话失败 · {e}")
+                    }
+                    Err(e) => eprintln!("结束远端会话失败 · {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
     pub(super) fn end_local(
         &mut self,
         token: String,
@@ -200,6 +298,7 @@ impl Desktop {
         if self.querying != 0 {
             return;
         }
+        let revision = self.session_revision;
         self.errors.clear();
         let mut hosts = Vec::new();
         for s in &self.settings.servers {
@@ -235,7 +334,9 @@ impl Desktop {
                         .await;
                     if s.update(cx, |s, cx| {
                         s.querying = s.querying.saturating_sub(1);
-                        if !s.settings.profile(&key).is_some_and(|p| p.address == host) {
+                        if revision != s.session_revision
+                            || !s.settings.profile(&key).is_some_and(|p| p.address == host)
+                        {
                             cx.notify();
                             return;
                         }
@@ -300,6 +401,7 @@ mod tests {
             user: String::new(),
             port: 0,
             last_activity: 1,
+            origin_hex: String::new(),
         }]);
         let revision = local.revision;
         assert!(local.check(&id).is_ok());

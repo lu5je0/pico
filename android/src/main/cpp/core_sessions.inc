@@ -7,7 +7,7 @@ extern bool pico_sessions_matches_target(const char *row, bool via, const char *
 extern bool pico_sessions_same_jump(const char *selected, const char *fresh);
 
 JNIEXPORT jstring JNICALL
-Java_dev_relay_ssh_RelaySessions_parseListing(JNIEnv *env, jclass cls, jstring json) {
+Java_io_pico_android_RelaySessions_parseListing(JNIEnv *env, jclass cls, jstring json) {
     (void)cls;
     if (!json || (*env)->GetStringLength(env, json) > 65536) return NULL;
     const char *in = (*env)->GetStringUTFChars(env, json, NULL);
@@ -21,7 +21,7 @@ Java_dev_relay_ssh_RelaySessions_parseListing(JNIEnv *env, jclass cls, jstring j
 }
 
 JNIEXPORT jboolean JNICALL
-Java_dev_relay_ssh_RelaySessions_matchesTarget(JNIEnv *env, jclass cls, jstring row,
+Java_io_pico_android_RelaySessions_matchesTarget(JNIEnv *env, jclass cls, jstring row,
                                               jboolean via, jstring host, jstring user, jint port) {
     (void)cls;
     if (!row || !host || !user) return JNI_FALSE;
@@ -36,7 +36,7 @@ Java_dev_relay_ssh_RelaySessions_matchesTarget(JNIEnv *env, jclass cls, jstring 
 }
 
 JNIEXPORT jboolean JNICALL
-Java_dev_relay_ssh_RelaySessions_sameJump(JNIEnv *env, jclass cls, jstring selected, jstring fresh) {
+Java_io_pico_android_RelaySessions_sameJump(JNIEnv *env, jclass cls, jstring selected, jstring fresh) {
     (void)cls;
     if (!selected || !fresh) return JNI_FALSE;
     const char *a = (*env)->GetStringUTFChars(env, selected, NULL);

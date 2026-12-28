@@ -57,7 +57,7 @@ static int client(char op,const char *id,const struct destination *to) {
     }
     int fd=connect_daemon();
     if (fd<0) return 1;
-    char command[1+IDLEN+sizeof(struct winsize)+sizeof(*to)+1]={op}, response[LIST_SIZE];
+    char command[1+IDLEN+sizeof(struct winsize)+sizeof(*to)+1+ORIGIN_HEX]={op}, response[LIST_SIZE];
     size_t len=1;
     if (id) { size_t size=strlen(id); memcpy(command+1,id,size); len+=size; }
     struct termios cooked,raw;
@@ -73,10 +73,17 @@ static int client(char op,const char *id,const struct destination *to) {
     // One capability check before opting in. A new binary may still be
     // talking to a 1.3.0 daemon while an in-place upgrade is pending.
     const char *preview=getenv("PAWSSH_VIEWPORT");
-    if (terminal && preview && !strcmp(preview,"1") && !client('Y',NULL,NULL)) command[len++]=1;
+    if (terminal && preview && !strcmp(preview,"1")) {
+        const char *label=getenv("PICO_ORIGIN");
+        if (op!='R' && label && valid_origin(label,strlen(label)) && !client('O',NULL,NULL)) {
+            command[len++]=2;
+            memcpy(command+len,label,strlen(label));
+            len+=strlen(label);
+        } else if (!client('Y',NULL,NULL)) command[len++]=1;
+    }
     // Require the complete sharing protocol, not an older experimental
     // daemon which can list sessions but cannot prepare a jump password.
-    if (op=='Q') command[len++]=1;
+    if (op=='Q') command[len++]=(getenv("PICO_ORIGINS") && !client('O',NULL,NULL))?2:1;
     int result=1;
     if (send(fd,command,len,MSG_NOSIGNAL)==(ssize_t)len) {
         ssize_t n=recv(fd,response,sizeof(response),MSG_TRUNC);
@@ -87,13 +94,13 @@ static int client(char op,const char *id,const struct destination *to) {
             struct timeval limit={0}; setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&limit,sizeof(limit));
             result=terminal?proxy(fd):0;
         } else if (n==1 && response[0]=='B') {
-            fputs("Relay SSH: session already attached or closing\r\n",stderr); result=2;
-        } else if (n==1 && response[0]=='L') fputs("Relay SSH: session limit reached\r\n",stderr);
+            fputs("pico: session already attached or closing\r\n",stderr); result=2;
+        } else if (n==1 && response[0]=='L') fputs("pico: session limit reached\r\n",stderr);
         else if (n==1 && response[0]=='M') fputs("Ambiguous session prefix. Use a longer ID.\n",stderr);
         else if (n==1 && response[0]=='N') {
             fputs("No matching session.\r\n",stderr); result=4;
         } else if (n==1 && response[0]=='E' && op=='J')
-            fputs("Relay SSH: jump rejected. After upgrading the gateway, restart relay-ssh.service to enable jump.\r\n",stderr);
+            fputs("pico: jump rejected. After upgrading the gateway, restart pico-server.service to enable jump.\r\n",stderr);
         else if (n==1 && response[0]=='E' && (listing || op=='T' || op=='X' || op=='R'))
             fputs("Command unsupported by the running server. An update takes effect at its next start.\r\n",stderr);
     }

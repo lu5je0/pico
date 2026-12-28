@@ -132,7 +132,7 @@ static bool configure(Vt *v) {
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &fg) == GHOSTTY_SUCCESS;
 }
 
-JNIEXPORT jlong JNICALL Java_dev_relay_ssh_Vt_create(JNIEnv *env, jclass cls, jint cols, jint rows) {
+JNIEXPORT jlong JNICALL Java_io_pico_android_Vt_create(JNIEnv *env, jclass cls, jint cols, jint rows) {
     (void)env;
     (void)cls;
     if (!valid_grid(cols, rows)) return 0;
@@ -161,7 +161,7 @@ JNIEXPORT jlong JNICALL Java_dev_relay_ssh_Vt_create(JNIEnv *env, jclass cls, ji
     return id;
 }
 
-JNIEXPORT void JNICALL Java_dev_relay_ssh_Vt_free(JNIEnv *env, jclass cls, jlong id) {
+JNIEXPORT void JNICALL Java_io_pico_android_Vt_free(JNIEnv *env, jclass cls, jlong id) {
     (void)env;
     (void)cls;
     pthread_mutex_lock(&registry_lock);
@@ -178,7 +178,7 @@ JNIEXPORT void JNICALL Java_dev_relay_ssh_Vt_free(JNIEnv *env, jclass cls, jlong
     }
 }
 
-JNIEXPORT jbyteArray JNICALL Java_dev_relay_ssh_Vt_feed(
+JNIEXPORT jbyteArray JNICALL Java_io_pico_android_Vt_feed(
         JNIEnv *env, jclass cls, jlong id, jbyteArray input) {
     (void)cls;
     Vt *v = acquire(id);
@@ -207,7 +207,7 @@ JNIEXPORT jbyteArray JNICALL Java_dev_relay_ssh_Vt_feed(
     return out;
 }
 
-JNIEXPORT void JNICALL Java_dev_relay_ssh_Vt_resize(
+JNIEXPORT void JNICALL Java_io_pico_android_Vt_resize(
         JNIEnv *env, jclass cls, jlong id, jint cols, jint rows, jint cw, jint ch) {
     (void)env;
     (void)cls;
@@ -222,7 +222,7 @@ JNIEXPORT void JNICALL Java_dev_relay_ssh_Vt_resize(
     release(v);
 }
 
-JNIEXPORT void JNICALL Java_dev_relay_ssh_Vt_scroll(JNIEnv *env, jclass cls, jlong id, jint delta) {
+JNIEXPORT void JNICALL Java_io_pico_android_Vt_scroll(JNIEnv *env, jclass cls, jlong id, jint delta) {
     (void)env;
     (void)cls;
     Vt *v = acquire(id);
@@ -235,7 +235,7 @@ JNIEXPORT void JNICALL Java_dev_relay_ssh_Vt_scroll(JNIEnv *env, jclass cls, jlo
     release(v);
 }
 
-JNIEXPORT jint JNICALL Java_dev_relay_ssh_Vt_mode(JNIEnv *env, jclass cls, jlong id, jint mode) {
+JNIEXPORT jint JNICALL Java_io_pico_android_Vt_mode(JNIEnv *env, jclass cls, jlong id, jint mode) {
     (void)env;
     (void)cls;
     if (mode < 0 || mode > 32767) return 0;
@@ -343,7 +343,7 @@ static bool render_frame(Vt *v, size_t count) {
     return true;
 }
 
-JNIEXPORT jint JNICALL Java_dev_relay_ssh_Vt_snapshot(JNIEnv *env, jclass cls, jlong id, jintArray cells) {
+JNIEXPORT jint JNICALL Java_io_pico_android_Vt_snapshot(JNIEnv *env, jclass cls, jlong id, jintArray cells) {
     (void)cls;
     if (!cells) return 0;
     Vt *v = acquire(id);

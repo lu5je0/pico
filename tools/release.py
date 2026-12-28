@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE = "dev.relay.ssh"
+PACKAGE = "io.pico.android"
 GRADLE = Path("android/build.gradle.kts")
 ANDROID_RELEASES = Path("releases/android")
 
@@ -33,7 +33,7 @@ def make_release(root=ROOT, aapt=None):
         tools = setting("buildToolsVersion", r'"([A-Za-z0-9._-]+)"')
         aapt = Path(sdk) / "build-tools" / tools / "aapt"
 
-    apk = root / "dist" / f"RelaySSH-{version}.apk"
+    apk = root / "dist" / f"pico-{version}.apk"
     notes = (root / ANDROID_RELEASES / "notes" / f"{version}.txt").read_text(encoding="utf-8").strip()
     if not notes or len(notes) > 10000:
         raise ValueError("更新说明不能为空或超过 10000 字")

@@ -33,7 +33,7 @@ if [[ ! -f .signing/relay.jks || ! -f .signing/signing.properties ]]; then
     export RELAY_KEY_PASSWORD=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
     "${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -genkeypair -keystore .signing/relay.jks \
       -storepass:env RELAY_KEY_PASSWORD -keypass:env RELAY_KEY_PASSWORD -alias relay \
-      -keyalg RSA -keysize 3072 -validity 10000 -dname 'CN=Relay SSH, OU=Personal, O=Relay SSH, C=CN'
+      -keyalg RSA -keysize 3072 -validity 10000 -dname 'CN=pico, OU=Personal, O=pico, C=CN'
     printf 'password=%s\n' "$RELAY_KEY_PASSWORD" > .signing/signing.properties
   )
 fi
@@ -58,9 +58,7 @@ apk=$(find android/build/outputs/apk/release -maxdepth 1 -name '*-release.apk' -
 "$tools/apksigner" verify --verbose "$apk"
 version=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' "$config")
 mkdir -p dist
-out="dist/RelaySSH-$version.apk"
+out="dist/pico-$version.apk"
 cp "$apk" "$out"
-# Keep the feed filename accepted by installed 0.1.2 and 0.1.3 clients.
-cp "$out" "dist/pico-$version.apk"
 sha256sum "$out"
 python3 tools/release.py --aapt "$tools/aapt"

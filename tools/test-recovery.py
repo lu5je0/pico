@@ -8,15 +8,17 @@ import subprocess
 import tempfile
 
 import asyncssh
+from ssh_test_classpath import ssh_classpath
 
 ROOT = Path(__file__).resolve().parents[1] / 'android'
-BIN = 'exec "$HOME/.local/bin/relay-server" '
+BIN = 'exec "$HOME/.local/bin/pico-server" '
 ID = 'a' * 32
 JUMP = ID + ' box.local 2222 dev'
-LIST = BIN + 'list --json'
+LIST = 'PICO_ORIGINS=1 ' + BIN + 'list --json'
 PREPARE = BIN + 'prepare-jump ' + JUMP
 OPEN = BIN + 'jump ' + JUMP
 VIEW = 'PAWSSH_VIEWPORT=1 '
+CREATE = VIEW + 'PICO_ORIGIN=' + "小米 ' $1".encode().hex() + ' '
 
 
 def listing():
@@ -26,6 +28,7 @@ def listing():
     rows = [entry('b'*32, 0, '', 0, '', 1)]
     rows += [entry(f'{i:032x}', 1, 'h'*200, 22, 'u'*200, 2) for i in range(22)]
     rows += [entry(ID, 2, 'BOX.local', 2222, 'dev', 3)]
+    rows[-1]['origin_hex'] = '测试手机'.encode().hex()
     return json.dumps(dict(version=1, sessions=rows)).encode()
 
 
@@ -97,7 +100,7 @@ async def run(out, cp):
     async with await asyncssh.create_server(lambda: Server(events), '127.0.0.1', 0,
             config=None, encoding=None, line_editor=False, server_host_keys=[key]) as listener:
         proc = await asyncio.create_subprocess_exec(
-            'java', f'-Djava.library.path={ROOT}/build/host', '-cp', out + os.pathsep + cp, 'dev.relay.ssh.RecoveryTest',
+            'java', f'-Djava.library.path={ROOT}/build/host', '-cp', out + os.pathsep + cp, 'io.pico.android.RecoveryTest',
             str(listener.get_port()), base64.b64encode(key.public_data).decode(), cwd=ROOT)
         if await asyncio.wait_for(proc.wait(), 60):
             raise SystemExit(1)
@@ -105,8 +108,8 @@ async def run(out, cp):
     expected += ['auth', (OPEN, True), 'auth', (LIST, False), (BIN + 'resume ' + ID, True),
                  'auth', (BIN + 'attach ' + ID, True), 'auth', 'auth']
     expected += ['auth', (LIST, False), (VIEW + BIN + 'resume ' + ID, True),
-                 'auth', (VIEW + BIN + 'attach ' + ID, True),
-                 'auth', (PREPARE, False), True, (VIEW + OPEN, True)]
+                 'auth', (CREATE + BIN + 'attach ' + ID, True),
+                 'auth', (PREPARE, False), True, (CREATE + OPEN, True)]
     if events != expected:
         raise AssertionError('Unexpected route, PTY, authentication or secret delivery')
     print('Recovery OK: viewport protocol and scaling, automatic password via non-PTY stdin only on a new jump, never on '
@@ -114,14 +117,12 @@ async def run(out, cp):
 
 
 if __name__ == '__main__':
+    cp = ssh_classpath()
     subprocess.run(['bash', ROOT.parent / 'tools/build-core.sh', '--host'], check=True)
-    cache = Path(os.environ.get('GRADLE_USER_HOME', Path.home()/'.gradle'))
-    jar = os.environ.get('JSON_JAR') or next(
-        (cache/'caches/modules-2/files-2.1/org.json/json').glob('*/*/json-[0-9]*.jar'))
-    cp = 'libs/*' + os.pathsep + str(jar)
     with tempfile.TemporaryDirectory() as work:
         subprocess.run(['javac', '--release', '17', '-encoding', 'UTF-8', '-cp', cp, '-d', work,
-                        'src/main/java/dev/relay/ssh/Ssh.java', 'src/main/java/dev/relay/ssh/RelaySessions.java',
-                        'src/main/java/dev/relay/ssh/RelayViewport.java',
+                        'src/main/java/io/pico/android/Ssh.java', 'src/main/java/io/pico/android/RelaySessions.java',
+                        'src/main/java/io/pico/android/RelayViewport.java',
+                        'src/main/java/io/pico/android/Reconnect.java',
                         'tests/RecoveryTest.java'], cwd=ROOT, check=True)
         asyncio.run(run(work, cp))

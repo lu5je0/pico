@@ -49,6 +49,7 @@ impl Desktop {
                         });
                         if let (Some(profile), Some(id)) = (&pane.profile, session) {
                             if let Some(route) = s.settings.profile(profile)
+                                && s.settings.matches_target(route, &pane.target)
                                 && let Some(rows) = s.live.get_mut(&first_hop(route))
                             {
                                 rows.retain(|r| r.id != id)
@@ -62,6 +63,9 @@ impl Desktop {
                     }
                     if let (Some(profile), Some(id), Target::Ssh { host, jump, .. }) =
                         (&pane.profile, &pane.id, &pane.target)
+                        && s.settings
+                            .profile(profile)
+                            .is_some_and(|route| s.settings.matches_target(route, &pane.target))
                         && let Err(e) = s.settings.remember(profile, host, jump, id)
                     {
                         eprintln!("保存会话失败 · {e}")
@@ -75,6 +79,7 @@ impl Desktop {
                         .profile
                         .as_ref()
                         .and_then(|id| s.settings.profile(id))
+                        .filter(|route| s.settings.matches_target(route, &pane.target))
                         .map(first_hop)
                     {
                         s.live.insert(id.clone(), rows.clone());
@@ -156,6 +161,7 @@ impl Desktop {
     }
     pub(super) fn remove(&mut self, view: &View, w: &mut Window, cx: &mut Context<Self>) {
         let Some(i) = self.find(view) else { return };
+        let background = i != self.tab;
         self.subscriptions.remove(&view.entity_id());
         if self.tabs[i].remove(view) {
             self.tabs.remove(i);
@@ -167,7 +173,12 @@ impl Desktop {
             w.remove_window();
             return;
         }
-        self.switch(self.tab.min(self.tabs.len() - 1), w, cx)
+        if background || matches!(self.overlay, Layer::Sessions | Layer::End(..)) {
+            self.tab = self.tab.min(self.tabs.len() - 1);
+            cx.notify();
+        } else {
+            self.switch(self.tab.min(self.tabs.len() - 1), w, cx)
+        }
     }
     pub(super) fn close_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         if i >= self.tabs.len() {

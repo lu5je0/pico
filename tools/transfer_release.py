@@ -1,4 +1,4 @@
-"""Optional, private Android mirror. Use the installed transfer CLI for authentication."""
+"""Private Android APK release destination. Use the installed transfer CLI for authentication."""
 from contextlib import closing, nullcontext
 import hashlib
 import http.client
@@ -13,6 +13,10 @@ from urllib.parse import urlsplit
 
 import publish_model as model
 from publish import MAX_MANIFEST, build_tools, check_version, sha256
+
+
+# The frozen export build must remain reachable by clients with the old app ID.
+EXPORT_MANIFEST_SHA256 = "b4ebf1146d5d5f8f02098fb2bb7cccff66488e4fbab80eba1ebbe8bf4c0c8c5e"
 
 
 class MirrorError(ValueError):
@@ -108,13 +112,13 @@ class Mirror:
     def listing(self, files):
         data = self.cli("--info", self.bundle)
         links = re.findall(r"(?m)^[ \t]+下载[ \t]+(\S+)[ \t]*$", data)
-        if (not re.search(r"(?m)^文件数:[ \t]+5[ \t]*$", data) or len(links) != 5
+        if (not re.search(rf"(?m)^文件数:[ \t]+{len(files)}[ \t]*$", data) or len(links) != len(files)
                 or set(links) != {self.host + self.path + name for name in files}):
             raise MirrorError("固定目录内容不符，拒绝覆盖其他文件")
 
     def update(self, directory, files):
-        if len(files) != 5 or {p.name for p in directory.iterdir()} != files:
-            raise MirrorError("发布目录必须仅含两个清单、APK、模型和说明")
+        if len(files) not in (5, 7) or {p.name for p in directory.iterdir()} != files:
+            raise MirrorError("发布目录与已校验的文件列表不符")
         self.cli("--yes", "--update", self.bundle, *(directory / n for n in sorted(files)))
 
     def fetch(self, name, limit, target=None):
@@ -151,14 +155,28 @@ class Mirror:
     def snapshot(self, root, old, apk, gram, directory):
         for name in ("latest.json", "model.json"):
             self.fetch(name, MAX_MANIFEST, old / name)
-        previous = json.loads((old / "latest.json").read_bytes())
-        check_version(apk, previous)
+        if sha256(old / "latest.json") != EXPORT_MANIFEST_SHA256:
+            raise MirrorError("旧包导出版清单已改变")
+        export = json.loads((old / "latest.json").read_bytes())
+        if apk["version_code"] <= export["version_code"]:
+            raise MirrorError("新包版本必须高于导出版")
         before = json.loads((old / "model.json").read_bytes())
         model.check_version(root, gram, before)
-        files = names(previous, before)
-        self.listing(files)
-        for info, name in ((previous, previous["filename"]),
-                           (before, f"wanxiang-lts-zh-hans-{before['version_code']}.gram")):
+        if (old / "model.json").read_bytes() != (directory / "model.json").read_bytes():
+            raise MirrorError("APK 发布必须保留原模型清单")
+        files = names(export, before)
+        try:
+            self.listing(files)
+            previous = export
+        except MirrorError:
+            self.fetch("pico.json", MAX_MANIFEST, old / "pico.json")
+            previous = json.loads((old / "pico.json").read_bytes())
+            check_version(apk, previous)
+            files.update(("pico.json", previous["filename"]))
+            self.listing(files)
+        artifacts = {export["filename"]: export, previous["filename"]: previous,
+                     f"wanxiang-lts-zh-hans-{before['version_code']}.gram": before}
+        for name, info in artifacts.items():
             if (self.fetch(name, info["size"], old / name) != info["sha256"]
                     or (old / name).stat().st_size != info["size"]):
                 raise MirrorError("原目录文件与清单不符")
@@ -173,13 +191,17 @@ class Mirror:
             raise MirrorError("原 APK 的包名或版本与清单不一致")
         notice = f"NOTICE-{before['version_code']}.txt"
         digest = self.fetch(notice, model.CHUNK, old / notice)
-        if before == gram and digest != sha256(directory / notice):
+        if digest != sha256(directory / notice):
             raise MirrorError("拒绝替换同一模型版本的说明文件")
-        return files, previous == apk and before == gram
+        # Keep both app IDs updatable without ever offering one as an upgrade of the other.
+        (directory / "latest.json").rename(directory / "pico.json")
+        for name in ("latest.json", export["filename"]):
+            (directory / name).hardlink_to(old / name)
+        return files, previous == apk, export["filename"]
 
     def guard(self, directory, files):
         self.listing(files)
-        for name in ("latest.json", "model.json"):
+        for name in files.intersection({"latest.json", "model.json", "pico.json"}):
             if self.fetch(name, MAX_MANIFEST) != sha256(directory / name):
                 raise MirrorError("固定目录已改变，拒绝覆盖")
 
@@ -193,7 +215,8 @@ class Mirror:
                 raise MirrorError("拒绝发布含下载地址的清单或说明")
         with tempfile.TemporaryDirectory() as tmp:
             old = Path(tmp)
-            previous, unchanged = self.snapshot(root, old, apk, gram, directory)
+            previous, unchanged, frozen = self.snapshot(root, old, apk, gram, directory)
+            files.update(("pico.json", frozen))
             if unchanged:
                 return
             self.guard(old, previous)
@@ -212,13 +235,14 @@ class Mirror:
                 raise MirrorError("固定目录回读失败，已恢复旧版本") from None
 
 
-def publish_if_configured(root, directory, apk):
+def publish_transfer(root, directory, apk):
     try:
         target = destination()
-        if target:
-            mirror, source = target
-            mirror.publish(root, directory, apk, source)
-            print("已回读校验固定目录中的 APK、模型、说明及两个清单")
+        if not target:
+            raise MirrorError("未配置 transfer 固定目录，已停止发布")
+        mirror, source = target
+        mirror.publish(root, directory, apk, source)
+        print("已回读校验 transfer 中的 APK 和更新清单，模型及其说明保持不变")
     except MirrorError:
         raise
     except Exception:

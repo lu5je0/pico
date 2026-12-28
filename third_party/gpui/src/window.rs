@@ -1034,11 +1034,13 @@ impl Window {
                         .log_err();
                 }
 
-                // Keep presenting the current scene for 1 extra second since the
-                // last input to prevent the display from underclocking the refresh rate.
+                // Other backends keep presenting for one second to maintain refresh
+                // rate. On macOS those duplicate drawables delay interactive echoes
+                // and can block the AppKit thread inside nextDrawable.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || (active.get()
+                    || (!cfg!(target_os = "macos")
+                        && active.get()
                         && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
 
                 if invalidator.is_dirty() || request_frame_options.force_render {
@@ -1775,6 +1777,15 @@ impl Window {
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
         self.platform_window.set_client_inset(inset);
+    }
+
+    /// Constrain floating Wayland configure sizes before resizing the backing surface.
+    /// The function receives logical dimensions including client-side shadows.
+    pub fn set_resize_constraint(
+        &mut self,
+        constraint: Option<Box<dyn Fn(Size<Pixels>) -> Size<Pixels>>>,
+    ) {
+        self.platform_window.set_resize_constraint(constraint);
     }
 
     /// Returns the client_inset value by [`Self::set_client_inset`].

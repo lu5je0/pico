@@ -1,4 +1,4 @@
-"""Run with Python + asyncssh + bcrypt and a JDK 17+. Only connects to its own loopback fixtures."""
+"""Loopback SSH fixtures. Requires asyncssh, bcrypt, JDK 17+ and org.json."""
 import asyncio
 import base64
 import os
@@ -7,11 +7,12 @@ import subprocess
 import tempfile
 
 import asyncssh
+from ssh_test_classpath import ssh_classpath
 
 ROOT = Path(__file__).resolve().parents[1] / 'android'
 LOOPBACK = '127.0.0.1'
 SID = '0123456789abcdef' * 2
-RELAY = 'exec "$HOME/.local/bin/relay-server" '
+RELAY = 'exec "$HOME/.local/bin/pico-server" '
 
 
 class Echo(asyncssh.SSHServerSession):
@@ -123,7 +124,7 @@ def verify_routes(events, port):
         raise AssertionError(f'unexpected SSH route: {events!r}')
 
 
-async def main(out):
+async def main(out, classpath):
     target_key, jump_key, client = [asyncssh.generate_private_key('ssh-ed25519') for _ in range(3)]
     key_file = out / 'id'
     key_file.write_bytes(client.export_private_key('openssh', passphrase='fixture'))
@@ -139,7 +140,7 @@ async def main(out):
                     events.clear()
                     proc = await asyncio.create_subprocess_exec(
                         'java', '-Djdk.util.jar.enableMultiRelease=' + mr,
-                        '-cp', str(out) + os.pathsep + 'libs/*', 'SshTest', str(server.get_port()),
+                        '-cp', str(out) + os.pathsep + classpath, 'SshTest', str(server.get_port()),
                         str(gateway.get_port()), base64.b64encode(target_key.public_data).decode(),
                         base64.b64encode(jump_key.public_data).decode(), str(key_file), mode, cwd=ROOT)
                     if await asyncio.wait_for(proc.wait(), 60):
@@ -150,7 +151,9 @@ async def main(out):
 
 
 if __name__ == '__main__':
+    classpath = ssh_classpath()
     with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(['javac', '--release', '17', '-Xlint:all', '-cp', 'libs/*', '-d', tmp,
-                        'src/main/java/dev/relay/ssh/Ssh.java', 'tests/SshTest.java'], cwd=ROOT, check=True)
-        asyncio.run(main(Path(tmp)))
+        subprocess.run(['javac', '--release', '17', '-Xlint:all', '-cp', classpath, '-d', tmp,
+                        'src/main/java/io/pico/android/Ssh.java', 'src/main/java/io/pico/android/RelaySessions.java',
+                        'tests/SshTest.java'], cwd=ROOT, check=True)
+        asyncio.run(main(Path(tmp), classpath))

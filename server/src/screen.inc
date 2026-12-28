@@ -55,10 +55,8 @@ static bool replayable(struct history *h) {
     const char *bad[]={"::TRZSZ:", "#DATA:", "#MD5:", "#CFG:", "#NAME:", "#NUM:", "#SUCC:",
         "#SIZE:", "#ACT:", "#FAIL:", "#fail:", "#EXIT:", NULL};
     if (h->overflow || h->skip==STRING || h->skip==ST) return false;
-#ifdef PICO_LOCAL
     // All transfer markers contain '#' or 'Z', even before removing SGR.
     if (!memchr(h->line,'#',h->len) && !memchr(h->line,'Z',h->len)) return true;
-#endif
     // Ignore styling when matching transfer markers split by an SGR change.
     char plain[LINE+1];
     unsigned len=0;
@@ -79,7 +77,6 @@ static char pop_history(struct history *h) {
 }
 
 static void discard_line(struct history *h) {
-#ifdef PICO_LOCAL
     // Evict a complete, unstyled line without touching each byte. Wrapped
     // lines or any possible colour carry still take the original path.
     const char *start=h->ring+h->off;
@@ -91,7 +88,6 @@ static void discard_line(struct history *h) {
         h->used-=len;
         return;
     }
-#endif
     // A colour may span thousands of lines. Carry a bounded sequence of style
     // changes from evicted lines so the oldest retained line still has a style.
     while (h->used) {
@@ -116,7 +112,6 @@ static void save_line(struct history *h) {
         if (!safe) h->len=0; // redact the line without shifting the cursor
         unsigned need=h->len+2;
         while (h->used+need+h->carry_len>KEEP) discard_line(h);
-#ifdef PICO_LOCAL
         unsigned pos=(h->off+h->used)%KEEP;
         unsigned first=h->len<KEEP-pos?h->len:KEEP-pos;
         memcpy(h->ring+pos,h->line,first);
@@ -124,16 +119,12 @@ static void save_line(struct history *h) {
         h->ring[(pos+h->len)%KEEP]='\r';
         h->ring[(pos+h->len+1)%KEEP]='\n';
         h->used+=need;
-#else
-        for (unsigned i=0;i<need;i++)
-            h->ring[(h->off+h->used++)%KEEP]=i<h->len?h->line[i]:(i==h->len?'\r':'\n');
-#endif
     }
     h->len=0; h->overflow=false;
 }
 
 static bool incomplete(const struct history *h) {
-    return h->skip!=TEXT || (h->utf && !h->overflow);
+    return h->skip!=TEXT || h->utf!=0;
 }
 
 /* PTY reads have no framing. A viewer which missed the start of an escape
@@ -170,12 +161,11 @@ static size_t remember(struct history *h,const unsigned char *data,size_t n) {
             h->utf=0; continue;
         }
         if (c=='\t') c=' ';
-        if (c<32 || c==127 || h->overflow) continue;
-        if (h->len==LINE) { h->overflow=true; continue; }
-#ifdef PICO_LOCAL
+        if (c<32 || c==127) continue;
+        if (h->len==LINE) h->overflow=true;
         // Copy only literal ASCII, after the parser has accounted for
         // controls, tabs, pending UTF-8 and the first safe splice point.
-        if (!h->utf && data[i]>=32 && data[i]<127) {
+        if (!h->overflow && !h->utf && data[i]>=32 && data[i]<127) {
             size_t limit=n-i<LINE-h->len?n-i:LINE-h->len;
             size_t len=1;
             while (len<limit && (unsigned)(data[i+len]-32)<95) len++;
@@ -184,10 +174,13 @@ static size_t remember(struct history *h,const unsigned char *data,size_t n) {
             i+=len-1;
             continue;
         }
-#endif
+        // The fallback line is bounded, but the stream parser must keep
+        // tracking UTF-8 across reads even when the line is discarded.
+        // Otherwise the last byte of 话 (E8 AF 9D) starts a spurious OSC
+        // and a joining viewer can wait indefinitely for its terminator.
         if (c>=128 && c<192) {
             if (!h->utf) continue;
-            if (h->len && (unsigned char)h->line[h->len-1]==194 && c<160) {
+            if (!h->overflow && h->len && (unsigned char)h->line[h->len-1]==194 && c<160) {
                 h->len--; h->utf=0; continue;
             }
             h->utf--;
@@ -195,7 +188,7 @@ static size_t remember(struct history *h,const unsigned char *data,size_t n) {
             if (c>=245 || c==192 || c==193) continue;
             h->utf=c>=240?3:c>=224?2:c>=194?1:0;
         }
-        h->line[h->len++]=(char)c;
+        if (!h->overflow) h->line[h->len++]=(char)c;
     }
     return boundary;
 }

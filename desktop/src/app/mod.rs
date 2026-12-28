@@ -46,13 +46,15 @@ struct Desktop {
     hints: Vec<String>,
     drag: Option<Drag>,
     local_sessions: LocalSessions,
+    remote_stopping: Option<(String, String)>,
+    session_revision: u64,
     live: HashMap<String, Vec<RemoteSession>>,
     errors: HashMap<String, String>,
     querying: usize,
     tab_start: usize,
     rail: tab_drop::Rail,
     resize_task: Option<Task<()>>,
-    resized: bool,
+    resize_grid: Option<(sizing::Steps, f32)>,
     motion: motion::Motion,
 }
 pub(crate) enum First {
@@ -70,7 +72,7 @@ pub(crate) fn open(first: First, cx: &mut App) {
     }
 }
 fn create_window(first: First, cx: &mut App) -> Result<WindowHandle<Desktop>> {
-    let margin = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+    let margin = if sizing::wayland() {
         2. * chrome::SHADOW_MARGIN
     } else {
         0.
@@ -134,13 +136,15 @@ impl Desktop {
             hints: Vec::new(),
             drag: None,
             local_sessions: LocalSessions::default(),
+            remote_stopping: None,
+            session_revision: 0,
             live: HashMap::new(),
             errors: HashMap::new(),
             querying: 0,
             tab_start: 0,
             rail: Default::default(),
             resize_task: None,
-            resized: false,
+            resize_grid: None,
             motion: motion::Motion::default(),
         };
         match first {

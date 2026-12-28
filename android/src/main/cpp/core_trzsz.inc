@@ -44,7 +44,7 @@ static int32_t pico_trz_event(void *ctx, int32_t code, const uint8_t *in, uint8_
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_dev_relay_ssh_Trzsz_nativeMarker(JNIEnv *env, jclass cls, jbyteArray bytes, jint length) {
+Java_io_pico_android_Trzsz_nativeMarker(JNIEnv *env, jclass cls, jbyteArray bytes, jint length) {
     (void)cls;
     uint8_t input[128], output[128];
     if (!bytes || length <= 0 || (size_t)length >= sizeof(input) ||
@@ -59,19 +59,19 @@ Java_dev_relay_ssh_Trzsz_nativeMarker(JNIEnv *env, jclass cls, jbyteArray bytes,
 }
 
 JNIEXPORT jlong JNICALL
-Java_dev_relay_ssh_Trzsz_nativeOpen(JNIEnv *env, jclass cls, jbyte mode, jboolean windows) {
+Java_io_pico_android_Trzsz_nativeOpen(JNIEnv *env, jclass cls, jbyte mode, jboolean windows) {
     (void)env; (void)cls;
     return (jlong)(uintptr_t)pico_trzsz_new((uint8_t)mode, windows == JNI_TRUE);
 }
 
 JNIEXPORT void JNICALL
-Java_dev_relay_ssh_Trzsz_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
+Java_io_pico_android_Trzsz_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
     (void)env; (void)cls;
     pico_trzsz_free((void *)(uintptr_t)handle);
 }
 
 JNIEXPORT jint JNICALL
-Java_dev_relay_ssh_Trzsz_nativeStep(JNIEnv *env, jclass cls, jobject session, jlong handle,
+Java_io_pico_android_Trzsz_nativeStep(JNIEnv *env, jclass cls, jobject session, jlong handle,
                                     jint action, jbyteArray bytes, jint offset, jint count, jlong total) {
     (void)cls;
     jsize len = bytes ? (*env)->GetArrayLength(env, bytes) : 0;

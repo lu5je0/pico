@@ -189,8 +189,8 @@ impl Pane {
         let zoom = w.scale_factor().max(1.);
         let snap = |n: f32| (n * zoom).round() / zoom;
         let (fs, cw, ch) = super::geometry::cell_metrics(self.pt, zoom);
-        let cols = (f32::from(area.size.width) / cw).floor().clamp(2., 512.) as u16;
-        let rows = (f32::from(area.size.height) / ch).floor().clamp(1., 512.) as u16;
+        let cols = super::geometry::whole_cells(f32::from(area.size.width), cw, zoom, 2);
+        let rows = super::geometry::whole_cells(f32::from(area.size.height), ch, zoom, 1);
         let dims = (
             cols,
             rows,

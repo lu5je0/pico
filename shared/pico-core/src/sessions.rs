@@ -1,4 +1,4 @@
-//! Read-only relay-server list v1. Each listing is scoped to one authenticated
+//! Read-only pico-server list v1. Each listing is scoped to one authenticated
 //! first-hop account. These fields describe an existing PTY, never a new login.
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt, net::Ipv6Addr};
@@ -22,6 +22,9 @@ pub struct RemoteSession {
     pub user: String,
     pub port: u16,
     pub last_activity: u64,
+    // Optional UTF-8 device label. Display only, never part of routing or trust.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin_hex: String,
 }
 
 #[derive(Deserialize)]
@@ -73,7 +76,7 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Match the literal arguments accepted by the relay server. No flags, shell
+/// Match the literal arguments accepted by the pico-server. No flags, shell
 /// expansions, escaping or bracketed hosts are valid on the wire.
 pub fn token(value: &str, host: bool) -> bool {
     !value.is_empty()
@@ -93,6 +96,27 @@ pub fn hostname(host: &str) -> &str {
 }
 
 impl RemoteSession {
+    pub fn creator(&self) -> Option<String> {
+        let hex = &self.origin_hex;
+        if hex.is_empty() || hex.len() > 128 || hex.len() % 2 != 0 || !hex.is_ascii() {
+            return None;
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let name = String::from_utf8(bytes).ok()?;
+        if name.trim().is_empty()
+            || name.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return None;
+        }
+        Some(name)
+    }
+
     fn direct(&self) -> bool {
         self.port == 0 && self.host.is_empty() && self.user.is_empty()
     }
@@ -137,14 +161,18 @@ pub fn parse(json: &str) -> Result<Vec<RemoteSession>, InvalidListing> {
     if json.len() > MAX_LIST_BYTES {
         return Err(InvalidListing);
     }
-    let Object(listing): Object<Listing> =
+    let Object(mut listing): Object<Listing> =
         serde_json::from_str(json).map_err(|_| InvalidListing)?;
     if listing.version != 1 || listing.sessions.len() > MAX_SESSIONS {
         return Err(InvalidListing);
     }
     let mut ids = HashSet::new();
     let mut clients = 0;
-    for Object(row) in &listing.sessions {
+    for Object(row) in &mut listing.sessions {
+        // A malformed display label must not hide other recoverable sessions.
+        if !row.origin_hex.is_empty() && row.creator().is_none() {
+            row.origin_hex.clear();
+        }
         if !row.valid() || !ids.insert(&row.id) {
             return Err(InvalidListing);
         }
@@ -250,6 +278,21 @@ mod tests {
 
     fn list(rows: Vec<Value>) -> Result<Vec<RemoteSession>, InvalidListing> {
         parse(&json!({"version": 1, "sessions": rows}).to_string())
+    }
+
+    #[test]
+    fn creator_is_optional_bounded_and_never_changes_the_route() {
+        let old = list(vec![row(1)]).unwrap().remove(0);
+        assert!(old.creator().is_none());
+        let mut new = row(1);
+        new["origin_hex"] = json!("e6898be69cba");
+        let session = list(vec![new.clone()]).unwrap().remove(0);
+        assert_eq!(session.creator().as_deref(), Some("手机"));
+        assert!(session.same_jump(&old));
+        for bad in ["ab0", "ff", "0a", "e280ae", &"61".repeat(65)] {
+            new["origin_hex"] = json!(bad);
+            assert!(list(vec![new.clone()]).unwrap()[0].origin_hex.is_empty());
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ fi
 cd "$root"
 mkdir -p "$out" "$ZIG_LOCAL_CACHE_DIR"
 for arch in x86_64 aarch64; do
-    binary="$out/relay-server-$arch"
+    binary="$out/pico-server-$arch"
     vt="third_party/ghostty/linux-$arch/libghostty-vt.a"
     if [[ ! -f $vt ]]; then
         echo "缺少 $vt，请先运行 bash third_party/ghostty/rebuild.sh --linux-only" >&2
@@ -29,15 +29,15 @@ for arch in x86_64 aarch64; do
     fi
     "$ZIG" cc -target "$arch-linux-musl" -static -std=c11 -Oz -s -Wall -Wextra -Werror \
         -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,noexecstack \
-        -DGHOSTTY_STATIC -I third_party/ghostty/include server/src/relay-server.c "$vt" -lc -o "$binary"
+        -DGHOSTTY_STATIC -I third_party/ghostty/include server/src/pico-server.c "$vt" -lc -o "$binary"
     file "$binary"
     if readelf -ld "$binary" | grep -Eq 'NEEDED|INTERP'; then
         echo "服务端不能依赖动态加载器" >&2
         exit 1
     fi
-    LC_ALL=C grep -aFq 'Relay SSH managed file: relay-server v1' "$binary"
+    LC_ALL=C grep -aFq 'pico managed file: pico-server v1' "$binary"
     sha256sum "$binary"
     if "$check"; then
-        cmp "$assets/relay-server-$arch" "$binary"
+        cmp "$assets/pico-server-$arch" "$binary"
     fi
 done
