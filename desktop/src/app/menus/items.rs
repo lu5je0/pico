@@ -10,6 +10,33 @@ fn matches_route(p: &Profile, row: &RemoteSession) -> bool {
         if a.port == 0 { 22 } else { a.port },
     )
 }
+// Only a live gateway listing can supply a destination missing on this device.
+// A saved route owns its rows even if persistence was explicitly turned off.
+fn gateway_sessions<'a>(
+    settings: &'a Settings,
+    live: &'a HashMap<String, Vec<RemoteSession>>,
+    open: &'a terminal::OpenSessions,
+) -> impl Iterator<Item = (&'a Profile, &'a RemoteSession)> {
+    settings
+        .servers
+        .iter()
+        .filter(|p| p.persistent && p.jump.is_none())
+        .flat_map(move |gateway| {
+            live.get(&gateway.id)
+                .into_iter()
+                .flatten()
+                .filter(move |row| {
+                    row.port != 0
+                        && !open.contains(Some(&gateway.address), &row.id)
+                        && !settings
+                            .servers
+                            .iter()
+                            .any(|p| p.jump.as_ref() == Some(&gateway.id) && matches_route(p, row))
+                })
+                .map(move |row| (gateway, row))
+        })
+}
+
 fn mark(on: bool) -> &'static str {
     if on { "已开启" } else { "关闭" }
 }
@@ -37,7 +64,11 @@ impl Desktop {
                     })
                 })
         });
-        if remote {
+        if remote
+            || gateway_sessions(&self.settings, &self.live, open)
+                .next()
+                .is_some()
+        {
             Some(sessions::REMOTE_DOT)
         } else if self
             .local_sessions
@@ -130,6 +161,18 @@ impl Desktop {
                 for h in handles.iter().filter(|h| h.profile == p.id) {
                     add(&h.id, None)
                 }
+            }
+        }
+        for (gateway, row) in gateway_sessions(&self.settings, &self.live, open) {
+            if seen.insert((gateway.id.clone(), row.id.clone())) {
+                let session = sessions::GatewaySession::new(gateway, row);
+                let name = format!("{} · 经 {}", session.label(), gateway.name);
+                items.push(self.session_item(
+                    SessionSource::Jump(session.into()),
+                    &name,
+                    &row.id,
+                    Some(row),
+                ));
             }
         }
         items
@@ -244,7 +287,7 @@ impl Desktop {
                     "close",
                     match source {
                         SessionSource::Local => "结束本地会话",
-                        SessionSource::Ssh(_) => "结束远端会话",
+                        SessionSource::Ssh(_) | SessionSource::Jump(_) => "结束远端会话",
                     },
                     "",
                     End,
@@ -381,5 +424,44 @@ impl Desktop {
             })
         }
         rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashMap, Profile, Settings, gateway_sessions, sessions, terminal};
+    #[test]
+    fn gateway_only_lists_unsaved_jump_destinations() {
+        let mut settings = Settings::default();
+        let gateway: Profile =
+            serde_json::from_str(r#"{"name":"gateway","id":"g","host":"gw"}"#).unwrap();
+        settings.servers.push(gateway.clone());
+        let live = HashMap::from([("g".to_owned(), pico_core::sessions::parse(&serde_json::json!({
+            "version":1, "sessions":[
+                {"id":"a".repeat(32),"pid":12,"clients":0,"rows":24,"cols":80,"host":"","user":"","port":0,"last_activity":1},
+                {"id":"b".repeat(32),"pid":13,"clients":1,"rows":24,"cols":80,"host":"::1","user":"dev","port":2200,"last_activity":1}
+            ]
+        }).to_string()).unwrap())]);
+        let open = terminal::OpenSessions::default();
+        let visible = |settings: &Settings| {
+            gateway_sessions(settings, &live, &open)
+                .map(|(p, r)| sessions::GatewaySession::new(p, r).label())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible(&settings), ["dev@[::1]:2200"]);
+        settings.servers[0].persistent = false;
+        assert!(visible(&settings).is_empty());
+        settings.servers[0].persistent = true;
+        settings.servers.push(
+            serde_json::from_str(
+                r#"{"name":"box","id":"b","jump":"g","user":"dev","host":"[::1]","port":2200}"#,
+            )
+            .unwrap(),
+        );
+        assert!(visible(&settings).is_empty());
+        settings.servers[1].persistent = false;
+        assert!(visible(&settings).is_empty());
+        settings.servers[1].address.port = 22;
+        assert_eq!(visible(&settings).len(), 1);
     }
 }

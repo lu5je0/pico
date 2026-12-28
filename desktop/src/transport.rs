@@ -39,6 +39,8 @@ pub enum Relay {
     Install(String),
     /// Resume and End never create a new session if the ID is gone.
     Resume(String),
+    /// An existing jump PTY discovered on a gateway, never a new login.
+    JoinJump(std::sync::Arc<RemoteSession>),
     End(String),
 }
 

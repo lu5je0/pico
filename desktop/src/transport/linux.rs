@@ -488,6 +488,7 @@ impl Worker {
                 }
             }
             Relay::Install(_) => anyhow::bail!("本地持久化无需安装"),
+            Relay::JoinJump(_) => anyhow::bail!("跳板会话需要 SSH"),
         }
         self.running()?;
         self.direct_shell(cwd)

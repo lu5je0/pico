@@ -10,7 +10,7 @@ const MAX_SESSIONS: usize = 24;
 pub const MAX_CLIENTS: u32 = 16;
 const MAX_TOTAL_CLIENTS: u32 = 48 - 4;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteSession {
     pub id: String,
