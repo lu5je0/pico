@@ -67,7 +67,7 @@ impl Desktop {
             .pr(px(5.))
             .items_center()
             .bg(rgb(bg))
-            .text_size(px(if MAC { 12. } else { 14. }))
+            .text_size(px(self.settings.tab_font_size))
             .line_height(px(20.))
             .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, w, cx| {
                 let dy = e.delta.pixel_delta(px(20.)).y;

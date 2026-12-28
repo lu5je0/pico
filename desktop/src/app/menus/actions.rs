@@ -153,11 +153,12 @@ impl Desktop {
                 self.reload(w, cx)?;
                 self.popup(Layer::Keys, w, cx)
             }
-            Font(_) | Padding(_) | Inset(..) | ResetInsets | StepResize | Vsync
+            Font(_) | TabFont(_) | Padding(_) | Inset(..) | ResetInsets | StepResize | Vsync
             | LocalPersistence => {
                 let mut s = self.settings.clone();
                 match op {
                     Font(d) => s.font_size = (s.font_size + d).clamp(6., 40.),
+                    TabFont(d) => s.tab_font_size = (s.tab_font_size + d).clamp(9., 18.),
                     Padding(d) => s.padding = (s.padding + d).clamp(0., 32.),
                     Inset(side, delta) => {
                         let edge = side.value(&mut s.safe_area);

@@ -20,7 +20,7 @@ macOS 用 `⌘+`、`⌘-` 和 `⌘0`，Linux 用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0
 
 新启动的本地 Shell 可以通过 `TERM_PROGRAM=pico` 识别终端，`TERM` 保持 `xterm-256color`。普通 SSH 需要目标 sshd 接受 `TERM_PROGRAM`。已有 Shell 的环境不会随客户端更新。Neovim 启用 Kitty 键盘协议后，未绑定的 Command 字母和数字会以 Super 修饰键传入，例如 `<D-i>`。
 
-每个分屏单独处理 `OSC 1337;SetUserVar=tui-bridge=<base64>`。只识别 JSON 中 `module` 为 `ime` 的 `normal`（暂停输入法）与 `insert`（允许输入法）。退出编辑器时发送 `insert`，或用 `Ctrl+B I` 重新启用。不会切换系统全局输入源。
+输入法开关由模式和焦点变化直接更新，不依赖下一帧重绘。每个分屏单独处理 `OSC 1337;SetUserVar=tui-bridge=<base64>`。只识别 JSON 中 `module` 为 `ime` 的 `normal`（暂停输入法）与 `insert`（允许输入法）。退出编辑器时发送 `insert`，或用 `Ctrl+B I` 重新启用。不会切换系统全局输入源。
 
 ## 本地终端持久化
 
@@ -102,6 +102,7 @@ map alt+t no_op
 
 ```toml
 font_size = 12.5
+tab_font_size = 14
 padding = 0
 step_resize = true
 safe_area = { top = 0, right = 0, bottom = 0, left = 0 }
@@ -117,10 +118,11 @@ font_size = 13
 vsync = true
 ```
 
-- 全局项放在第一条 `[[rules]]` 前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`padding`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
+- 全局项放在第一条 `[[rules]]` 前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`tab_font_size`、`padding`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
 - 同一条规则的条件需全部满足。省略的条件不限，数组内任意值匹配即可。`host` 匹配本机短主机名，忽略大小写，与 SSH 目标无关。`os` 可选 `linux` 或 `macos`。
 - `screen = "main"` 指内置屏，`"external"` 指外接屏，和主屏幕设置无关。macOS 使用系统的内置标记，Linux 将 eDP、LVDS、DSI 接口识别为内置屏。无法获得屏幕信息时仅匹配不限制屏幕的规则。Wayland 跨屏时，在窗口完全离开原屏幕后切换。
 - 每个配置项从上到下取首条匹配且包含该项的规则，未覆盖的项使用全局值。`safe_area` 整体匹配，四边以逻辑像素为单位。将更具体的规则排在前面。
+- `tab_font_size` 单独控制标签标题，范围为 9–18 逻辑像素，macOS 默认 12，Linux 默认 14。「外观」中每次调节 0.5，保存到对应规则。标签栏高度固定，临时缩放只调节终端正文。
 - 每个窗口独立匹配。跨屏移动会保留临时缩放的增减量，复位键恢复当前屏幕的配置字号。菜单保存只更新该项所属的规则或全局值，编辑服务器不会改写 TOML。未指定字号时 Linux 为 12.5 pt，macOS 为 14 pt。
 
 把文件或文件夹拖到指定分屏，会按顺序粘贴带 Shell 转义的本机绝对路径。不会读取文件内容、上传文件或自动发送回车。SSH 终端收到的仍是本机路径。含换行或控制字符的文件名会使整次拖放取消。
