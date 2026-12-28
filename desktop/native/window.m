@@ -20,6 +20,48 @@ void pico_window_style(void *view, double dx, double dy) {
     if (!NSEqualSizes(step,window.contentResizeIncrements)) window.contentResizeIncrements = step;
 }
 
+// AppKit computes draggable titlebar regions before GPUI dispatches mouseDown.
+// Only the controls own this transparent hit view. The blank titlebar retains
+// its normal window drag and the traffic lights keep their native hit targets.
+@interface PicoTabControls : NSView
+@property(nonatomic, weak) NSView *target;
+@end
+
+@implementation PicoTabControls
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return [self.target acceptsFirstMouse:e]; }
+- (void)mouseDown:(NSEvent *)e { [self.target mouseDown:e]; }
+- (void)mouseDragged:(NSEvent *)e { [self.target mouseDragged:e]; }
+- (void)mouseUp:(NSEvent *)e { [self.target mouseUp:e]; }
+- (void)mouseMoved:(NSEvent *)e { [self.target mouseMoved:e]; }
+- (void)rightMouseDown:(NSEvent *)e { [self.target rightMouseDown:e]; }
+- (void)rightMouseUp:(NSEvent *)e { [self.target rightMouseUp:e]; }
+- (void)otherMouseDown:(NSEvent *)e { [self.target otherMouseDown:e]; }
+- (void)otherMouseUp:(NSEvent *)e { [self.target otherMouseUp:e]; }
+- (void)scrollWheel:(NSEvent *)e { [self.target scrollWheel:e]; }
+@end
+
+void pico_tab_controls(void *view, double left, double right, double height) {
+    NSView *target = (__bridge NSView *)view;
+    NSView *bar = [target.window standardWindowButton:NSWindowCloseButton].superview;
+    if (!bar) return;
+    PicoTabControls *controls = nil;
+    for (NSView *child in bar.subviews) {
+        if ([child isKindOfClass:PicoTabControls.class]) {
+            controls = (PicoTabControls *)child;
+            break;
+        }
+    }
+    if (!controls) {
+        controls = [[PicoTabControls alloc] initWithFrame:NSZeroRect];
+        controls.target = target;
+        [bar addSubview:controls];
+    }
+    NSRect rect = NSMakeRect(left, NSMaxY(target.bounds) - height, right - left, height);
+    NSRect frame = [bar convertRect:rect fromView:target];
+    if (!NSEqualRects(controls.frame, frame)) controls.frame = frame;
+}
+
 bool pico_window_resizing(void *view) {
     return ((__bridge NSView *)view).inLiveResize;
 }

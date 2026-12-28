@@ -10,6 +10,7 @@ use std::ffi::c_void;
 unsafe extern "C" {
     fn pico_window_prepare();
     fn pico_window_style(view: *mut c_void, dx: f64, dy: f64);
+    fn pico_tab_controls(view: *mut c_void, left: f64, right: f64, height: f64);
     fn pico_window_resizing(view: *mut c_void) -> bool;
     fn pico_tab_target(view: *mut c_void, x: *mut f64, y: *mut f64) -> isize;
     fn pico_window_number(view: *mut c_void) -> isize;
@@ -73,6 +74,12 @@ pub(super) fn style(w: &Window, step: Option<(f32, f32)>) {
         unsafe { pico_window_style(view, dx as f64, dy as f64) }
     }
 }
+pub(super) fn tab_controls(w: &Window, left: f32, right: f32, height: f32) {
+    if let Some(view) = view(w) {
+        unsafe { pico_tab_controls(view, left.into(), right.into(), height.into()) }
+    }
+}
+
 pub(super) fn resizing(w: &Window) -> bool {
     view(w).is_some_and(|v| unsafe { pico_window_resizing(v) })
 }
