@@ -62,7 +62,7 @@ pico --local-server stop --all
 | Ctrl+B Q / Shift+Q / M | 移到新标签、新窗口或已有标签 |
 | Ctrl+B X | 关闭当前分屏 |
 | Ctrl+B Ctrl+B | 向终端发送 Ctrl+B |
-| Ctrl+Shift+C / V | 复制选区或粘贴 |
+| Ctrl+Shift+C / V，macOS 也可用 ⌘C / ⌘V | 复制选区或粘贴 |
 | Ctrl+Shift+加号 / 减号 / 0 | 临时调节或重置字号 |
 | Ctrl+, | 打开设置 |
 
