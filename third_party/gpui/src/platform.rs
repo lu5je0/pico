@@ -497,6 +497,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_hovered(&self) -> bool;
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn set_ime_enabled(&self, enabled: bool);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn display_is_builtin(&self) -> Option<bool>;
     fn set_vsync(&self, _enabled: bool) {}
     fn minimize(&self);
     fn zoom(&self);

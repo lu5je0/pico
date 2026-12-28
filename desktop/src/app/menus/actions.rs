@@ -37,7 +37,7 @@ impl Desktop {
             }
             Refresh => self.refresh_sessions(cx),
             Reload => {
-                self.reload(cx)?;
+                self.reload(w, cx)?;
                 self.refresh_sessions(cx);
                 self.dismiss(w, cx)
             }
@@ -69,8 +69,8 @@ impl Desktop {
                         anyhow::bail!("请先取消其他服务器对这台跳板机的引用")
                     }
                     next.servers.retain(|v| &v.id != id);
-                    next.save()?;
-                    self.settings = next;
+                    next.save_servers()?;
+                    self.settings.servers = next.servers;
                     self.live.remove(id);
                     cx.background_executor()
                         .spawn(async move {
@@ -114,8 +114,8 @@ impl Desktop {
                         .context("配置不存在")?;
                     p.persistent = true;
                     let p = p.clone();
-                    next.save()?;
-                    self.settings = next;
+                    next.save_servers()?;
+                    self.settings.servers = next.servers;
                     self.connect(&p, Some(Relay::Install(transport::session_id())), w, cx)
                 }
             }
@@ -150,12 +150,12 @@ impl Desktop {
                 }
                 cfg.push_str(&format!("\n{}\n", entry.trim()));
                 config::save_keys(&cfg)?;
-                self.reload(cx)?;
+                self.reload(w, cx)?;
                 self.popup(Layer::Keys, w, cx)
             }
             Font(_) | Padding(_) | Inset(..) | ResetInsets | StepResize | Vsync
             | LocalPersistence => {
-                let mut s = Settings::load()?;
+                let mut s = self.settings.clone();
                 match op {
                     Font(d) => s.font_size = (s.font_size + d).clamp(6., 40.),
                     Padding(d) => s.padding = (s.padding + d).clamp(0., 32.),
@@ -169,34 +169,23 @@ impl Desktop {
                     LocalPersistence => s.local_persistence = !s.local_persistence,
                     _ => unreachable!(),
                 }
-                s.save()?;
+                s.save_preferences()?;
+                let delta = if matches!(op, Font(_)) {
+                    0.
+                } else {
+                    self.pt - self.settings.font_size
+                };
                 self.settings = s;
-                if matches!(op, Font(_) | Padding(_)) {
-                    self.zoom(self.settings.font_size, cx);
-                }
-                if matches!(op, Vsync) {
-                    self.sync_vsync(cx);
-                }
+                w.set_vsync(self.settings.vsync);
+                self.zoom(self.settings.font_size + delta, cx);
+                self.sync_layout(cx);
                 if matches!(op, LocalPersistence) {
-                    let enabled = self.settings.local_persistence;
                     self.message = "仅影响新终端，原会话仍可恢复。".into();
-                    cx.defer(move |cx| {
-                        for win in cx
-                            .windows()
-                            .into_iter()
-                            .filter_map(|h| h.downcast::<Desktop>())
-                        {
-                            let _ = win.update(cx, |other, _, cx| {
-                                other.settings.local_persistence = enabled;
-                                cx.notify();
-                            });
-                        }
-                    });
                 }
             }
             Stop(source, token) => self.popup(Layer::End(source, token), w, cx),
             ForgetHandle(profile, token) => {
-                self.settings.forget(&profile, &token)?;
+                config::forget(&profile, &token)?;
                 self.popup(Layer::Sessions, w, cx);
             }
             End => match &self.overlay {

@@ -173,6 +173,8 @@ fn start() -> Result<UnixStream> {
     let mut cmd = Command::new(env::current_exe()?);
     cmd.args(["--local-server", "serve"])
         .env("SHELL", super::linux::login_shell())
+        .env("TERM_PROGRAM", "pico")
+        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
         .env_remove("LINES")
         .env_remove("COLUMNS")
         .env_remove("SSH_TTY")

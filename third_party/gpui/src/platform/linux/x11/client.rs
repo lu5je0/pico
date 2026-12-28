@@ -618,7 +618,14 @@ impl X11Client {
 
             for event in events.into_iter() {
                 let mut state = self.0.borrow_mut();
-                if !state.has_xim() {
+                let bypass = match &event {
+                    Event::KeyPress(key) | Event::KeyRelease(key) => state
+                        .windows
+                        .get(&key.event)
+                        .is_some_and(|w| !w.window.state.borrow().ime_enabled),
+                    _ => false,
+                };
+                if bypass || !state.has_xim() {
                     drop(state);
                     self.handle_event(event);
                     continue;

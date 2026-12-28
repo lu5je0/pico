@@ -495,6 +495,7 @@ impl Render for Pane {
                     |_, _, _| (),
                     move |bounds, _, w, cx| {
                         if focus.is_focused(w) {
+                            w.set_ime_enabled(entity.read(cx).ime_enabled());
                             w.handle_input(
                                 &focus,
                                 ElementInputHandler::new(bounds, entity.clone()),

@@ -401,6 +401,7 @@ struct MacWindowState {
     should_close_callback: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
     appearance_changed_callback: Option<Box<dyn FnMut()>>,
+    ime_enabled: bool,
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
     synthetic_drag_counter: usize,
@@ -704,6 +705,7 @@ impl MacWindow {
                 should_close_callback: None,
                 close_callback: None,
                 appearance_changed_callback: None,
+                ime_enabled: true,
                 input_handler: None,
                 last_key_equivalent: None,
                 synthetic_drag_counter: 0,
@@ -1052,6 +1054,16 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn display_is_builtin(&self) -> Option<bool> {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGDisplayIsBuiltin(display: u32) -> u32;
+        }
+        let id = self.display()?.id();
+        // SAFETY: macOS PlatformDisplay IDs are CGDirectDisplayIDs.
+        Some(unsafe { CGDisplayIsBuiltin(id.0) } != 0)
+    }
+
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         unsafe {
             let screen = self.0.lock().native_window.screen();
@@ -1108,6 +1120,10 @@ impl PlatformWindow for MacWindow {
                 on: modifiers.contains(NSEventModifierFlags::NSAlphaShiftKeyMask),
             }
         }
+    }
+
+    fn set_ime_enabled(&self, enabled: bool) {
+        self.0.as_ref().lock().ime_enabled = enabled;
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
@@ -1695,7 +1711,11 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                 return NO;
             }
 
+            let ime_enabled = lock.ime_enabled;
             drop(lock);
+            if !ime_enabled {
+                return run_callback(PlatformInput::KeyDown(key_down_event));
+            }
 
             let is_composing =
                 with_input_handler(this, |input_handler| input_handler.marked_text_range())
@@ -1971,10 +1991,10 @@ extern "C" fn window_did_move(this: &Object, _: Sel, _: id) {
     }
 }
 
-extern "C" fn window_did_change_screen(this: &Object, _: Sel, _: id) {
+extern "C" fn window_did_change_screen(this: &Object, selector: Sel, notification: id) {
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
-    lock.start_display_link();
+    window_state.as_ref().lock().start_display_link();
+    window_did_move(this, selector, notification);
 }
 
 extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) {

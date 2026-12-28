@@ -25,17 +25,26 @@ fn address(p: &Profile) -> String {
     addr
 }
 impl Desktop {
-    pub(in crate::app) fn session_dot(&self) -> Option<u32> {
+    pub(in crate::app) fn session_dot(&self, cx: &App) -> Option<u32> {
+        let open = cx.global::<terminal::OpenSessions>();
         let remote = self.settings.servers.iter().any(|p| {
             p.persistent
-                && self
-                    .live
-                    .get(&first_hop(p))
-                    .is_some_and(|r| r.iter().any(|v| matches_route(p, v)))
+                && self.live.get(&first_hop(p)).is_some_and(|r| {
+                    r.iter().any(|v| {
+                        matches_route(p, v)
+                            && !open
+                                .contains(Some(&self.settings.via(p).unwrap_or(p).address), &v.id)
+                    })
+                })
         });
         if remote {
             Some(sessions::REMOTE_DOT)
-        } else if !self.local_sessions.rows.is_empty() {
+        } else if self
+            .local_sessions
+            .rows
+            .iter()
+            .any(|r| !open.contains(None, &r.id))
+        {
             Some(sessions::LOCAL_DOT)
         } else {
             None
@@ -47,14 +56,8 @@ impl Desktop {
         name: &str,
         id: &str,
         row: Option<&RemoteSession>,
-        cx: &App,
     ) -> Item {
-        let action = if self
-            .open_session(&source, id, cx)
-            .is_some_and(|(_, v)| v.read(cx).exit.is_none())
-        {
-            "切换"
-        } else if row.is_some_and(|r| r.clients > 0) {
+        let action = if row.is_some_and(|r| r.clients > 0) {
             "加入"
         } else {
             "恢复"
@@ -90,8 +93,12 @@ impl Desktop {
     }
     fn recovery(&self, cx: &App) -> Vec<Item> {
         let mut items = Vec::new();
+        let open = cx.global::<terminal::OpenSessions>();
         for row in &self.local_sessions.rows {
-            items.push(self.session_item(SessionSource::Local, "本机", &row.id, Some(row), cx));
+            if open.contains(None, &row.id) {
+                continue;
+            }
+            items.push(self.session_item(SessionSource::Local, "本机", &row.id, Some(row)));
         }
         let mut seen = std::collections::HashSet::new();
         let handles = self.settings.handles();
@@ -101,7 +108,9 @@ impl Desktop {
             }
             let key = first_hop(p);
             let mut add = |id: &str, row: Option<&RemoteSession>| {
-                if seen.insert((key.clone(), id.to_owned())) {
+                if !open.contains(Some(&self.settings.via(p).unwrap_or(p).address), id)
+                    && seen.insert((key.clone(), id.to_owned()))
+                {
                     items.push(self.session_item(
                         SessionSource::Ssh(p.id.clone()),
                         &match self.settings.via(p) {
@@ -110,7 +119,6 @@ impl Desktop {
                         },
                         id,
                         row,
-                        cx,
                     ));
                 }
             };
@@ -135,7 +143,7 @@ impl Desktop {
                 rows.push(Item::new(
                     "history",
                     "恢复会话",
-                    if self.session_dot().is_some() {
+                    if self.session_dot(cx).is_some() {
                         "有会话"
                     } else {
                         ""

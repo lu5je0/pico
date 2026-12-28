@@ -259,6 +259,7 @@ pub struct X11WindowState {
     scale_factor: f32,
     renderer: BladeRenderer,
     display: Rc<dyn PlatformDisplay>,
+    pub(super) ime_enabled: bool,
     input_handler: Option<PlatformInputHandler>,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
@@ -675,6 +676,7 @@ impl X11WindowState {
                 scale_factor,
                 renderer,
                 atoms: *atoms,
+                ime_enabled: true,
                 input_handler: None,
                 active: false,
                 hovered: false,
@@ -1232,6 +1234,27 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().appearance
     }
 
+    fn display_is_builtin(&self) -> Option<bool> {
+        use x11rb::protocol::randr::ConnectionExt as _;
+        let state = self.0.state.borrow();
+        let conn = &self.0.xcb;
+        let monitors = conn.randr_get_monitors(state.x_root_window, true).ok()?.reply().ok()?;
+        let rect = state.bounds.map(|p| (p.0 * state.scale_factor).round() as i32);
+        let overlap = |a: i32, size: i32, b: i16, len: u16| {
+            let b = i32::from(b);
+            ((a + size).min(b + i32::from(len)) - a.max(b)).max(0)
+        };
+        let (area, mon) = monitors.monitors.iter().map(|m| {
+            let w = overlap(rect.origin.x, rect.size.width, m.x, m.width);
+            let h = overlap(rect.origin.y, rect.size.height, m.y, m.height);
+            (i64::from(w) * i64::from(h), m)
+        }).max_by_key(|(area, _)| *area)?;
+        if area == 0 { return None; }
+        let info = conn.randr_get_output_info(*mon.outputs.first()?, x11rb::CURRENT_TIME)
+            .ok()?.reply().ok()?;
+        super::super::builtin_connector(std::str::from_utf8(&info.name).ok()?)
+    }
+
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         Some(self.0.state.borrow().display.clone())
     }
@@ -1267,6 +1290,10 @@ impl PlatformWindow for X11Window {
             .upgrade()
             .map(|ref_cell| ref_cell.borrow().capslock)
             .unwrap_or_default()
+    }
+
+    fn set_ime_enabled(&self, enabled: bool) {
+        self.0.state.borrow_mut().ime_enabled = enabled;
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {

@@ -115,7 +115,8 @@ impl Desktop {
                             target.activate_window();
                         })
                     } else if s.tabs.len() > 1 {
-                        create_window(First::Detached(tab, s.pt), cx).map(|_| ())
+                        create_window(First::Detached(tab, s.pt - s.settings.font_size), cx)
+                            .map(|_| ())
                     } else {
                         return;
                     };

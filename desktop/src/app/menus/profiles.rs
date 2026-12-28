@@ -84,7 +84,7 @@ impl Desktop {
         }
         settings.check()?;
         if !changed {
-            settings.save()?;
+            settings.save_servers()?;
             self.saved(settings, p, connect, w, cx);
             return Ok(());
         }
@@ -104,7 +104,7 @@ impl Desktop {
                             .unwrap()
                             .address = p.address.clone();
                     }
-                    if let Err(e) = settings.save() {
+                    if let Err(e) = settings.save_servers() {
                         if !password.is_empty() {
                             let _ = transport::clear_password(&p.address);
                         }
@@ -138,7 +138,7 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings = settings;
+        self.settings.servers = settings.servers;
         self.live.clear();
         self.refresh_sessions(cx);
         if connect {

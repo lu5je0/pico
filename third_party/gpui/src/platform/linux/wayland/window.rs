@@ -98,6 +98,7 @@ pub struct WaylandWindowState {
     renderer: BladeRenderer,
     bounds: Bounds<Pixels>,
     scale: f32,
+    ime_enabled: bool,
     input_handler: Option<PlatformInputHandler>,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
@@ -174,6 +175,7 @@ impl WaylandWindowState {
             renderer,
             bounds: options.bounds,
             scale: 1.0,
+            ime_enabled: true,
             input_handler: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
@@ -202,20 +204,14 @@ impl WaylandWindowState {
     }
 
     pub fn primary_output_scale(&mut self) -> i32 {
-        let mut scale = 1;
-        let mut current_output = self.display.take();
-        for (id, output) in self.outputs.iter() {
-            if let Some((_, output_data)) = &current_output {
-                if output.scale > output_data.scale {
-                    current_output = Some((id.clone(), output.clone()));
-                }
-            } else {
-                current_output = Some((id.clone(), output.clone()));
-            }
-            scale = scale.max(output.scale);
+        // Keep the entered output while straddling two displays. Never keep
+        // an output after Leave. Buffer scale is separate from screen identity.
+        if self.display.as_ref().is_none_or(|(id, _)| !self.outputs.contains_key(id)) {
+            self.display = self.outputs.iter()
+                .min_by_key(|(id, _)| id.protocol_id())
+                .map(|(id, output)| (id.clone(), output.clone()));
         }
-        self.display = current_output;
-        scale
+        self.outputs.values().map(|o| o.scale).max().unwrap_or(1).max(1)
     }
 
     pub fn inset(&self) -> Pixels {
@@ -341,6 +337,10 @@ impl WaylandWindow {
 }
 
 impl WaylandWindowStatePtr {
+    pub(super) fn ime_enabled(&self) -> bool {
+        self.state.borrow().ime_enabled
+    }
+
     pub fn handle(&self) -> AnyWindowHandle {
         self.state.borrow().handle
     }
@@ -590,34 +590,27 @@ impl WaylandWindowStatePtr {
         let mut state = self.state.borrow_mut();
 
         match event {
-            wl_surface::Event::Enter { output } => {
-                let id = output.id();
-
-                let Some(output) = outputs.get(&id) else {
-                    return;
-                };
-
-                state.outputs.insert(id, output.clone());
-
+            wl_surface::Event::Enter { .. } | wl_surface::Event::Leave { .. } => {
+                let previous = state.display.as_ref().map(|(id, _)| id.clone());
+                if let wl_surface::Event::Enter { output } = event {
+                    let id = output.id();
+                    let Some(output) = outputs.get(&id) else { return; };
+                    state.outputs.insert(id, output.clone());
+                } else if let wl_surface::Event::Leave { output } = event {
+                    state.outputs.remove(&output.id());
+                }
                 let scale = state.primary_output_scale();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
+                let changed = state.display.as_ref().is_some_and(|(id, _)| previous.as_ref() != Some(id));
+                let rescale = state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE;
+                if rescale {
                     state.surface.set_buffer_scale(scale);
-                    drop(state);
+                }
+                drop(state);
+                if rescale {
                     self.rescale(scale as f32);
                 }
-            }
-            wl_surface::Event::Leave { output } => {
-                state.outputs.remove(&output.id());
-
-                let scale = state.primary_output_scale();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
-                    drop(state);
-                    self.rescale(scale as f32);
+                if changed && let Some(callback) = self.callbacks.borrow_mut().moved.as_mut() {
+                    callback();
                 }
             }
             wl_surface::Event::PreferredBufferScale { factor } => {
@@ -879,6 +872,11 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().appearance
     }
 
+    fn display_is_builtin(&self) -> Option<bool> {
+        let state = self.borrow();
+        super::super::builtin_connector(state.display.as_ref()?.1.name.as_deref()?)
+    }
+
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         let state = self.borrow();
         state.display.as_ref().map(|(id, display)| {
@@ -905,6 +903,17 @@ impl PlatformWindow for WaylandWindow {
 
     fn capslock(&self) -> Capslock {
         self.borrow().client.get_client().borrow().capslock
+    }
+
+    fn set_ime_enabled(&self, enabled: bool) {
+        let mut state = self.borrow_mut();
+        if state.ime_enabled == enabled {
+            return;
+        }
+        state.ime_enabled = enabled;
+        let client = state.client.clone();
+        drop(state);
+        client.sync_ime(&self.0, enabled);
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {

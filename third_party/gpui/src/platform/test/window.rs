@@ -289,6 +289,10 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn set_ime_enabled(&self, _: bool) {}
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn display_is_builtin(&self) -> Option<bool> { None }
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

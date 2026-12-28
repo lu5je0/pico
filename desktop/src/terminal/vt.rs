@@ -257,6 +257,7 @@ unsafe extern "C" {
     fn paw_vt_write(v: *mut c_void, bytes: *const u8, n: usize, len: *mut usize) -> *const u8;
     fn paw_vt_resize(v: *mut c_void, cols: u16, rows: u16, width: u16, height: u16) -> bool;
     fn paw_vt_scroll(v: *mut c_void, lines: i32, bottom: bool) -> bool;
+    fn paw_vt_kitty_keyboard(v: *const c_void) -> bool;
     fn paw_vt_mode(v: *const c_void, number: u16) -> bool;
     fn paw_vt_title(v: *const c_void, len: *mut usize) -> *const u8;
     fn paw_vt_frame(v: *mut c_void, info: *mut FrameInfo) -> *const RenderCell;
@@ -375,6 +376,11 @@ impl Terminal {
     pub fn bottom(&mut self) -> bool {
         // SAFETY: The owned handle is live for the duration of the call.
         unsafe { paw_vt_scroll(self.native.as_ptr(), 0, true) }
+    }
+
+    pub fn kitty_keyboard(&self) -> bool {
+        // SAFETY: Read-only query on the active screen of a live terminal.
+        unsafe { paw_vt_kitty_keyboard(self.native.as_ptr()) }
     }
 
     /// Query a DEC private mode, e.g. 1 for cursor keys or 2004 for bracketed paste.
@@ -780,6 +786,16 @@ mod tests {
         vt.write(b"abcdef");
         assert_eq!(vt.frame().ime_cell(), Some((0, 2)));
     }
+    #[test]
+    fn kitty_keyboard_follows_foreground_application() {
+        let mut vt = Terminal::new(80, 24);
+        assert!(!vt.kitty_keyboard());
+        vt.write(b"\x1b[>1u");
+        assert!(vt.kitty_keyboard());
+        vt.write(b"\x1b[<u");
+        assert!(!vt.kitty_keyboard());
+    }
+
     #[test]
     fn mode_2048_reports_resize_without_waiting_for_pty_output() {
         let mut vt = Terminal::new(80, 24);

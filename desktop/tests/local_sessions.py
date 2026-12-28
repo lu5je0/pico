@@ -35,7 +35,7 @@ signal.alarm(60)  # Bound orphan lifetime even if the test runner is interrupted
 tty.setraw(0)
 base = Path(__file__).parent
 pid = os.getpid()
-if not os.isatty(1):
+if not os.isatty(1) or os.getenv('TERM_PROGRAM') != 'pico':
     raise SystemExit(71)
 (base / ("child-" + str(pid))).write_text(str(Path.cwd()), encoding="utf-8")
 os.write(1, f"READY:{pid}!".encode())

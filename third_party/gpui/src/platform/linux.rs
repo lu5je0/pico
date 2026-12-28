@@ -1,3 +1,14 @@
+// Panel connectors are independent of which output is configured as primary.
+fn builtin_connector(name: &str) -> Option<bool> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(["eDP", "LVDS", "DSI"].iter().any(|p| {
+        name.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p))
+    }))
+}
+
 mod dispatcher;
 mod headless;
 mod keyboard;

@@ -40,6 +40,10 @@ archive when updating.
   window lifecycle and input. Rebuild both Android JNI libraries with
   `bash tools/build-gpui.sh` after changing scene layout or batching.
 
+- `Window::display_is_builtin` distinguishes internal panels from external
+  outputs on macOS, Wayland and X11. Check same-scale moves as well as
+  changes in scale. On Wayland the selected output must be dropped on Leave.
+
 For an upgrade, compare the patched files with the pinned source, check whether
 upstream now provides equivalent APIs, then rebuild both desktop packages.
 Test keyboard hotplug, typing latency, rapid output, tab switching and IME.

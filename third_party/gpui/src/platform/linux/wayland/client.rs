@@ -289,9 +289,24 @@ impl WaylandClientStatePtr {
             Some(PendingActivation::Window(window));
     }
 
+    pub(super) fn sync_ime(&self, window: &WaylandWindowStatePtr, enabled: bool) {
+        let client = self.get_client();
+        let focused = client.borrow().keyboard_focused_window.clone();
+        if focused.as_ref().is_some_and(|w| w.ptr_eq(window)) {
+            if enabled {
+                self.enable_ime();
+            } else {
+                self.disable_ime();
+            }
+        }
+    }
+
     pub fn enable_ime(&self) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
+        if state.keyboard_focused_window.as_ref().is_some_and(|w| !w.ime_enabled()) {
+            return;
+        }
         let Some(mut text_input) = state.text_input.take() else {
             return;
         };
@@ -318,6 +333,8 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         state.composing = false;
+        state.ime_pre_edit = None;
+        state.pre_edit_text = None;
         if let Some(text_input) = &state.text_input {
             text_input.disable();
             text_input.commit();

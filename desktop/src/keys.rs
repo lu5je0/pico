@@ -1,4 +1,4 @@
-//! Kitty-style shortcut sequences and legacy terminal keyboard input.
+//! Kitty-style shortcut sequences and terminal keyboard input.
 //! Configuration is data: only the explicitly listed actions are recognized.
 use gpui::{Keystroke, Modifiers};
 use std::collections::HashMap;
@@ -50,9 +50,15 @@ map ctrl+, settings
 "#;
 
 #[cfg(target_os = "macos")]
-const PLATFORM_MAPS: &str = "map command+c copy_to_clipboard\nmap command+v paste_from_clipboard";
+const PLATFORM_MAPS: &str = "map command+c copy_to_clipboard\nmap command+v paste_from_clipboard
+map command+equal increase_font_size
+map command+plus increase_font_size
+map command+minus decrease_font_size
+map command+0 reset_font_size";
 #[cfg(not(target_os = "macos"))]
-const PLATFORM_MAPS: &str = "";
+const PLATFORM_MAPS: &str = "map ctrl+equal increase_font_size
+map ctrl+minus decrease_font_size
+map ctrl+0 reset_font_size";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -418,15 +424,24 @@ fn control_byte(key: &str) -> Option<u8> {
     })
 }
 
-/// Encode a key for a PTY using the legacy xterm protocol. The caller handles
+/// Encode a PTY key after resolving user and application shortcuts. The caller handles
 /// clipboard actions and IME commits separately.
-pub fn encode(event: &Keystroke, application_cursor: bool) -> Vec<u8> {
+pub fn encode(event: &Keystroke, application_cursor: bool, kitty_keyboard: bool) -> Vec<u8> {
     let mods = event.modifiers;
-    if mods.platform || mods.function {
+    if mods.function {
         return Vec::new();
     }
     let key = event.key.as_str();
     let modifier = 1 + mods.shift as u8 + 2 * mods.alt as u8 + 4 * mods.control as u8;
+    if mods.platform {
+        // Kitty Super (Command on macOS) uses bit 3 and the unshifted key.
+        // Never inject these sequences into an application in legacy mode.
+        if kitty_keyboard && key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() {
+            let code = key.as_bytes()[0].to_ascii_lowercase();
+            return format!("\x1b[{code};{}u", modifier + 8).into_bytes();
+        }
+        return Vec::new();
+    }
     if let Some(bytes) = special_key(key, modifier, application_cursor) {
         return bytes;
     }
@@ -478,6 +493,35 @@ mod tests {
     }
 
     #[test]
+    fn chrome_zoom_shortcuts() {
+        let prefix = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let mut keys = KeyMap::default();
+        for (suffix, action) in [
+            ("=", FontIncrease),
+            ("shift-=", FontIncrease),
+            ("+", FontIncrease),
+            ("-", FontDecrease),
+            ("0", FontReset),
+        ] {
+            let name = format!("{prefix}-{suffix}");
+            assert_eq!(keys.press(&key(&name)), Some(action), "{name}");
+        }
+    }
+
+    #[test]
+    fn command_keys_require_negotiated_kitty_mode() {
+        assert_eq!(KeyMap::default().press(&key("cmd-i")), None);
+        assert_eq!(encode(&key("cmd-i"), false, true), b"\x1b[105;9u");
+        assert_eq!(encode(&key("cmd-shift-i"), true, true), b"\x1b[105;10u");
+        assert!(encode(&key("cmd-i"), false, false).is_empty());
+        assert_eq!(encode(&key("ctrl-i"), false, true), b"\t");
+    }
+
+    #[test]
     fn platform_clipboard_respects_overrides_and_preserves_terminal_control_keys() {
         validate(PLATFORM_MAPS).unwrap();
         let mut keys = KeyMap::default();
@@ -489,7 +533,7 @@ mod tests {
         }
         for (binding, byte) in [("ctrl-c", 3), ("ctrl-v", 22)] {
             assert_eq!(keys.press(&key(binding)), None);
-            assert_eq!(encode(&key(binding), false), vec![byte]);
+            assert_eq!(encode(&key(binding), false, false), vec![byte]);
         }
         let mut custom = KeyMap::from_config("map cmd+c new_tab\nmap command+v no_op");
         assert_eq!(custom.press(&key("cmd-c")), Some(NewTab));
@@ -628,7 +672,7 @@ mod tests {
     fn text_modifiers_and_control_bytes() {
         for c in b'a'..=b'z' {
             let binding = format!("ctrl-{}", c as char);
-            assert_eq!(encode(&key(&binding), false), [c & 31]);
+            assert_eq!(encode(&key(&binding), false, false), [c & 31]);
         }
         for (event, bytes) in [
             ("alt-a", "\x1ba"),
@@ -651,11 +695,15 @@ mod tests {
             ("escape", "\x1b"),
             ("cmd-q", ""),
         ] {
-            assert_eq!(encode(&key(event), false), bytes.as_bytes(), "{event}");
+            assert_eq!(
+                encode(&key(event), false, false),
+                bytes.as_bytes(),
+                "{event}"
+            );
         }
         let mut composed = key("a");
         composed.key_char = Some("中文🙂".into());
-        assert_eq!(encode(&composed, false), "中文🙂".as_bytes());
+        assert_eq!(encode(&composed, false, false), "中文🙂".as_bytes());
     }
 
     #[test]
@@ -678,7 +726,11 @@ mod tests {
             ("f5", false, "\x1b[15~"),
             ("ctrl-f12", true, "\x1b[24;5~"),
         ] {
-            assert_eq!(encode(&key(event), app_cursor), bytes.as_bytes(), "{event}");
+            assert_eq!(
+                encode(&key(event), app_cursor, false),
+                bytes.as_bytes(),
+                "{event}"
+            );
         }
     }
 }

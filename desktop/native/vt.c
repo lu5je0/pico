@@ -246,6 +246,13 @@ const uint8_t *paw_vt_title(const PawVt *v, size_t *len) {
     return title.ptr;
 }
 
+bool paw_vt_kitty_keyboard(const PawVt *v) {
+    GhosttyKittyKeyFlags flags = 0;
+    return ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS,
+                                &flags) == GHOSTTY_SUCCESS &&
+           (flags & (GHOSTTY_KITTY_KEY_DISAMBIGUATE | GHOSTTY_KITTY_KEY_REPORT_ALL));
+}
+
 bool paw_vt_mode(const PawVt *v, uint16_t number) {
     if (number > 32767) return false;
     GhosttyTerminalModeConfig mode = {.mode = ghostty_mode_new(number, false)};

@@ -72,6 +72,7 @@ pub(crate) fn open(first: First, cx: &mut App) {
     }
 }
 fn create_window(first: First, cx: &mut App) -> Result<WindowHandle<Desktop>> {
+    let settings = Settings::load()?;
     let margin = if sizing::wayland() {
         2. * chrome::SHADOW_MARGIN
     } else {
@@ -103,17 +104,14 @@ fn create_window(first: First, cx: &mut App) -> Result<WindowHandle<Desktop>> {
         ..Default::default()
     };
     cx.open_window(options, move |w, cx| {
-        cx.new(|cx| Desktop::new(first, w, cx))
+        cx.new(|cx| Desktop::new(first, settings, w, cx))
     })
 }
 
 impl Desktop {
-    fn new(first: First, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(first: First, mut settings: Settings, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut message = String::new();
-        let settings = Settings::load().unwrap_or_else(|e| {
-            message = format!("{e:#}");
-            Settings::default()
-        });
+        settings.select_display(w);
         w.set_vsync(settings.vsync);
         let key_text = config::shortcuts().unwrap_or_else(|e| {
             message = e.to_string();
@@ -148,14 +146,17 @@ impl Desktop {
             resize_grid: None,
             motion: motion::Motion::default(),
         };
+        cx.observe_global::<terminal::OpenSessions>(Self::sessions_changed)
+            .detach();
         match first {
-            First::Detached(tab, pt) => {
-                s.pt = pt;
+            First::Detached(tab, delta) => {
+                s.pt = (s.pt + delta).clamp(6., 40.);
                 s.receive_tab(tab, 0, w, cx);
             }
             First::Pane(p) => {
                 s.watch(&p, w, cx);
-                s.add_tab(p, w, cx)
+                s.add_tab(p, w, cx);
+                s.zoom(s.pt, cx);
             }
             First::Local(cwd) => s.local(cwd, None, w, cx),
             First::Ssh(name) => {
@@ -193,7 +194,13 @@ impl Desktop {
                 w.is_maximized(),
                 w.is_fullscreen(),
             );
-            if bounds == last {
+            let zoom_delta = s.pt - s.settings.font_size;
+            let moved = s.settings.select_display(w);
+            if moved {
+                w.set_vsync(s.settings.vsync);
+                s.zoom(s.settings.font_size + zoom_delta, cx);
+            }
+            if bounds == last && !moved {
                 return;
             }
             let changed = last.0 != bounds.0
@@ -201,7 +208,7 @@ impl Desktop {
                 && last.2 == bounds.2
                 && last.3 == bounds.3;
             last = bounds;
-            if changed {
+            if changed || moved {
                 s.schedule_resize(w, cx);
             }
             if let Some(tab) = s.tabs.get(s.tab) {

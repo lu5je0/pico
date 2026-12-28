@@ -3,7 +3,10 @@
 mod echo;
 mod file_drop;
 pub(crate) mod geometry;
+mod ime;
 mod input;
+mod lifetime;
+pub(crate) use lifetime::OpenSessions;
 mod mouse;
 mod render;
 mod transfer;
@@ -106,6 +109,7 @@ pub struct Pane {
     preedit: String,
     ime: Bounds<Pixels>,
     ime_focused: bool,
+    ime_mode: ime::Ime,
     frame: Option<Frame>,
     generation: u64,
     // Don't let the login shell draw its first prompt using provisional columns.
@@ -130,7 +134,10 @@ impl Pane {
         padding: f32,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.on_release(|p, cx| {
+        let entity = cx.entity_id();
+        OpenSessions::track(&target, cx);
+        cx.on_release(move |p, cx| {
+            OpenSessions::release(entity, p, cx);
             p.textures.release(cx);
         })
         .detach();
@@ -160,6 +167,7 @@ impl Pane {
             preedit: String::new(),
             ime: Bounds::default(),
             ime_focused: false,
+            ime_mode: ime::Ime::default(),
             frame: None,
             generation: 0,
             initial_layout: None,
@@ -228,6 +236,10 @@ impl Pane {
                         for event in std::iter::once(first).chain(remaining).take(32) {
                             match event {
                                 Event::Data(data) => {
+                                    p.ime_mode.feed(&data);
+                                    if p.ime_mode.bypass {
+                                        p.preedit.clear();
+                                    }
                                     let reply = p.vt.write(&data);
                                     if !reply.is_empty() && !p.previewing() {
                                         p.raw(&reply);
@@ -411,9 +423,11 @@ impl Pane {
             _ if matches!(relay, Relay::Off) => Relay::Off,
             _ => Relay::Auto(crate::transport::session_id()),
         };
+        self.ime_mode = ime::Ime::default();
         self.vt = Terminal::new(self.grid.0, self.grid.1);
         self.vt
             .resize(self.grid.0, self.grid.1, self.grid.2, self.grid.3);
+        OpenSessions::track(&self.target, cx);
         self.start(cx);
         cx.emit(Notice::Changed);
         cx.notify()
@@ -440,6 +454,16 @@ impl Pane {
                 Target::Local { cwd, .. } => cwd.clone(),
                 Target::Ssh { .. } => None,
             })
+    }
+    pub fn ime_enabled(&self) -> bool {
+        !self.ime_mode.bypass
+    }
+    pub fn enable_ime(&mut self, cx: &mut Context<Self>) {
+        self.ime_mode.bypass = false;
+        cx.notify();
+    }
+    pub fn kitty_keyboard(&self) -> bool {
+        self.vt.kitty_keyboard()
     }
     pub fn app_cursor(&self) -> bool {
         self.vt.mode(1)
