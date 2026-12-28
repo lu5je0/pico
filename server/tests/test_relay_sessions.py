@@ -724,6 +724,8 @@ while os.read(0,1):
 import os,signal,sys,termios,tty
 assert 'SSH_AUTH_SOCK' not in os.environ
 assert os.environ['SSH_ASKPASS_REQUIRE']=='never'
+assert os.environ['TERM_PROGRAM']=='pico'
+assert 'TERM_PROGRAM_VERSION' not in os.environ
 assert all(os.isatty(i) for i in (0,1,2))
 print('ARGV='+'|'.join(sys.argv[1:]),flush=True)
 def size(*args):
@@ -751,7 +753,7 @@ while input()!='exit':
             out=term.until(b'Password: ')
             self.assertTrue(out.startswith(b'\x1b]777;PawSSH;size;80;24;1\x07'))
             self.assertIn(b'ARGV=-tt|-oStrictHostKeyChecking=ask|-oForwardAgent=no|'
-                          b'-oClearAllForwardings=yes|-oServerAliveInterval=30|-p|2222|-l|'
+                          b'-oClearAllForwardings=yes|-oServerAliveInterval=30|-oSendEnv=TERM_PROGRAM|-p|2222|-l|'
                           b'foo_bar-1.test|--|2001:db8::5',out)
             self.assertIn(b'GEOMETRY 24 80',out)
             pid=self.sessions()[SESSION[:8]][0]
