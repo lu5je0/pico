@@ -25,7 +25,8 @@ let
   linux = stdenv.hostPlatform.isLinux;
   # Cargo includes the absolute path of path dependencies in their unit IDs.
   # Keep GPUI in the same location in both builds, even on Darwin's random TMPDIR.
-  manifest = builtins.replaceStrings [ "../third_party/gpui" ] [ "${../third_party/gpui}" ] (
+  gpui = ../third_party/gpui;
+  manifest = builtins.replaceStrings [ "../third_party/gpui" ] [ "${gpui}" ] (
     builtins.readFile ./Cargo.toml
   );
   version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
@@ -69,6 +70,9 @@ let
     substitute ${vendor}/.cargo/config.toml "$CARGO_HOME/config.toml" \
       --replace-fail '"cargo-vendor-dir"' '"${vendor}"'
     export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
+    # Rust embeds file locations in diagnostics. Keep those paths readable
+    # without making the vendor tree and GPUI sources runtime dependencies.
+    export RUSTFLAGS="''${RUSTFLAGS:-} --remap-path-prefix=${vendor}=/cargo/vendor --remap-path-prefix=${gpui}=/src/gpui"
     # bindgen tracks all its flags. The stdenv output seed changes for every
     # derivation and is irrelevant to parsing the SDK headers.
     ${lib.optionalString mac ''
@@ -104,6 +108,11 @@ stdenv.mkDerivation (
   // {
     pname = "pico";
     inherit version;
+    disallowedReferences = [
+      vendor
+      gpui
+      cargoArtifacts
+    ];
     passthru = { inherit cargoArtifacts; };
     src = lib.fileset.toSource {
       root = ../.;
