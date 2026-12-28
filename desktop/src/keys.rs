@@ -49,6 +49,11 @@ map ctrl+shift+0 change_font_size all 0
 map ctrl+, settings
 "#;
 
+#[cfg(target_os = "macos")]
+const PLATFORM_MAPS: &str = "map command+c copy_to_clipboard\nmap command+v paste_from_clipboard";
+#[cfg(not(target_os = "macos"))]
+const PLATFORM_MAPS: &str = "";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Prefix,
@@ -255,7 +260,11 @@ pub fn validate(config: &str) -> Result<(), String> {
 // Preserve display order while resolving aliases and prefix conflicts exactly once.
 fn active_lines(config: &str) -> Vec<(Vec<Keystroke>, Action, &str)> {
     let mut bindings = Vec::<(Vec<Keystroke>, Action, &str)>::new();
-    for line in DEFAULT_MAPS.lines().chain(config.lines()) {
+    for line in DEFAULT_MAPS
+        .lines()
+        .chain(PLATFORM_MAPS.lines())
+        .chain(config.lines())
+    {
         match parse_line(line) {
             Ok(Some(Rule::Clear)) => bindings.clear(),
             Ok(Some(Rule::Bind(keys, action))) => {
@@ -466,6 +475,29 @@ mod tests {
 
     fn key(event: &str) -> Keystroke {
         Keystroke::parse(event).unwrap()
+    }
+
+    #[test]
+    fn platform_clipboard_respects_overrides_and_preserves_terminal_control_keys() {
+        validate(PLATFORM_MAPS).unwrap();
+        let mut keys = KeyMap::default();
+        for (binding, action) in [("cmd-c", Copy), ("cmd-v", Paste)] {
+            assert_eq!(
+                keys.press(&key(binding)),
+                cfg!(target_os = "macos").then_some(action)
+            );
+        }
+        for (binding, byte) in [("ctrl-c", 3), ("ctrl-v", 22)] {
+            assert_eq!(keys.press(&key(binding)), None);
+            assert_eq!(encode(&key(binding), false), vec![byte]);
+        }
+        let mut custom = KeyMap::from_config("map cmd+c new_tab\nmap command+v no_op");
+        assert_eq!(custom.press(&key("cmd-c")), Some(NewTab));
+        assert_eq!(custom.press(&key("cmd-v")), None);
+        assert_eq!(
+            KeyMap::from_config("clear_all_shortcuts yes").press(&key("cmd-c")),
+            None
+        );
     }
 
     #[test]
