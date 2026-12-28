@@ -190,8 +190,8 @@ impl Desktop {
             }
             End => match &self.overlay {
                 Layer::End(SessionSource::Local, token) => self.end_local(token.clone(), w, cx)?,
-                Layer::End(SessionSource::Ssh(id), token) => {
-                    self.end_remote(id.clone(), token.clone(), w, cx)?;
+                Layer::End(source, token) => {
+                    self.end_remote(source.clone(), token.clone(), w, cx)?;
                 }
                 _ => {}
             },

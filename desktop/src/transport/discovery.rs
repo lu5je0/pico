@@ -1,6 +1,6 @@
 //! Non-interactive discovery and explicit stop. Standalone checks never drive the UI or install;
 //! a live tab queries through its existing authenticated control socket.
-use super::super::{RemoteSession, credentials};
+use super::super::{RemoteSession, Target, credentials};
 use super::{Control, Event, LIST, Relay, SshHost, Worker, linux, port, validate};
 use anyhow::{Result, ensure};
 use std::{
@@ -48,15 +48,37 @@ pub fn discover(first: &SshHost) -> Result<Vec<RemoteSession>> {
     inspect(first, None)
 }
 
-pub fn stop_remote(host: &SshHost, jump: Option<&SshHost>, id: &str) -> Result<()> {
-    validate(host, jump, &Relay::End(id.to_owned()))?;
-    inspect(jump.unwrap_or(host), Some((host, jump.is_some(), id)))?;
+struct Stop<'a> {
+    host: &'a SshHost,
+    via: bool,
+    id: &'a str,
+    selected: Option<&'a RemoteSession>,
+}
+
+pub fn stop_remote(target: &Target, id: &str) -> Result<()> {
+    let Target::Ssh { host, jump, relay } = target else {
+        anyhow::bail!("请选择远端会话");
+    };
+    validate(host, jump.as_ref(), &Relay::End(id.to_owned()))?;
+    let selected = match relay {
+        Relay::JoinJump(row) => Some(row.as_ref()),
+        _ => None,
+    };
+    inspect(
+        jump.as_ref().unwrap_or(host),
+        Some(Stop {
+            host,
+            via: jump.is_some(),
+            id,
+            selected,
+        }),
+    )?;
     Ok(())
 }
 
 // Run both operations over one authenticated control socket. No interactive
 // terminal, password prompt, installer, or fallback shell for a stop request.
-fn inspect(first: &SshHost, stop: Option<(&SshHost, bool, &str)>) -> Result<Vec<RemoteSession>> {
+fn inspect(first: &SshHost, stop: Option<Stop<'_>>) -> Result<Vec<RemoteSession>> {
     validate(first, None, &Relay::Off)?;
     let deadline = Instant::now() + Duration::from_secs(8);
     let _permit = Permit::acquire(deadline)?;
@@ -90,8 +112,14 @@ fn inspect(first: &SshHost, stop: Option<(&SshHost, bool, &str)>) -> Result<Vec<
         "服务器未启用共享会话"
     );
     let rows = parse(&request(LIST, &[])?)?;
-    if let Some((host, via, id)) = stop {
-        if should_stop(&rows, host, via, id)? {
+    if let Some(Stop {
+        host,
+        via,
+        id,
+        selected,
+    }) = stop
+    {
+        if verify_session(&rows, host, via, id, selected)? {
             request(
                 &format!(r#"exec "$HOME/.local/bin/pico-server" end {id}"#),
                 &[],
@@ -101,12 +129,21 @@ fn inspect(first: &SshHost, stop: Option<(&SshHost, bool, &str)>) -> Result<Vec<
     Ok(rows)
 }
 
-fn should_stop(rows: &[RemoteSession], host: &SshHost, via: bool, id: &str) -> Result<bool> {
+pub(super) fn verify_session(
+    rows: &[RemoteSession],
+    host: &SshHost,
+    via: bool,
+    id: &str,
+    selected: Option<&RemoteSession>,
+) -> Result<bool> {
     // A verified complete listing can prove a local handle has expired.
     let Some(found) = rows.iter().find(|row| row.id == id) else {
         return Ok(false);
     };
     ensure!(matches_target(found, host, via), "远端会话与当前目标不符");
+    if let Some(row) = selected {
+        ensure!(row.same_jump(found), "跳板会话已更换，请刷新");
+    }
     Ok(true)
 }
 
@@ -139,9 +176,20 @@ mod tests {
             {"id":"b".repeat(32),"pid":124,"clients":2,"rows":25,"cols":85,"host":"::1","user":"dev","port":22,"last_activity":1780000001}
         ]});
         let list = parse(&data.to_string()).unwrap();
-        assert!(should_stop(&list, &host, true, &"b".repeat(32)).unwrap());
-        assert!(!should_stop(&list, &host, true, &"c".repeat(32)).unwrap());
-        assert!(should_stop(&list, &host, true, &"a".repeat(32)).is_err());
+        assert!(verify_session(&list, &host, true, &"b".repeat(32), None).unwrap());
+        assert!(!verify_session(&list, &host, true, &"c".repeat(32), None).unwrap());
+        assert!(verify_session(&list, &host, true, &"a".repeat(32), None).is_err());
+        let mut selected = list[1].clone();
+        selected.clients = 0;
+        selected.cols = 80;
+        let verify =
+            |row: &RemoteSession| verify_session(&list, &host, true, &list[1].id, Some(row));
+        assert!(verify(&selected).unwrap());
+        selected.pid += 1;
+        assert!(verify(&selected).is_err());
+        selected.pid -= 1;
+        selected.host = "another".into();
+        assert!(verify(&selected).is_err());
         assert!(matches_target(&list[0], &host, false));
         assert!(!matches_target(&list[0], &host, true));
         assert!(matches_target(&list[1], &host, true));

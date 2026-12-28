@@ -63,6 +63,11 @@ impl OpenSessions {
             Relay::Auto(id) | Relay::Resume(id) | Relay::Install(id) => {
                 index.panes.insert(entity, (server.cloned(), id.clone()));
             }
+            Relay::JoinJump(row) => {
+                index
+                    .panes
+                    .insert(entity, (server.cloned(), row.id.clone()));
+            }
             Relay::End(_) | Relay::Off => {
                 index.panes.remove(&entity);
             }
@@ -106,9 +111,7 @@ impl OpenSessions {
             std::thread::spawn(move || {
                 let result = match target {
                     Target::Local { .. } => transport::stop_local(&id),
-                    Target::Ssh { host, jump, .. } => {
-                        transport::stop_remote(&host, jump.as_ref(), &id)
-                    }
+                    Target::Ssh { .. } => transport::stop_remote(&target, &id),
                 };
                 if let Err(e) = result {
                     eprintln!("结束已断开的会话失败 · {e:#}");

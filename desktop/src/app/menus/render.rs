@@ -82,6 +82,11 @@ impl Desktop {
                 "这会结束本机 {} 的 Shell 及其中的程序，所有窗口都会断开。",
                 &token[..8]
             ),
+            Layer::End(SessionSource::Jump(session), token) => format!(
+                "结束 {} 的会话 {}？所有已连接设备都会断开。",
+                session.label(),
+                &token[..8]
+            ),
             Layer::End(SessionSource::Ssh(profile), token) => format!(
                 "结束 {} 的会话 {}？所有已连接设备都会断开。",
                 self.settings

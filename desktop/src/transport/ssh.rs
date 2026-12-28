@@ -135,6 +135,12 @@ pub(crate) fn validate(host: &SshHost, jump: Option<&SshHost>, relay: &Relay) ->
     }
     match relay {
         Relay::Off => return Ok(()),
+        Relay::JoinJump(row) => {
+            ensure!(
+                jump.is_some() && valid_id(&row.id) && discovery::matches_target(row, host, true),
+                "跳板会话与当前目标不符"
+            );
+        }
         Relay::Install(_) if jump.is_some() && host.user.is_empty() => {
             bail!("跳板持久会话需要指定目标用户名")
         }
@@ -487,6 +493,9 @@ impl Worker {
                 .unwrap_or(Capability::Absent),
             _ => control.ready(self, relay, via)?,
         };
+        if matches!(relay, Relay::JoinJump(_)) {
+            ensure!(enabled.shared(), "跳板机未启用共享会话");
+        }
         if enabled == Capability::Absent {
             ensure!(
                 !matches!(relay, Relay::Resume(_) | Relay::End(_)),
@@ -506,17 +515,17 @@ impl Worker {
             return self.terminal(cmd, None);
         }
         if enabled.shared() {
-            if let Relay::Resume(id) | Relay::End(id) = relay {
-                // A saved profile or a background discovery result may be stale.
-                // Recheck routing metadata on the actual authenticated connection.
+            // Re-read on the authenticated connection before consuming a menu selection.
+            let selection = match relay {
+                Relay::Resume(id) | Relay::End(id) => Some((id, None)),
+                Relay::JoinJump(row) => Some((&row.id, Some(row.as_ref()))),
+                _ => None,
+            };
+            if let Some((id, selected)) = selection {
                 let sessions = discovery::parse(&control.request(self, LIST, &[])?)?;
-                let Some(found) = sessions.iter().find(|s| s.id == *id) else {
+                if !discovery::verify_session(&sessions, host, via, id, selected)? {
                     return Ok(ENDED.into());
-                };
-                ensure!(
-                    discovery::matches_target(found, host, via),
-                    "远端会话与当前目标不符"
-                );
+                }
             }
         }
         let command = r#"exec "$HOME/.local/bin/pico-server""#;
@@ -526,6 +535,7 @@ impl Worker {
                 return Ok(ENDED.into());
             }
             Relay::Resume(id) => (id, format!("resume {id}")),
+            Relay::JoinJump(row) => (&row.id, format!("resume {}", row.id)),
             Relay::Auto(id) | Relay::Install(id) => {
                 if via {
                     let port = port(host);

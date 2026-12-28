@@ -1,5 +1,59 @@
 //! Local and remote session routing and background discovery.
 use super::*;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GatewaySession {
+    gateway: String,
+    address: transport::SshHost,
+    row: Arc<RemoteSession>,
+}
+
+impl GatewaySession {
+    pub fn new(gateway: &Profile, row: &RemoteSession) -> Self {
+        Self {
+            gateway: gateway.id.clone(),
+            address: gateway.address.clone(),
+            row: Arc::new(row.clone()),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let r = &self.row;
+        let host = if r.host.contains(':') {
+            format!("[{}]", r.host)
+        } else {
+            r.host.clone()
+        };
+        let port = if r.port == 22 {
+            String::new()
+        } else {
+            format!(":{}", r.port)
+        };
+        format!("{}@{host}{port}", r.user)
+    }
+
+    fn target(&self, settings: &Settings, token: &str) -> Result<Target> {
+        anyhow::ensure!(
+            token == self.row.id
+                && self.row.port != 0
+                && settings
+                    .profile(&self.gateway)
+                    .is_some_and(|p| p.persistent && p.jump.is_none() && p.address == self.address),
+            "跳板机或会话已变更，请刷新"
+        );
+        Ok(Target::Ssh {
+            host: transport::SshHost {
+                host: self.row.host.clone(),
+                user: self.row.user.clone(),
+                port: self.row.port,
+                ..Default::default()
+            },
+            jump: Some(self.address.clone()),
+            relay: Relay::JoinJump(self.row.clone()),
+        })
+    }
+}
 
 pub(super) const LOCAL_DOT: u32 = 0x83b8ed;
 pub(super) const REMOTE_DOT: u32 = 0x9dd08e;
@@ -8,12 +62,31 @@ pub(super) const REMOTE_DOT: u32 = 0x9dd08e;
 pub(super) enum SessionSource {
     Local,
     Ssh(String),
+    Jump(Arc<GatewaySession>),
 }
 
 impl SessionSource {
+    fn gateway_id(&self, settings: &Settings) -> Result<String> {
+        match self {
+            Self::Ssh(id) => settings
+                .profile(id)
+                .map(first_hop)
+                .ok_or_else(|| anyhow::anyhow!("配置不存在")),
+            Self::Jump(s) => Ok(s.gateway.clone()),
+            Self::Local => anyhow::bail!("请选择远端会话"),
+        }
+    }
     fn matches(&self, target: &Target, profile: Option<&str>) -> bool {
         match (self, target) {
             (Self::Local, Target::Local { .. }) => true,
+            (
+                Self::Jump(s),
+                Target::Ssh {
+                    jump: Some(g),
+                    relay: Relay::JoinJump(row),
+                    ..
+                },
+            ) => g == &s.address && s.row.same_jump(row),
             (Self::Ssh(id), Target::Ssh { .. }) => profile == Some(id.as_str()),
             _ => false,
         }
@@ -133,13 +206,13 @@ impl Desktop {
     ) -> Result<()> {
         if source == SessionSource::Local {
             self.local_sessions.check(&token)?;
-        }
-        if let SessionSource::Ssh(profile) = &source {
+        } else {
+            let key = source.gateway_id(&self.settings)?;
             anyhow::ensure!(
                 !self
                     .remote_stopping
                     .as_ref()
-                    .is_some_and(|(p, id)| p == profile && id == &token),
+                    .is_some_and(|(p, id)| p == &key && id == &token),
                 "正在结束该会话"
             );
         }
@@ -151,9 +224,14 @@ impl Desktop {
             }
             return Ok(());
         }
-        let relay = Relay::Resume(token);
+        let relay = Relay::Resume(token.clone());
         match source {
             SessionSource::Local => self.local_with_policy(None, None, relay, w, cx),
+            SessionSource::Jump(s) => {
+                let target = s.target(&self.settings, &token)?;
+                let pane = self.create(target, None, s.label(), w, cx);
+                self.add_tab(pane, w, cx);
+            }
             SessionSource::Ssh(id) => {
                 let profile = self
                     .settings
@@ -223,44 +301,53 @@ impl Desktop {
 
     pub(super) fn end_remote(
         &mut self,
-        profile: String,
+        source: SessionSource,
         token: String,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         anyhow::ensure!(self.remote_stopping.is_none(), "请等待上一个远端会话结束");
-        let p = self
-            .settings
-            .profile(&profile)
-            .ok_or_else(|| anyhow::anyhow!("配置不存在"))?;
-        let key = first_hop(p);
-        let target = self.settings.target(p, Relay::End(token.clone()))?;
-        let Target::Ssh { host, jump, .. } = target.clone() else {
-            unreachable!()
+        let key = source.gateway_id(&self.settings)?;
+        let target = match &source {
+            SessionSource::Jump(s) => s.target(&self.settings, &token)?,
+            SessionSource::Ssh(profile) => {
+                let p = self
+                    .settings
+                    .profile(profile)
+                    .ok_or_else(|| anyhow::anyhow!("配置不存在"))?;
+                self.settings.target(p, Relay::End(token.clone()))?
+            }
+            SessionSource::Local => unreachable!(),
         };
-        self.remote_stopping = Some((profile.clone(), token.clone()));
+        self.remote_stopping = Some((key.clone(), token.clone()));
         self.popup(Layer::Sessions, w, cx);
         cx.spawn(async move |s, cx| {
             let id = token.clone();
+            let request = target.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { transport::stop_remote(&host, jump.as_ref(), &id) })
+                .spawn(async move { transport::stop_remote(&request, &id) })
                 .await;
             let _ = s.update(cx, |s, cx| {
                 s.remote_stopping = None;
                 match result {
                     Ok(()) => {
                         s.session_revision += 1;
-                        if s.settings
-                            .profile(&profile)
-                            .is_some_and(|p| s.settings.matches_target(p, &target))
+                        if let Target::Ssh { host, jump, .. } = &target
+                            && s.settings
+                                .profile(&key)
+                                .is_some_and(|p| p.address == *jump.as_ref().unwrap_or(host))
+                            && let Some(rows) = s.live.get_mut(&key)
                         {
-                            if let Some(rows) = s.live.get_mut(&key) {
-                                rows.retain(|r| r.id != token);
-                            }
-                            if let Err(e) = config::forget(&profile, &token) {
-                                s.message = format!("清除会话记录失败 · {e}");
-                            }
+                            rows.retain(|r| r.id != token);
+                        }
+                        if let SessionSource::Ssh(profile) = source
+                            && s.settings
+                                .profile(&profile)
+                                .is_some_and(|p| s.settings.matches_target(p, &target))
+                            && let Err(e) = config::forget(&profile, &token)
+                        {
+                            s.message = format!("清除会话记录失败 · {e}");
                         }
                     }
                     Err(e) if s.overlay == Layer::Sessions => {
@@ -383,6 +470,42 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{LocalSessions, Relay, RemoteSession, SessionSource, Target};
+
+    #[test]
+    fn gateway_snapshot_is_bound_to_original_account_and_process() {
+        let mut settings = super::Settings::default();
+        settings.servers.push(
+            serde_json::from_str(
+                r#"{"name":"gateway","id":"gw","host":"jump","user":"dev","credential":"key"}"#,
+            )
+            .unwrap(),
+        );
+        let row = RemoteSession {
+            id: "a1".repeat(16),
+            pid: 42,
+            clients: 0,
+            rows: 24,
+            cols: 80,
+            host: "box".into(),
+            user: "work".into(),
+            port: 22,
+            last_activity: 10,
+            origin_hex: String::new(),
+        };
+        let session = super::GatewaySession::new(&settings.servers[0], &row);
+        let target = session.target(&settings, &row.id).unwrap();
+        let Target::Ssh { host, jump, relay } = &target else {
+            panic!()
+        };
+        assert_eq!(jump.as_ref(), Some(&settings.servers[0].address));
+        assert!(host.credential.is_empty() && host.identity.is_empty());
+        assert!(matches!(relay, Relay::JoinJump(_)));
+        assert!(crate::transport::validate(host, jump.as_ref(), relay).is_ok());
+        assert!(crate::transport::validate(host, None, relay).is_err());
+        assert!(session.target(&settings, &"b2".repeat(16)).is_err());
+        settings.servers[0].address.user = "other".into();
+        assert!(session.target(&settings, &row.id).is_err());
+    }
 
     #[test]
     fn identical_session_ids_do_not_cross_sources() {

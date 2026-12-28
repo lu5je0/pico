@@ -336,7 +336,7 @@ impl Pane {
         // Snapshot lazily, once at the next actual paint. A subsequent PTY
         // update can replace this frame without another GPUI notification.
         self.frame = None;
-        if self.profile.is_none() {
+        if self.is_local() {
             let title = self.vt.title();
             if title != self.last_title {
                 self.last_title = title;
@@ -391,6 +391,10 @@ impl Pane {
                 relay: Relay::Resume(id),
                 ..
             } => Some(id.as_str()),
+            Target::Ssh {
+                relay: Relay::JoinJump(row),
+                ..
+            } => Some(&row.id),
             _ => None,
         })
     }
@@ -418,6 +422,7 @@ impl Pane {
             Target::Local { relay, .. } | Target::Ssh { relay, .. } => relay,
         };
         *relay = match self.id.take() {
+            _ if matches!(relay, Relay::JoinJump(_)) => relay.clone(),
             None if matches!(relay, Relay::Resume(_)) && !ended => relay.clone(),
             Some(id) if !ended => Relay::Resume(id),
             _ if matches!(relay, Relay::Off) => Relay::Off,
@@ -433,7 +438,7 @@ impl Pane {
         cx.notify()
     }
     pub fn title(&self) -> String {
-        if self.profile.is_some() {
+        if !self.is_local() {
             return self.label.clone();
         }
         let title = &self.last_title;

@@ -1588,13 +1588,10 @@ impl rwh::HasDisplayHandle for MacWindow {
 }
 
 fn get_scale_factor(native_window: id) -> f32 {
-    let factor = unsafe {
-        let screen: id = msg_send![native_window, screen];
-        if screen.is_null() {
-            return 2.0;
-        }
-        NSScreen::backingScaleFactor(screen) as f32
-    };
+    // A window can still have its previous backing store while its screen
+    // already refers to the new display. Match the backing store we draw into.
+    let factor: f64 = unsafe { msg_send![native_window, backingScaleFactor] };
+    let factor = factor as f32;
 
     // We are not certain what triggers this, but it seems that sometimes
     // this method would return 0 (https://github.com/zed-industries/zed/issues/6412)
@@ -1993,8 +1990,41 @@ extern "C" fn window_did_move(this: &Object, _: Sel, _: id) {
 
 extern "C" fn window_did_change_screen(this: &Object, selector: Sel, notification: id) {
     let window_state = unsafe { get_window_state(this) };
-    window_state.as_ref().lock().start_display_link();
+    let executor = {
+        let mut lock = window_state.lock();
+        lock.start_display_link();
+        lock.executor.clone()
+    };
     window_did_move(this, selector, notification);
+
+    // A cross-display move can be followed immediately by an accessibility
+    // resize. AppKit can also skip the backing callback for equal-scale screens.
+    // Reconcile against the final content bounds after AppKit lays out the frame.
+    let weak = Arc::downgrade(&window_state);
+    executor
+        .spawn(async move {
+            let Some(state) = weak.upgrade() else { return };
+            let (window, view) = {
+                let lock = state.lock();
+                (lock.native_window, lock.native_view.as_ptr())
+            };
+            // AppKit layout may re-enter set_frame_size. Never hold the state lock here.
+            unsafe {
+                let delegate: id = msg_send![window, delegate];
+                if delegate == nil {
+                    return;
+                }
+                let content = window.contentView();
+                let frame: id = msg_send![content, superview];
+                let _: () = msg_send![frame, layoutSubtreeIfNeeded];
+                let bounds = NSView::bounds(content);
+                let _: () = msg_send![view, setFrame: bounds];
+                sync_backing(&state);
+                let _: () = msg_send![view, setNeedsDisplay: YES];
+                let _: () = msg_send![frame, setNeedsDisplay: YES];
+            }
+        })
+        .detach();
 }
 
 extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) {
@@ -2103,6 +2133,10 @@ extern "C" fn make_backing_layer(this: &Object, _: Sel) -> id {
 
 extern "C" fn view_did_change_backing_properties(this: &Object, _: Sel) {
     let window_state = unsafe { get_window_state(this) };
+    sync_backing(&window_state);
+}
+
+fn sync_backing(window_state: &Arc<Mutex<MacWindowState>>) {
     let mut lock = window_state.as_ref().lock();
 
     let scale_factor = lock.scale_factor();
