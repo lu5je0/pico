@@ -1,4 +1,5 @@
 //! Owned libghostty-vt terminal and snapshots for one desktop tab.
+use super::clipboard::{Bridge, Callbacks, TextClipboard};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -34,7 +35,7 @@ pub struct Cell {
     pub text: String,
     pub fg: u32,
     pub bg: u32,
-    /// Bold, italic, underline, strike, spacer, wide lead (bits 0 through 5).
+    /// Bold, italic, underline, strike, spacer, wide lead, soft wrap after cell (bits 0 through 6).
     pub flags: u8,
 }
 
@@ -254,7 +255,13 @@ unsafe extern "C" {
     fn paw_vt_browser_frame(v: *mut c_void, fd: i32, width: u32, height: u32) -> bool;
     fn paw_vt_new(cols: u16, rows: u16) -> *mut c_void;
     fn paw_vt_free(v: *mut c_void);
-    fn paw_vt_write(v: *mut c_void, bytes: *const u8, n: usize, len: *mut usize) -> *const u8;
+    fn paw_vt_write(
+        v: *mut c_void,
+        bytes: *const u8,
+        n: usize,
+        len: *mut usize,
+        clipboard: *const Callbacks,
+    ) -> *const u8;
     fn paw_vt_resize(v: *mut c_void, cols: u16, rows: u16, width: u16, height: u16) -> bool;
     fn paw_vt_scroll(v: *mut c_void, lines: i32, bottom: bool) -> bool;
     fn paw_vt_kitty_keyboard(v: *const c_void) -> bool;
@@ -328,11 +335,30 @@ impl Terminal {
 
     /// Feed remote output and return only protocol replies destined for the PTY.
     pub fn write(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.feed(bytes, std::ptr::null())
+    }
+
+    pub(super) fn write_with_clipboard(
+        &mut self,
+        bytes: &[u8],
+        clipboard: &mut dyn TextClipboard,
+    ) -> Vec<u8> {
+        let mut bridge = Bridge::new(clipboard);
+        self.feed(bytes, &bridge.callbacks())
+    }
+
+    fn feed(&mut self, bytes: &[u8], clipboard: *const Callbacks) -> Vec<u8> {
         let mut len = 0;
         // SAFETY: Input is read synchronously. The response is borrowed from
         // this terminal and copied before another operation may invalidate it.
         unsafe {
-            let ptr = paw_vt_write(self.native.as_ptr(), bytes.as_ptr(), bytes.len(), &mut len);
+            let ptr = paw_vt_write(
+                self.native.as_ptr(),
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut len,
+                clipboard,
+            );
             if len == 0 || ptr.is_null() {
                 Vec::new()
             } else {

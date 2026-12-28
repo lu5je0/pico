@@ -30,6 +30,12 @@ impl Rail {
         };
     }
 
+    // Surface coordinates exclude the window's shadow. The first visible
+    // tab may have a nonzero index when the strip has overflowed.
+    pub(super) fn tab_left(&self, index: usize) -> f32 {
+        super::chrome::RAIL_LEFT + index.saturating_sub(self.start) as f32 * self.step
+    }
+
     // Allow small deviations at the strip's edges while dragging horizontally.
     pub fn inside(&self, p: Point<Pixels>) -> bool {
         let x = f32::from(p.x) - self.inset;
@@ -250,6 +256,17 @@ mod tests {
         assert!(!rail.inside(point(px(900.), px(14.))));
         assert_eq!(rail.slot(point(px(180.), px(14.)), 2), 0);
         assert_eq!(rail.slot(point(px(180.), px(210.)), 2), 2);
+    }
+
+    #[test]
+    fn tab_menu_tracks_the_visible_slot_on_resize() {
+        let mut rail = Rail::default();
+        let left = super::super::chrome::RAIL_LEFT;
+        rail.update(size(px(1100.), px(700.)), 1098., 204., 0, 4);
+        assert_eq!(rail.tab_left(1), left + 204.);
+        rail.update(size(px(640.), px(700.)), 494., 82.5, 3, 4);
+        assert_eq!(rail.tab_left(3), left);
+        assert_eq!(rail.tab_left(4), left + 82.5);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 package io.pico.android;
 
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.LayerDrawable;
@@ -12,13 +13,15 @@ import static io.pico.android.Ui.*;
 
 /** The Chinese layout reuses the two shortcut rows, so QWERTY never jumps during composition. */
 final class CandidatePanel extends LinearLayout {
-    private static final int PINYIN_SP=12, CANDIDATE_SP=16;
+    private static final int PINYIN_SP=14, CANDIDATE_SP=19, EXPANDED_ROW_DP=48;
     private static final String[] SYMBOLS={"，","。","？","！","、","：","；","…","「","」","（","）","《","》","“","”","—","·"};
     private final Ui ui;
     private final KeyHaptics haptics;
     private final KeyboardView.Listener listener;
     private final TextView composing,expand;
     private final FrameLayout choices;
+    private final int highlightHeight;
+    private float pinyinCenter;
     private String[] words = {};
     private boolean expanded, punctuation;
     private int barHeight;
@@ -29,12 +32,14 @@ final class CandidatePanel extends LinearLayout {
         setOrientation(VERTICAL);
         setClickable(true);
         setBackgroundColor(0xff1a1a19);
-        LinearLayout first=ui.row();
+        // Reserve the same space even when Rime temporarily has no candidates.
+        TextView sample=ui.name("",CANDIDATE_SP,FG);
+        sample.setTypeface(Typeface.DEFAULT_BOLD);
+        highlightHeight=Math.max(ui.dp(36),sample.getLineHeight()+ui.dp(8));
         composing=ui.name("",PINYIN_SP,DIM);
         composing.setEllipsize(TextUtils.TruncateAt.START);
         ui.pad(composing,9,0);
-        ui.fill(first,composing);
-        ui.add(this,first,-1,23);
+        ui.add(this,composing,-1,23);
         choices=new FrameLayout(ui);
         LinearLayout row=ui.row();
         ui.fill(row,choices);
@@ -64,15 +69,29 @@ final class CandidatePanel extends LinearLayout {
     void resize(int height) {
         if (barHeight==height)return;
         barHeight=height;
-        getChildAt(0).getLayoutParams().height=Math.min(ui.dp(25),height/3);
-        composing.setTextSize(Math.min(PINYIN_SP,Math.max(9,height/ui.getResources().getDisplayMetrics().density*.19f)));
+        composing.getLayoutParams().height=Math.min(ui.dp(25),height/3);
+        // Two 32 dp shortcut rows make up the normal candidate bar.
+        float scale=Math.min(1f,height/(float)ui.dp(64));
+        composing.setTextSize(Math.max(9,PINYIN_SP*scale));
+        // A fixed ascender and baseline keep the line still as descenders appear.
+        Rect bounds=new Rect();
+        composing.getPaint().getTextBounds("hi",0,2,bounds);
+        pinyinCenter=bounds.exactCenterY();
+    }
+    @Override protected void onLayout(boolean changed,int left,int top,int right,int bottom){
+        super.onLayout(changed,left,top,right,bottom);
+        // The first candidate's visible highlight starts below its touch target.
+        int rowHeight=expanded?ui.dp(EXPANDED_ROW_DP):choices.getHeight();
+        int inset=Math.max(0,rowHeight-highlightHeight)/2;
+        int visibleTop=composing.getBottom()+inset;
+        composing.setTranslationY(Math.round(visibleTop*.5f-composing.getBaseline()-pinyinCenter));
     }
     // Size the highlight independently of the full-height touch target.
     private void highlight(TextView key){
         LayerDrawable bg=new LayerDrawable(new Drawable[]{ui.rounded(0xff2d392b,8)});
         int inset=ui.dp(3);
         bg.setLayerInset(0,inset,0,inset,0);
-        bg.setLayerHeight(0,Math.max(ui.dp(36),key.getLineHeight()+ui.dp(8)));
+        bg.setLayerHeight(0,highlightHeight);
         bg.setLayerGravity(0,Gravity.FILL_HORIZONTAL|Gravity.CENTER_VERTICAL|Gravity.CLIP_VERTICAL);
         key.setBackground(bg);
     }
@@ -96,14 +115,17 @@ final class CandidatePanel extends LinearLayout {
         int cols=3;
         if(expanded)for(String s:words)if(s.length()>5){cols=2;break;}
         for(int i=0;i<count;i++){
-            if(expanded && i%cols==0){row=ui.row();ui.add(list,row,-1,48);}
+            if(expanded && i%cols==0){row=ui.row();ui.add(list,row,-1,EXPANDED_ROW_DP);}
             String word=words[i];
             int index=i;
             boolean first=i==0&&!punctuation;
             TextView key=ui.name(word,punctuation?(expanded?17:20):CANDIDATE_SP,first?GREEN:FG);
             key.setMinWidth(ui.dp(43));
-            key.setGravity(Gravity.CENTER);
-            ui.pad(key,expanded?5:10,0);
+            // Centering a single glyph in the 43 dp touch target shifts it
+            // sideways when a second glyph makes the word wider than that target.
+            boolean inlineWord=!expanded&&!punctuation;
+            key.setGravity(inlineWord?Gravity.START|Gravity.CENTER_VERTICAL:Gravity.CENTER);
+            ui.pad(key,expanded?5:inlineWord?12:10,0);
             if(first)key.setTypeface(Typeface.DEFAULT_BOLD);
             ui.action(key,()->{
                 haptics.press(this);

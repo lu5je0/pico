@@ -496,26 +496,23 @@ public final class MainActivity extends Ui {
         boolean enabled=checkSelfPermission(TermuxLauncher.PERMISSION)==PackageManager.PERMISSION_GRANTED;
         boolean showTermux=(enabled||picking)&&"termux 本机终端 本地终端 local".contains(query.trim())
                 &&TermuxLauncher.installed(this);
-        if(!search&&!picking){
+        Tab t=currentTab;
+        if(!search&&!picking&&t!=null){
             FrameLayout card=new FrameLayout(this);
             card.setBackground(rounded(0xff30302b,21));card.setClipToOutline(true);
             card.addView(new Waves(),new FrameLayout.LayoutParams(-1,-1));
             LinearLayout summary=col();pad(summary,18,15);
-            Tab t=currentTab;
-            LinearLayout first=row();
-            fill(first,text(t!=null?"●  "+t.state():getString(R.string.app_name),13,t==null?YELLOW:t.color()));
-            View go=icon(t!=null?"go":"plus",t!=null?"继续会话":"添加服务器",BLACK,null);
-            go.setBackground(rounded(YELLOW,20));add(first,go,36,36);
-            add(summary,first,-1,36);gap(summary,16);
-            add(summary,t!=null?code(t.label(),25,FG):heading(servers.isEmpty()&&!showTermux?"连接第一台服务器":"新建连接",21),-1,38);
-            add(summary,name(t!=null?t.pathLabel()+"  ·  "+openTabs.size()+" 个标签页":"直连或通过跳板机连接",13,FG),-1,23);
-            card.addView(summary);action(card,()->{if(t!=null)terminal();else editor(null);});add(body,card,-1,148);
+            add(summary,text("●  "+t.state(),13,t.color()),-1,36);gap(summary,16);
+            add(summary,code(t.label(),25,FG),-1,38);
+            add(summary,name(t.pathLabel()+"  ·  "+openTabs.size()+" 个标签页",13,FG),-1,23);
+            card.setContentDescription("继续会话，"+t.label()+"，"+t.state()+"，"+t.pathLabel()+"，"+openTabs.size()+" 个标签页");
+            card.addView(summary);action(card,this::terminal);add(body,card,-1,148);
         }
         ArrayList<JSONObject> shown=new ArrayList<>();
         for(JSONObject h:servers)if((name(h)+" "+userHost(h)).toLowerCase(Locale.ROOT).contains(query))shown.add(h);
         if(shown.isEmpty()&&!showTermux){
             gap(body,22);
-            add(body,text(search?"没有匹配的服务器":"保存服务器后，点名称就能连接。首次连接时可以选择加密保存密码或私钥。",14,DIM),-1,-2);
+            add(body,text(search?"没有匹配的服务器":"点右上角的加号添加服务器。保存后，点名称就能连接。",14,DIM),-1,-2);
             return;
         }
         label(body,(picking?"选择服务器":"已保存的服务器")+"   "+(shown.size()+(showTermux?1:0)));
@@ -1628,7 +1625,7 @@ public final class MainActivity extends Ui {
         add(sheetBody,keys,-1,48);
         gap(sheetBody,22);line(sheetBody,0);gap(sheetBody,14);
         add(sheetBody,heading("快捷操作",15),-1,30);
-        TextView tips=text("点按顶部＋连接当前服务器的新会话，长按＋选择服务器。\n上滑字母输入数字或符号。A、S、D、F 上滑依次输入 _、\\、{、}。M 上滑输入 |。X 上滑输入 ^。Shift 切换 TAB 右侧符号。Q 到 P 上滑始终输入数字。点空格右侧的「中/英」切换万象拼音和英文。组词时按空格选首项，按回车输入原始英文字母。\n按住字母、符号、空格或方向键可连续输入，松手即停。点按修饰键组合下一键，长按锁定。^B 发送 Ctrl+B。\n双指缩放终端，长按选取可见文字。",14,FG);
+        TextView tips=text("点按顶部＋连接当前服务器的新会话，长按＋选择服务器。\n上滑字母输入数字或符号。A、S、D、F 上滑依次输入 _、\\、{、}。M 上滑输入 |。X 上滑输入 ^。Shift 切换 TAB 右侧符号。Q 到 P 上滑始终输入数字。点空格右侧的「中/英」切换万象拼音和英文。中文模式下，空格左侧点按输入「，」，上滑输入「。」。组词时按空格选首项，按回车输入原始英文字母。\n按住字母、符号、空格或方向键可连续输入，松手即停。点按修饰键组合下一键，长按锁定。^B 发送 Ctrl+B。\n双指缩放终端，长按选取可见文字。",14,FG);
         tips.setLineSpacing(dp(4),1f);
         add(sheetBody,tips,-1,-2);
         gap(sheetBody,12);

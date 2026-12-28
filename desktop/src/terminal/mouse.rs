@@ -3,6 +3,12 @@ use super::geometry::mouse_coord;
 use super::*;
 
 impl Pane {
+    pub(super) fn link_at(&self, pt: Point<Pixels>) -> Option<String> {
+        if !self.bounds.contains(&pt) || self.tracks_mouse() {
+            return None;
+        }
+        self.frame.as_ref()?.web_link(self.index(pt))
+    }
     fn index(&self, pt: Point<Pixels>) -> usize {
         let x = (f32::from(pt.x - self.bounds.left()) / self.cell.0)
             .floor()
@@ -52,6 +58,7 @@ impl Pane {
         true
     }
     pub(super) fn down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.link_press = None;
         self.focus.focus(w);
         cx.emit(Notice::Focus);
         let code = match e.button {
@@ -69,6 +76,9 @@ impl Pane {
             return;
         }
         let idx = self.index(e.position);
+        if e.click_count == 1 && !e.modifiers.shift {
+            self.link_press = self.link_at(e.position).map(|url| (e.position, url));
+        }
         self.dragging = true;
         self.selection = Some((idx, idx));
         if e.click_count >= 2 {
@@ -99,9 +109,23 @@ impl Pane {
         cx.notify()
     }
     pub(super) fn moved(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .link_press
+            .as_ref()
+            .is_some_and(|(start, _)| !e.dragging() || moved_far(*start, e.position))
+        {
+            self.link_press = None;
+        }
+        if self.link_hover != self.link_at(e.position).is_some() {
+            cx.notify();
+        }
         if self.dragging && e.dragging() {
             if let Some((start, _)) = self.selection {
-                self.selection = Some((start, self.index(e.position)));
+                let end = self.index(e.position);
+                if start != end {
+                    self.link_press = None;
+                }
+                self.selection = Some((start, end));
                 cx.notify()
             }
         } else if !e.modifiers.shift
@@ -118,6 +142,15 @@ impl Pane {
         }
     }
     pub(super) fn up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((start, url)) = self.link_press.take()
+            && e.button == MouseButton::Left
+            && !e.modifiers.shift
+            && self.dragging
+            && !moved_far(start, e.position)
+            && self.link_at(e.position).as_ref() == Some(&url)
+        {
+            cx.open_url(&url);
+        }
         let code = match e.button {
             MouseButton::Left => 0,
             MouseButton::Middle => 1,
@@ -133,6 +166,7 @@ impl Pane {
         cx.notify()
     }
     pub(super) fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.link_press = None;
         let d = f32::from(e.delta.pixel_delta(px(self.cell.1)).y) / self.cell.1;
         if e.modifiers.control && !self.tracks_mouse() {
             if d != 0. {
@@ -177,4 +211,8 @@ impl Pane {
             cx.notify()
         }
     }
+}
+
+fn moved_far(start: Point<Pixels>, end: Point<Pixels>) -> bool {
+    (start.x - end.x).abs() > px(4.) || (start.y - end.y).abs() > px(4.)
 }

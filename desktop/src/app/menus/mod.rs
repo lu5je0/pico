@@ -21,8 +21,6 @@ pub enum Layer {
     TabMenu,
     Hosts,
     Host,
-    Keys,
-    Binding,
     Appearance,
     SafeArea,
     Delete(String),
@@ -51,8 +49,7 @@ impl Side {
 
 pub struct Editor {
     fields: Vec<Entity<Field>>,
-    profile: Option<Profile>,
-    original: String,
+    profile: Profile,
     clear: bool,
     busy: bool,
 }
@@ -72,8 +69,6 @@ enum Op {
     Jump,
     Clear,
     Save(bool),
-    Binding(String),
-    Apply,
     Font(f32),
     TabFont(f32),
     Padding(f32),
@@ -90,6 +85,7 @@ enum Op {
     Hint(String),
     Swap(View),
     Split(bool),
+    HideTab(usize),
     Close,
 }
 struct Item {
@@ -143,8 +139,7 @@ impl Desktop {
     fn searchable(&self) -> bool {
         matches!(
             self.overlay,
-            Layer::Keys
-                | Layer::Tabs
+            Layer::Tabs
                 | Layer::Hosts
                 | Layer::Servers(_)
                 | Layer::Hints
@@ -176,15 +171,7 @@ impl Desktop {
                     .focus_handle(cx)
                     .focus(w);
             } else if k.key == "enter" {
-                self.perform(
-                    if self.overlay == Layer::Host {
-                        Op::Save(false)
-                    } else {
-                        Op::Apply
-                    },
-                    w,
-                    cx,
-                );
+                self.perform(Op::Save(false), w, cx);
             } else {
                 return false;
             }

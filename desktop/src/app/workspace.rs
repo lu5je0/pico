@@ -195,6 +195,27 @@ impl Desktop {
             self.switch(self.tab.min(self.tabs.len() - 1), w, cx)
         }
     }
+    pub(super) fn can_hide_tab(&self, cx: &App) -> bool {
+        // Hiding removes every split. An ordinary PTY would be lost.
+        self.tabs.get(self.tab).is_some_and(|tab| {
+            tab.root
+                .leaves()
+                .iter()
+                .all(|v| v.read(cx).session_id().is_some())
+        })
+    }
+
+    pub(super) fn hide_tab(&mut self, key: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_hide_tab(cx) || self.tabs[self.tab].key != key {
+            return;
+        }
+        let sessions = cx.global_mut::<terminal::OpenSessions>();
+        for v in self.tabs[self.tab].root.leaves() {
+            sessions.detach(v.entity_id());
+        }
+        self.close_tab(self.tab, w, cx);
+    }
+
     pub(super) fn close_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         if i >= self.tabs.len() {
             return;

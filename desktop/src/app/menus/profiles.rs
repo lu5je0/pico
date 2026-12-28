@@ -35,8 +35,7 @@ impl Desktop {
         fields[0].read(cx).focus_handle(cx).focus(w);
         self.editor = Some(Editor {
             fields,
-            profile: Some(p),
-            original: String::new(),
+            profile: p,
             clear: false,
             busy: false,
         });
@@ -48,7 +47,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let e = self.editor.as_mut().unwrap();
-        let mut p = e.profile.clone().unwrap();
+        let mut p = e.profile.clone();
         let get = |i: usize| e.fields[i].read(cx).value().trim().to_owned();
         p.name = get(0);
         let port = get(3);

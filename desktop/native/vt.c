@@ -1,13 +1,13 @@
 // One owner per tab. All pointers returned to Rust are borrowed until the
 // next mutation. No libghostty callbacks outlive a call into the terminal.
-#include <ghostty/vt.h>
+#include "../../shared/clipboard.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { BOLD=1, ITALIC=2, UNDERLINE=4, STRIKE=8, SPACER=16, WIDE=32, MAX_REPLY=1024*1024 };
+enum { BOLD=1, ITALIC=2, UNDERLINE=4, STRIKE=8, SPACER=16, WIDE=32, WRAP=64, MAX_REPLY=1024*1024 };
 enum { MAX_IMAGE_BYTES=24*1024*1024, MAX_IMAGE_SIDE=8192, MAX_PLACEMENTS=2048 };
 
 // Shared layout with src/terminal/vt.rs. Most graphemes fit inline. Longer UTF-8
@@ -38,6 +38,7 @@ typedef struct {
     GhosttyAllocator allocator;
     size_t allocated;
     GhosttyTerminal terminal;
+    const PicoClipboard *clipboard;
     GhosttyRenderState render;
     GhosttyRenderStateRowIterator row;
     GhosttyRenderStateRowCells cells;
@@ -51,6 +52,10 @@ typedef struct {
     uint8_t *reply;
     size_t reply_len, reply_cap;
 } PawVt;
+
+static const PicoClipboard *pico_clipboard(void *userdata) {
+    return ((PawVt *)userdata)->clipboard;
+}
 
 // libghostty checks the image store limit after collecting/decompressing
 // chunks. Bound those transient allocations too. The context and vtable
@@ -201,6 +206,7 @@ static bool configure(PawVt *v) {
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY, &apc_budget) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &image_budget) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_USERDATA, v) == GHOSTTY_SUCCESS &&
+           pico_install_clipboard(t) &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, (const void *)render_hold) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)write_pty) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_SIZE, (const void *)report_size) == GHOSTTY_SUCCESS &&
@@ -231,8 +237,11 @@ PawVt *paw_vt_new(uint16_t cols, uint16_t rows) {
     return v;
 }
 
-const uint8_t *paw_vt_write(PawVt *v, const uint8_t *bytes, size_t n, size_t *len) {
+const uint8_t *paw_vt_write(PawVt *v, const uint8_t *bytes, size_t n, size_t *len,
+                            const PicoClipboard *clipboard) {
+    v->clipboard = clipboard;
     if (n) ghostty_terminal_vt_write(v->terminal, bytes, n);
+    v->clipboard = NULL;
     *len = v->reply_len;
     v->reply_len = 0;
     return v->reply;
@@ -311,6 +320,10 @@ static bool copy_text(GhosttyRenderStateRowCells cells, RenderCell *out) {
 }
 
 static bool render_row(PawVt *v, RenderCell *out, const GhosttyRenderStateColors *colors) {
+    GhosttyRow row;
+    bool wrapped;
+    if (ghostty_render_state_row_get(v->row, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &row) != GHOSTTY_SUCCESS ||
+        ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, &wrapped) != GHOSTTY_SUCCESS) return false;
     GhosttyRenderStateRowCells cells = v->cells;
     if (ghostty_render_state_row_get(v->row, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells) != GHOSTTY_SUCCESS)
         return false;
@@ -342,7 +355,8 @@ static bool render_row(PawVt *v, RenderCell *out, const GhosttyRenderStateColors
                      (GHOSTTY_STYLE_UNDERLINE(style) ? UNDERLINE : 0) |
                      ((f & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) ? STRIKE : 0) |
                      (spacer ? SPACER : 0) |
-                     (wide == GHOSTTY_CELL_WIDE_WIDE ? WIDE : 0);
+                     (wide == GHOSTTY_CELL_WIDE_WIDE ? WIDE : 0) |
+                     (wrapped && x + 1 == v->size.columns ? WRAP : 0);
         out->bg = pack(bg);
         out->fg = (f & GHOSTTY_STYLE_FLAG_INVISIBLE) ? out->bg : pack(fg);
         if (spacer || (f & GHOSTTY_STYLE_FLAG_INVISIBLE)) out->len = 0;

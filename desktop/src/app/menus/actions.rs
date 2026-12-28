@@ -17,14 +17,13 @@ impl Desktop {
         use Op::*;
         match op {
             Back => match self.overlay {
-                Layer::Sessions | Layer::Keys | Layer::Hosts | Layer::Appearance => {
+                Layer::Sessions | Layer::Hosts | Layer::Appearance => {
                     self.popup(Layer::Settings, w, cx)
                 }
                 Layer::Host | Layer::Install(_) | Layer::Delete(_) => {
                     self.popup(Layer::Hosts, w, cx)
                 }
                 Layer::End(..) => self.popup(Layer::Sessions, w, cx),
-                Layer::Binding => self.popup(Layer::Keys, w, cx),
                 Layer::SafeArea => self.popup(Layer::Appearance, w, cx),
                 _ => self.dismiss(w, cx),
             },
@@ -55,7 +54,7 @@ impl Desktop {
             Resume(source, token) => self.resume_session(source, token, w, cx)?,
             Edit(None) => self.edit_host(None, w, cx),
             Duplicate => {
-                let mut p = self.editor.as_ref().unwrap().profile.clone().unwrap();
+                let mut p = self.editor.as_ref().unwrap().profile.clone();
                 p.name += " 副本";
                 p.address.credential.clear();
                 p.id = transport::session_id();
@@ -82,7 +81,7 @@ impl Desktop {
             }
             Jump | Persist | Clear => {
                 let e = self.editor.as_mut().unwrap();
-                let p = e.profile.as_mut().unwrap();
+                let p = &mut e.profile;
                 match op {
                     Jump => {
                         let mut options = vec![None];
@@ -120,39 +119,6 @@ impl Desktop {
                 }
             }
             Save(connect) => self.save_host(connect, w, cx)?,
-            Binding(line) => {
-                self.popup(Layer::Binding, w, cx);
-                let field = cx.new(|cx| Field::new(line.clone(), "map alt+t new_tab", cx));
-                field.read(cx).focus_handle(cx).focus(w);
-                self.editor = Some(Editor {
-                    fields: vec![field],
-                    profile: None,
-                    original: line,
-                    clear: false,
-                    busy: false,
-                })
-            }
-            Apply => {
-                let editor = self.editor.as_ref().unwrap();
-                let entry = editor.fields[0].read(cx).value();
-                let mut cfg = config::shortcuts()?;
-                let old = editor.original.split_whitespace().nth(1);
-                if let Some(previous) = old
-                    && Some(previous) != entry.split_whitespace().nth(1)
-                {
-                    cfg.push_str(&format!("\nmap {previous} no_op\n"));
-                }
-                if entry.trim().is_empty() && old.is_none() {
-                    anyhow::bail!("请输入按键映射")
-                }
-                if !entry.trim().is_empty() && !entry.trim().starts_with("map ") {
-                    anyhow::bail!("按键映射以 map 开头")
-                }
-                cfg.push_str(&format!("\n{}\n", entry.trim()));
-                config::save_keys(&cfg)?;
-                self.reload(w, cx)?;
-                self.popup(Layer::Keys, w, cx)
-            }
             Font(_) | TabFont(_) | Padding(_) | Inset(..) | ResetInsets | StepResize | Vsync
             | LocalPersistence => {
                 let mut s = self.settings.clone();
@@ -197,6 +163,7 @@ impl Desktop {
                 _ => {}
             },
             Split(axis) => self.split(axis, w, cx),
+            HideTab(key) => self.hide_tab(key, w, cx),
             Close => self.close_tab(self.tab, w, cx),
             Tab(n) => {
                 if self.overlay == Layer::Move {

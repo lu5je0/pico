@@ -144,10 +144,6 @@ pub fn shortcuts() -> Result<String> {
     keys::validate(&text).map_err(anyhow::Error::msg)?;
     Ok(text)
 }
-pub fn save_keys(text: &str) -> Result<()> {
-    keys::validate(text).map_err(anyhow::Error::msg)?;
-    atomic(&directory().join("keys.conf"), text.as_bytes())
-}
 
 pub fn same_host(a: &SshHost, b: &SshHost) -> bool {
     a.host == b.host && a.user == b.user && a.identity == b.identity && a.port == b.port

@@ -492,8 +492,8 @@ impl Render for Pane {
             .on_scroll_wheel(cx.listener(Self::scroll))
             .child(
                 canvas(
-                    |_, _, _| (),
-                    move |bounds, _, w, cx| {
+                    |bounds, w, _| w.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    move |bounds, hitbox, w, cx| {
                         if focus.is_focused(w) {
                             w.handle_input(
                                 &focus,
@@ -502,7 +502,13 @@ impl Render for Pane {
                             );
                         }
                         w.with_content_mask(Some(ContentMask { bounds }), |w| {
-                            entity.update(cx, |p, cx| p.paint(bounds, w, cx))
+                            entity.update(cx, |p, cx| {
+                                p.paint(bounds, w, cx);
+                                p.link_hover = p.link_at(w.mouse_position()).is_some();
+                                if p.link_hover {
+                                    w.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+                                }
+                            })
                         });
                     },
                 )

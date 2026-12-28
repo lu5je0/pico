@@ -3,7 +3,11 @@
 use super::{DEFAULT_PT, Insets, atomic, read_or};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::{env, path::Path, sync::Arc};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use toml_edit::{DocumentMut, Item, Table, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -142,9 +146,21 @@ fn decode<T: serde::de::DeserializeOwned>(table: Table) -> Result<T> {
     *doc.as_table_mut() = table;
     Ok(toml_edit::de::from_document(doc)?)
 }
+// Atomic rename must replace the actual dotfile, not its link in the config
+// directory. A dangling link isn't a request to import legacy settings.
+fn config_path(dir: &Path) -> Result<PathBuf> {
+    let path = dir.join("config.toml");
+    if path.is_symlink() {
+        return path
+            .canonicalize()
+            .with_context(|| format!("无法解析配置文件链接 {}", path.display()));
+    }
+    Ok(path)
+}
+
 impl Rules {
     pub fn load(dir: &Path) -> Result<Arc<Self>> {
-        let path = dir.join("config.toml");
+        let path = config_path(dir)?;
         let host = hostname()?;
         if !path.try_exists()?
             && (dir.join("settings.json").try_exists()? || dir.join("local.conf").try_exists()?)
@@ -230,7 +246,7 @@ impl Rules {
         if new == old {
             return Ok(self.clone());
         }
-        let path = dir.join("config.toml");
+        let path = config_path(dir)?;
         if read_or(&path, "")? != self.source {
             bail!("config.toml 已修改，请重新加载后再试");
         }
@@ -399,6 +415,30 @@ padding = 3
         assert_eq!(new.resolve(Some(true)), p);
         assert_eq!(new.resolve(Some(false)).font_size, 13.);
         assert!(!new.resolve(None).local_persistence);
+        Ok(())
+    }
+    #[test]
+    #[cfg(unix)]
+    fn saving_font_size_preserves_dotfile_link() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("config");
+        fs::create_dir(&dir)?;
+        let link = dir.join("config.toml");
+        let target = temp.path().join("shared.toml");
+        std::os::unix::fs::symlink("../shared.toml", &link)?;
+        fs::write(dir.join("local.conf"), "font_size 24")?;
+        assert!(Rules::load(&dir).is_err());
+        assert!(link.is_symlink());
+        fs::write(&target, "font_size = 12.5\n")?;
+        let rules = Rules::load(&dir)?;
+        let mut prefs = rules.resolve(None);
+        assert_eq!(prefs.font_size, 12.5);
+        prefs.font_size = 15.5;
+        rules.save(&dir, None, prefs)?;
+        assert_eq!(fs::read_link(&link)?, Path::new("../shared.toml"));
+        assert_eq!(fs::read_to_string(&target)?, "font_size = 15.5\n");
+        fs::write(target, "font_size = 17\n")?;
+        assert_eq!(Rules::load(&dir)?.resolve(None).font_size, 17.);
         Ok(())
     }
     #[test]

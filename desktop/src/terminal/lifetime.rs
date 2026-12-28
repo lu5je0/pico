@@ -13,6 +13,12 @@ pub(crate) struct OpenSessions {
 impl Global for OpenSessions {}
 
 impl OpenSessions {
+    /// Relinquish only this pane's stop-on-release ownership. Dropping
+    /// the transport will disconnect it without forgetting the bookmark.
+    pub(crate) fn detach(&mut self, entity: EntityId) {
+        self.panes.remove(&entity);
+    }
+
     /// The whole app is leaving. Release the PTY transports normally without
     /// treating window destruction as explicit per-tab stop requests.
     #[cfg(target_os = "macos")]

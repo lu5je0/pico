@@ -263,9 +263,8 @@ pub fn validate(config: &str) -> Result<(), String> {
     Ok(())
 }
 
-// Preserve display order while resolving aliases and prefix conflicts exactly once.
-fn active_lines(config: &str) -> Vec<(Vec<Keystroke>, Action, &str)> {
-    let mut bindings = Vec::<(Vec<Keystroke>, Action, &str)>::new();
+fn bindings(config: &str) -> HashMap<Vec<Keystroke>, Action> {
+    let mut bindings = HashMap::<Vec<Keystroke>, Action>::new();
     for line in DEFAULT_MAPS
         .lines()
         .chain(PLATFORM_MAPS.lines())
@@ -274,23 +273,17 @@ fn active_lines(config: &str) -> Vec<(Vec<Keystroke>, Action, &str)> {
         match parse_line(line) {
             Ok(Some(Rule::Clear)) => bindings.clear(),
             Ok(Some(Rule::Bind(keys, action))) => {
-                bindings.retain(|(old, _, _)| {
+                bindings.retain(|old, _| {
                     !old.starts_with(&keys) && !(action.is_some() && keys.starts_with(old))
                 });
                 if let Some(action) = action {
-                    bindings.push((keys, action, line.trim()));
+                    bindings.insert(keys, action);
                 }
             }
             _ => {}
         }
     }
     bindings
-}
-pub fn mappings(config: &str) -> Vec<String> {
-    active_lines(config)
-        .into_iter()
-        .map(|(_, _, l)| l.to_owned())
-        .collect()
 }
 
 pub struct KeyMap {
@@ -305,13 +298,8 @@ impl Default for KeyMap {
 }
 
 impl KeyMap {
-    /// Load supported map lines only. The settings editor can call validate
-    /// first to report mistakes instead of skipping unsupported directives.
     pub fn from_config(config: &str) -> Self {
-        let mut bindings = active_lines(config)
-            .into_iter()
-            .map(|(keys, action, _)| (keys, action))
-            .collect::<HashMap<_, _>>();
+        let mut bindings = bindings(config);
         let prefixes: Vec<_> = bindings
             .keys()
             .flat_map(|keys| (1..keys.len()).map(|n| keys[..n].to_vec()))
@@ -617,16 +605,13 @@ mod tests {
     }
 
     #[test]
-    fn displayed_mapping_respects_prefix_overrides() {
-        assert!(
-            !mappings("map ctrl+b no_op")
-                .iter()
-                .any(|s| s.starts_with("map ctrl+b>"))
-        );
-        assert_eq!(
-            mappings("clear_all_shortcuts yes\nmap alt+t next_tab"),
-            ["map alt+t next_tab"]
-        );
+    fn reload_replaces_mappings_and_clears_pending_prefix() {
+        let mut keys = KeyMap::default();
+        assert_eq!(keys.press(&key("ctrl-b")), Some(Prefix));
+        keys = KeyMap::from_config("clear_all_shortcuts yes\nmap alt+t next_tab");
+        assert_eq!(keys.press(&key("c")), None);
+        assert_eq!(keys.press(&key("ctrl-b")), None);
+        assert_eq!(keys.press(&key("alt-t")), Some(NextTab));
     }
     #[test]
     fn override_remove_and_reset() {

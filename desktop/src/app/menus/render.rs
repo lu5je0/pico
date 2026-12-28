@@ -7,7 +7,7 @@ impl Desktop {
         &mut self,
         width: f32,
         height: f32,
-        _: &mut Window,
+        stroke: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (title, x, size) = match &self.overlay {
@@ -16,14 +16,12 @@ impl Desktop {
             Layer::Servers(x) => ("连接服务器", *x as f32 - 20., 382.),
             Layer::Host => ("服务器配置", 5., 415.),
             Layer::Sessions => ("恢复会话", 5., 456.),
-            Layer::Keys => ("快捷键", 5., 500.),
-            Layer::Binding => ("编辑快捷键", 5., 500.),
             Layer::Appearance => ("外观", 5., 290.),
             Layer::SafeArea => ("安全区", 5., 290.),
             Layer::Move => ("移到其他标签", 74., 300.),
             Layer::Swap => ("交换分屏", 74., 300.),
             Layer::Hints => ("选择路径", 74., 470.),
-            Layer::TabMenu => ("当前标签", 74., 265.),
+            Layer::TabMenu => ("当前标签", stroke + self.rail.tab_left(self.tab), 265.),
             Layer::Delete(_) => ("删除服务器", 5., 320.),
             Layer::Install(_) => ("安装 pico-server", 5., 365.),
             Layer::End(..) => ("结束会话", 5., 365.),
@@ -50,17 +48,7 @@ impl Desktop {
             Layer::Sessions if !rows.is_empty() => {
                 "加入后共享画面和输入。右侧 × 可结束会话。".to_string()
             }
-            Layer::Host
-                if self
-                    .editor
-                    .as_ref()
-                    .unwrap()
-                    .profile
-                    .as_ref()
-                    .unwrap()
-                    .jump
-                    .is_some() =>
-            {
+            Layer::Host if self.editor.as_ref().unwrap().profile.jump.is_some() => {
                 "持久化服务运行在跳板机上".into()
             }
             Layer::Install(id) => self
@@ -96,8 +84,6 @@ impl Desktop {
             ),
             Layer::Appearance => "JetBrains Mono NL   ·   Gruvbox".into(),
             Layer::SafeArea => "调整整个终端区的留白，左右键微调".into(),
-            Layer::Binding => "使用 Kitty 的 map 语法。清空并保存可取消映射。".into(),
-            Layer::Keys => config::directory().join("keys.conf").display().to_string(),
             _ if rows.is_empty() => "没有匹配项".into(),
             _ => String::new(),
         };
@@ -106,8 +92,6 @@ impl Desktop {
             Layer::Hosts
                 | Layer::Sessions
                 | Layer::Host
-                | Layer::Keys
-                | Layer::Binding
                 | Layer::Appearance
                 | Layer::SafeArea
                 | Layer::Install(_)
@@ -196,16 +180,14 @@ impl Desktop {
                         .flex_shrink_0()
                         .p(px(4.))
                         .h(px(41.))
-                        .when(editor.profile.is_some(), |d| {
-                            d.child(
-                                div()
-                                    .w(px(65.))
-                                    .pl(px(6.))
-                                    .text_size(px(13.))
-                                    .text_color(rgb(0xc9c9c5))
-                                    .child(["名称", "地址", "用户名", "端口", "私钥", "密码"][i]),
-                            )
-                        })
+                        .child(
+                            div()
+                                .w(px(65.))
+                                .pl(px(6.))
+                                .text_size(px(13.))
+                                .text_color(rgb(0xc9c9c5))
+                                .child(["名称", "地址", "用户名", "端口", "私钥", "密码"][i]),
+                        )
                         .child(div().flex_1().min_w_0().h_full().child(field.clone())),
                 )
             }

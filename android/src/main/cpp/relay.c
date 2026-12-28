@@ -1,5 +1,5 @@
 // One libghostty terminal + incremental render cache per SSH tab.
-#include <ghostty/vt.h>
+#include "../../../../shared/clipboard.h"
 #include <jni.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -15,6 +15,7 @@ enum {
 
 typedef struct Vt {
     GhosttyTerminal terminal;
+    const PicoClipboard *clipboard;
     GhosttyRenderState render;
     GhosttyRenderStateRowIterator row;
     GhosttyRenderStateRowCells cell;
@@ -28,6 +29,10 @@ typedef struct Vt {
     jlong id;
     struct Vt *next;
 } Vt;
+
+static const PicoClipboard *pico_clipboard(void *userdata) {
+    return ((Vt *)userdata)->clipboard;
+}
 
 // Java normally serializes each tab. Numeric handles additionally reject stale
 // callbacks after a tab closes, without treating an arbitrary long as a pointer.
@@ -122,6 +127,7 @@ static bool configure(Vt *v) {
         return false;
     ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES, (const void *)report_device);
     return ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_USERDATA, v) == GHOSTTY_SUCCESS &&
+           pico_install_clipboard(t) &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)write_pty) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_SIZE, (const void *)report_size) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, (const void *)report_dark) == GHOSTTY_SUCCESS &&
@@ -178,23 +184,33 @@ JNIEXPORT void JNICALL Java_io_pico_android_Vt_free(JNIEnv *env, jclass cls, jlo
     }
 }
 
+#include "clipboard.inc"
+
 JNIEXPORT jbyteArray JNICALL Java_io_pico_android_Vt_feed(
-        JNIEnv *env, jclass cls, jlong id, jbyteArray input) {
+        JNIEnv *env, jclass cls, jlong id, jbyteArray input, jobject view) {
     (void)cls;
     Vt *v = acquire(id);
     if (!v) return NULL;
     jsize length = input ? (*env)->GetArrayLength(env, input) : 0;
+    AndroidClipboard context = {.env = env, .view = view};
+    const PicoClipboard clipboard = {&context, android_clip_read, android_clip_write};
+    v->clipboard = view ? &clipboard : NULL;
     jbyte buf[8192];
     for (jsize pos = 0; pos < length;) {
         jsize n = length - pos;
         if (n > (jsize)sizeof(buf)) n = (jsize)sizeof(buf);
         (*env)->GetByteArrayRegion(env, input, pos, n, buf);
-        if ((*env)->ExceptionCheck(env)) {
-            release(v);
-            return NULL;
-        }
+        if ((*env)->ExceptionCheck(env)) break;
         ghostty_terminal_vt_write(v->terminal, (const uint8_t *)buf, (size_t)n);
+        if ((*env)->ExceptionCheck(env)) break;
         pos += n;
+    }
+    v->clipboard = NULL;
+    free(context.read_buffer);
+    if ((*env)->ExceptionCheck(env)) {
+        v->reply_len = 0;
+        release(v);
+        return NULL;
     }
     jbyteArray out = NULL;
     if (v->reply_len) {

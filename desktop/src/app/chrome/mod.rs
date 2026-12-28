@@ -263,7 +263,7 @@ impl Render for Desktop {
                     .child(deck),
             );
         if self.overlay != Layer::None {
-            surface = surface.child(self.render_overlay(width, height, w, cx));
+            surface = surface.child(self.render_overlay(width, height, stroke, cx));
         }
         div()
             .id("desktop")

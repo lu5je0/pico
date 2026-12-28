@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.util.SparseArray;
@@ -33,6 +34,7 @@ public final class KeyboardView extends FrameLayout {
     private final Typeface mono;
     private final float density;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+    private final Rect glyphBounds = new Rect();
     private final SparseArray<Press> fingers = new SparseArray<>();
     private int once, locked;
     private int bottomPad;
@@ -112,7 +114,7 @@ public final class KeyboardView extends FrameLayout {
 
     private static final class Key {
         final String name, label, shifted, hint, shiftHint;
-        final boolean literalShift;
+        final boolean literalShift, useMono;
         final RectF rect = new RectF(), hit = new RectF();
         final int mod;
         final boolean repeat;
@@ -131,6 +133,7 @@ public final class KeyboardView extends FrameLayout {
         Key(String name, String label, String hint, String shiftedSymbol) {
             this.name = name;
             this.label = label;
+            useMono = KeyboardLayout.useMono(label);
             this.hint = hint;
             mod = switch (name) { case "Ctrl" -> CTRL; case "Alt" -> ALT; case "Shift" -> SHIFT; default -> 0; };
             // Only text and individual terminal keys repeat. In particular, the
@@ -192,6 +195,7 @@ public final class KeyboardView extends FrameLayout {
         }
         Key[] bottomLetters=symbols?chars("'\"&(){}", "", true):chars("zxcvbnm", KeyboardLayout.LOWER_HINTS, true);
         if(ime&&!symbols)bottomLetters[0]=fn("Separator","'词").style(1.44f,16);
+        String punctuation = KeyboardLayout.punctuation(ime, false);
         rows = new Key[][]{
                 {esc, ctrl, prefix, alt, left, fn("ArrowDown",""), fn("ArrowUp",""), right},
                 shortcuts,
@@ -199,7 +203,7 @@ public final class KeyboardView extends FrameLayout {
                 symbols ? chars("~`_+$|\\<>?", "", false) : chars("asdfghjkl", KeyboardLayout.HOME_HINTS, false),
                 bottomLetters,
                 {fn("Symbols", symbols ? "ABC" : "123").style(108, 17),
-                 new Key(KeyboardLayout.PERIOD, ".", "", ".").style(57, 23),
+                 new Key(punctuation, punctuation, KeyboardLayout.punctuation(ime, true), punctuation).style(57, 23),
                  new Key("Space").style(212, 23),
                  fn("Language", "").style(50, 14),
                  ime?fn("Confirm","回车").style(115,17):new Key("Enter").style(115, 24)}
@@ -321,6 +325,18 @@ public final class KeyboardView extends FrameLayout {
         canvas.restore();
     }
 
+    private void drawKeyLabel(Canvas canvas, String text, float x, float y) {
+        // Full-width punctuation occupies only the lower left of its em square.
+        if (text.equals("，") || text.equals("。")) {
+            paint.setTextAlign(Paint.Align.LEFT);
+            paint.getTextBounds(text, 0, text.length(), glyphBounds);
+            canvas.drawText(text, x - glyphBounds.exactCenterX(), y - glyphBounds.exactCenterY(), paint);
+            paint.setTextAlign(Paint.Align.CENTER);
+        } else {
+            canvas.drawText(text, x, y - (paint.ascent() + paint.descent()) / 2, paint);
+        }
+    }
+
     private void drawKey(Canvas canvas, Key k, int mods) {
         RectF r = k.rect;
         float x = r.centerX(), y = r.centerY();
@@ -351,7 +367,7 @@ public final class KeyboardView extends FrameLayout {
             paint.setStyle(Paint.Style.FILL);
             canvas.restore();
         } else {
-            paint.setTypeface(ime ? Typeface.DEFAULT : mono);
+            paint.setTypeface(k.useMono ? mono : Typeface.DEFAULT);
             String label = swipe ? k.down.alt : shift ? k.shifted : k.label;
             float size = Math.min((swipe ? 23 : k.size) * density, r.height() * .6f);
             paint.setTextSize(size);
@@ -359,12 +375,13 @@ public final class KeyboardView extends FrameLayout {
             float available = Math.max(1, r.width() - 4 * density);
             if (textWidth > available) paint.setTextSize(size * available / textWidth);
             boolean showHint = !swipe && !k.corner(shift).isEmpty();
-            float offset = showHint ? r.height() * .085f : 0;
-            canvas.drawText(label, x, y + offset - (paint.ascent() + paint.descent()) / 2, paint);
+            boolean punctuation = label.equals("，");
+            float offset = showHint ? r.height() * (punctuation ? .16f : .085f) : 0;
+            drawKeyLabel(canvas, label, x, y + offset);
             if (showHint) {
                 paint.setColor(active ? INK : HINT);
                 paint.setTextSize(Math.min(11 * density, r.height() * .27f));
-                canvas.drawText(k.corner(shift), x, r.top + r.height() * .16f - (paint.ascent() + paint.descent()) / 2, paint);
+                drawKeyLabel(canvas, k.corner(shift), x, r.top + r.height() * (punctuation ? .26f : .16f));
             }
         }
         if ((k.mod & locked) != 0) {
@@ -423,6 +440,9 @@ public final class KeyboardView extends FrameLayout {
             float dy = y - newY;
             // Require a deliberate upward gesture. Pulling back before release cancels it.
             float threshold = Math.max(20 * density, key.rect.height() * .56f);
+            // Stop auto-repeat on exit, but keep the original key for a short tap.
+            if (outside && KeyboardLayout.tapDrift(x-newX, dy, key.hit.width(), threshold))
+                outside = false;
             sliding = dy >= threshold * .5f && dy >= Math.abs(x - newX);
             if (sliding) removeCallbacks(this);
             // Once the base character has fired, a later slide only stops it.
@@ -431,6 +451,10 @@ public final class KeyboardView extends FrameLayout {
                 swiped = up;
                 invalidate();
             }
+        }
+
+        boolean readyToSend() {
+            return !sent && (!outside || swiped);
         }
 
         void send() {
@@ -460,12 +484,11 @@ public final class KeyboardView extends FrameLayout {
             Press prior = fingers.valueAt(i);
             if (!prior.key.repeat) continue;
             removeCallbacks(prior);
-            if (prior.outside || prior.sliding || prior.swiped) continue;
             if (prior.key == next) {
                 prior.stop();
                 fingers.removeAt(i);
             }
-            if (!prior.sent) prior.send();
+            if (prior.readyToSend()) prior.send();
         }
     }
 
@@ -508,7 +531,7 @@ public final class KeyboardView extends FrameLayout {
         p.stop();
         fingers.remove(id);
         Key k = p.key;
-        if (p.sent || (p.outside && !p.swiped)) {
+        if (!p.readyToSend()) {
             invalidate();
             return;
         }
@@ -536,13 +559,16 @@ public final class KeyboardView extends FrameLayout {
         int index = event.getActionIndex();
         if (event.getActionMasked() == MotionEvent.ACTION_DOWN && fingers.size() != 0) cancelPresses();
         switch (event.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
-                press(event.getPointerId(index), event.getX(index), event.getY(index));
-            case MotionEvent.ACTION_MOVE -> {
+            case MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_MOVE -> {
+                // A second finger can land before Android delivers a separate
+                // move event for the first. Resolve it at its current position.
+                boolean down = event.getActionMasked() != MotionEvent.ACTION_MOVE;
                 for (int i = 0; i < event.getPointerCount(); i++) {
+                    if (down && i == index) continue;
                     Press p = fingers.get(event.getPointerId(i));
                     if (p != null) p.move(event.getX(i), event.getY(i));
                 }
+                if (down) press(event.getPointerId(index), event.getX(index), event.getY(index));
             }
             case MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 int id = event.getPointerId(index);

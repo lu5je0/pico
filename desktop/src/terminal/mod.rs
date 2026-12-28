@@ -1,5 +1,6 @@
 //! A pane owns one VT, its PTY and the latest frame. Session events are
 //! applied on the UI thread in the order emitted by the transport.
+mod clipboard;
 mod echo;
 mod file_drop;
 pub(crate) mod geometry;
@@ -7,6 +8,7 @@ mod ime;
 mod input;
 mod lifetime;
 pub(crate) use lifetime::OpenSessions;
+mod links;
 mod mouse;
 mod render;
 mod transfer;
@@ -106,6 +108,8 @@ pub struct Pane {
     viewport: Option<(u16, u16, bool)>,
     selection: Option<(usize, usize)>,
     dragging: bool,
+    link_hover: bool,
+    link_press: Option<(Point<Pixels>, String)>,
     wheel: f32,
     preedit: String,
     ime: Bounds<Pixels>,
@@ -164,6 +168,8 @@ impl Pane {
             viewport: None,
             selection: None,
             dragging: false,
+            link_hover: false,
+            link_press: None,
             wheel: 0.,
             preedit: String::new(),
             ime: Bounds::default(),
@@ -242,7 +248,7 @@ impl Pane {
                                     if p.ime_mode.bypass {
                                         p.preedit.clear();
                                     }
-                                    let reply = p.vt.write(&data);
+                                    let reply = p.feed_terminal(&data, cx);
                                     if !reply.is_empty() && !p.previewing() {
                                         p.raw(&reply);
                                     }

@@ -211,7 +211,6 @@ impl Desktop {
                     mark(self.settings.local_persistence),
                     LocalPersistence,
                 ));
-                rows.push(Item::new("shell", "快捷键", "Kitty", Go(Layer::Keys)));
                 rows.push(Item::new(
                     "settings",
                     "外观",
@@ -242,7 +241,7 @@ impl Desktop {
             }
             Layer::Host => {
                 let e = self.editor.as_ref().unwrap();
-                let p = e.profile.as_ref().unwrap();
+                let p = &e.profile;
                 let exists = self.settings.profile(&p.id).is_some();
                 rows.push(Item::new(
                     "right",
@@ -375,22 +374,16 @@ impl Desktop {
                 }
                 rows.push(Item::new("refresh", "四边清零", "", ResetInsets));
             }
-            Layer::Keys => {
-                rows.push(Item::new("plus", "新增快捷键", "", Binding(String::new())));
-                for line in keys::mappings(&self.key_text) {
-                    let mut it = line.split_whitespace().skip(1);
-                    let binding = it.next().unwrap_or("");
-                    rows.push(Item::new(
-                        "edit",
-                        binding,
-                        it.collect::<Vec<_>>().join(" "),
-                        Binding(line.clone()),
-                    ))
-                }
-            }
-            Layer::Binding => rows.push(Item::new("check", "保存快捷键", "Enter", Apply)),
             Layer::TabMenu => {
                 rows.push(Item::new("close", "关闭标签", "", Close));
+                if self.can_hide_tab(cx) {
+                    rows.push(Item::new(
+                        "hide",
+                        "隐藏并保留会话",
+                        "",
+                        HideTab(self.tabs[self.tab].key),
+                    ));
+                }
                 rows.push(Item::new("shell", "左右分屏", "Ctrl B   %", Split(true)));
                 rows.push(Item::new("shell", "上下分屏", "Ctrl B   \"", Split(false)));
                 rows.push(Item::new("history", "恢复会话", "", Go(Layer::Sessions)));

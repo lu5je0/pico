@@ -119,6 +119,7 @@ stdenv.mkDerivation (
           ./packaging
           ../shared/pico-core/Cargo.toml
           ../shared/pico-core/src
+          ../shared/clipboard.h
           ../shared/assets
           ../server/assets/relay
           ../server/src

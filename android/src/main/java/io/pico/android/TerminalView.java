@@ -1,6 +1,8 @@
 package io.pico.android;
 
 import android.content.Context;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.graphics.*;
 import android.text.*;
 import android.view.*;
@@ -13,6 +15,7 @@ final class TerminalView extends FrameLayout {
     private GpuiGrid gpu;
     private boolean history;
     private volatile boolean attached;
+    private volatile boolean clipboardFocus;
     private final java.util.concurrent.atomic.AtomicBoolean queued=new java.util.concurrent.atomic.AtomicBoolean();
     private final Runnable refresh=this::present;
     private final Runnable animation=this::requestFrame;
@@ -243,20 +246,61 @@ final class TerminalView extends FrameLayout {
     void feed(byte[] bytes){
         synchronized(vt){
             if(stopped)return;
-            byte[] response=vt.write(bytes);
+            byte[] response=vt.write(bytes,canUseClipboard()?this:null);
             if(!preview&&response!=null&&response.length!=0)out.send(response);
         }
         requestFrame();
     }
     void dispose(){stopped=true;images.clear();vt.close();}
+    // Synchronous libghostty callbacks run on the PTY reader. Never wait
+    // for the UI thread while holding the VT lock, or dereference clip URIs.
+    private boolean canUseClipboard(){
+        return attached && clipboardFocus && !preview && !stopped;
+    }
+    private byte[] readClipboard(){
+        if(!canUseClipboard())return null;
+        try{
+            ClipData clip=getContext().getSystemService(ClipboardManager.class).getPrimaryClip();
+            if(clip==null||clip.getItemCount()==0)return null;
+            CharSequence text=clip.getItemAt(0).getText();
+            if(text==null||text.length()>512*1024||!canUseClipboard())return null;
+            return text.toString().getBytes(StandardCharsets.UTF_8);
+        }catch(RuntimeException denied){return null;}
+    }
+    private boolean writeClipboard(byte[] bytes){
+        if(!canUseClipboard())return false;
+        try{
+            ClipboardManager clipboard=getContext().getSystemService(ClipboardManager.class);
+            if(bytes.length==0&&android.os.Build.VERSION.SDK_INT>=28)clipboard.clearPrimaryClip();
+            else clipboard.setPrimaryClip(ClipData.newPlainText("pico",new String(bytes,StandardCharsets.UTF_8)));
+            return true;
+        }catch(RuntimeException denied){return false;}
+    }
+    private void updateClipboardFocus(){
+        clipboardFocus=hasWindowFocus()&&isFocused()&&isShown()&&getWindowVisibility()==VISIBLE;
+    }
+    @Override protected void onFocusChanged(boolean focused,int direction,Rect previous){
+        super.onFocusChanged(focused,direction,previous);
+        updateClipboardFocus();
+    }
+    @Override public void onWindowFocusChanged(boolean focused){
+        super.onWindowFocusChanged(focused);
+        updateClipboardFocus();
+    }
+    @Override public void onVisibilityAggregated(boolean visible){
+        super.onVisibilityAggregated(visible);
+        updateClipboardFocus();
+    }
     @Override protected void onAttachedToWindow(){
         super.onAttachedToWindow();
         attachRenderer();
         attached=true;
+        updateClipboardFocus();
         requestFrame();
     }
     @Override protected void onDetachedFromWindow(){
         attached=false;
+        clipboardFocus=false;
         removeCallbacks(refresh);
         removeCallbacks(animation);
         queued.set(false);

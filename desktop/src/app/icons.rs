@@ -17,6 +17,7 @@ impl AssetSource for Icons {
             "history.svg" => "M3 5v6h6 M3 11a9 9 0 1 1 2 7 M12 7v5l4 2",
             "plus.svg" => "M5 12h14 M12 5v14",
             "close.svg" => "M5 5l14 14 M5 19L19 5",
+            "hide.svg" => "M12 3v11 M7 9l5 5 5-5 M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4",
             "down.svg" => "M5 9l7 6 7-6",
             "minimize.svg" => "M5 9.2l7 5.6 7-5.6",
             "maximize.svg" => "M5 14.8l7-5.6 7 5.6",
