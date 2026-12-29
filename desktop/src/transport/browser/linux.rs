@@ -25,7 +25,10 @@ fn installed() -> Option<PathBuf> {
         .ok()?;
     let store = wrapper.parent()?.parent()?;
     let name = store.strip_prefix("/nix/store").ok()?.to_str()?;
-    let hash = name.strip_suffix("-terminal-browser-0.11.1")?;
+    let (hash, version) = name.split_once("-terminal-browser-")?;
+    if !matches!(version, "0.11.1" | "0.13.4") {
+        return None;
+    }
     if hash.len() != 32
         || !hash
             .bytes()

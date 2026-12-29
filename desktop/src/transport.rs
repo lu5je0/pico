@@ -49,6 +49,7 @@ pub enum Target {
     Local {
         cwd: Option<PathBuf>,
         relay: Relay,
+        launch: Option<Box<control::Launch>>,
     },
     Ssh {
         host: SshHost,
@@ -60,6 +61,8 @@ pub enum Target {
 #[derive(Debug)]
 pub enum Event {
     Data(Vec<u8>),
+    Control(control::Request),
+    ProgramStarted,
     Browser(BrowserFrame),
     Transfer(Transfer),
     Viewport {
@@ -98,6 +101,7 @@ pub enum Transfer {
 }
 
 mod browser;
+pub(crate) mod control;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod transfer;
 pub use browser::BrowserFrame;

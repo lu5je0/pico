@@ -155,7 +155,15 @@ impl Desktop {
             let (target, profile, label) = match &m.source {
                 SessionSource::Local => {
                     self.local_sessions.check(token)?;
-                    (Target::Local { cwd: None, relay }, None, "本机".into())
+                    (
+                        Target::Local {
+                            cwd: None,
+                            relay,
+                            launch: None,
+                        },
+                        None,
+                        "本机".into(),
+                    )
                 }
                 SessionSource::Jump(s) => (s.target(&self.settings, token)?, None, s.label()),
                 SessionSource::Ssh(id) => {

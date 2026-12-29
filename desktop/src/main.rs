@@ -21,6 +21,18 @@ fn main() {
         }
         return;
     }
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("ls" | "split" | "new-tab" | "focus" | "close")
+    ) {
+        match transport::control::run(std::env::args().skip(1).collect()) {
+            Ok(status) => std::process::exit(status),
+            Err(e) => {
+                eprintln!("pico · {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
     let mut args = std::env::args().skip(1);
     let mut separate = false;
     let mut profile = None;
@@ -45,6 +57,7 @@ fn main() {
                     config::servers_path().display(),
                     config::state_path().display()
                 );
+                println!("\n{}", transport::control::HELP);
                 return;
             }
             s => {

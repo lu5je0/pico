@@ -2,6 +2,7 @@
 //! subscriptions, while session discovery and menus operate on that state.
 mod chrome;
 mod commands;
+mod control;
 mod groups;
 mod icons;
 mod layout;

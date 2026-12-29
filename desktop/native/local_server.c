@@ -1,6 +1,7 @@
 /* Entry point for the dedicated desktop server process. Rust owns the
  * private runtime directory and holds the exclusive lock until we return. */
 #define PICO_LOCAL 1
+static const char *control_directory;
 #include "../../server/src/host.inc"
 
 static bool owned_socket(struct stat *st) {
@@ -25,7 +26,8 @@ static bool vacant(void) {
     return stale && remove_socket(&st);
 }
 
-int pico_local_serve(const char *socket_path) {
+int pico_local_serve(const char *socket_path, const char *control_path) {
+    control_directory=control_path;
     if (!socket_path || socket_path[0]!='/' || strlen(socket_path)>=sizeof(addr.sun_path)) return 1;
     strcpy(addr.sun_path,socket_path);
 #ifdef __APPLE__

@@ -51,6 +51,7 @@ fn rz_sz_local_pty() {
     let pty = Pty::spawn(
         &Target::Local {
             cwd: Some(peer.clone()),
+            launch: None,
             relay: crate::transport::Relay::Off,
         },
         100,

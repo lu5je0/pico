@@ -513,6 +513,7 @@ mod tests {
         let id = "01".repeat(16);
         let local = Target::Local {
             cwd: None,
+            launch: None,
             relay: Relay::Resume(id.clone()),
         };
         let ssh = Target::Ssh {

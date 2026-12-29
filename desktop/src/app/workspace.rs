@@ -22,6 +22,14 @@ impl Desktop {
         let subscription = cx.subscribe_in(p, w, |s, p, e, w, cx| {
             let Some(index) = s.find(p) else { return };
             match e {
+                Notice::LaunchFailed => {
+                    s.remove(p, w, cx);
+                    return;
+                }
+                Notice::Control(request) => {
+                    s.control(request, p, index, w, cx);
+                    return;
+                }
                 Notice::GroupInput => {
                     if matches!(s.tabs[index].root, Node::Split { .. }) {
                         for v in s.tabs[index].root.leaves() {
@@ -162,6 +170,21 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let p = self.create_local(cwd, relay, None, w, cx);
+        if let Some(axis) = split {
+            self.insert(p, axis, w, cx)
+        } else {
+            self.add_tab(p, w, cx)
+        }
+    }
+    pub(super) fn create_local(
+        &mut self,
+        cwd: Option<PathBuf>,
+        relay: Relay,
+        launch: Option<Box<transport::control::Launch>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> View {
         let label = std::env::var("HOSTNAME")
             .ok()
             .filter(|s| !s.is_empty())
@@ -171,12 +194,7 @@ impl Desktop {
                     .map(|s| s.trim().to_string())
             })
             .unwrap_or_else(|| "Shell".into());
-        let p = self.create(Target::Local { cwd, relay }, None, label, w, cx);
-        if let Some(axis) = split {
-            self.insert(p, axis, w, cx)
-        } else {
-            self.add_tab(p, w, cx)
-        }
+        self.create(Target::Local { cwd, relay, launch }, None, label, w, cx)
     }
     pub(super) fn insert(&mut self, v: View, axis: bool, w: &mut Window, cx: &mut Context<Self>) {
         let t = &mut self.tabs[self.tab];

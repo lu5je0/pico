@@ -1,7 +1,7 @@
 //! One worker owns the PTY master, the SSH processes and their lifetime.
 //! The UI only enqueues input and wakes poll(2); it never waits on terminal I/O.
 use super::{
-    Event, Relay, Target, local,
+    Event, Relay, Target, control, local,
     transfer::{Filter, Scope},
 };
 use anyhow::{Context, Result, ensure};
@@ -81,13 +81,17 @@ impl Pty {
             state: state.clone(),
             events: events.clone(),
             size: size(cols, rows, width, height),
+            control: None,
+            parent: None,
         };
         let target = target.clone();
         let thread = thread::Builder::new()
             .name("pico-pty".into())
             .spawn(move || {
                 let result = match target {
-                    Target::Local { cwd, relay } => worker.local(cwd.as_deref(), &relay),
+                    Target::Local { cwd, relay, launch } => {
+                        worker.local(cwd.as_deref(), &relay, launch)
+                    }
                     Target::Ssh { host, jump, relay } => worker.ssh(&host, jump.as_ref(), &relay),
                 };
                 worker.state.local_pid.store(0, Ordering::Release);
@@ -204,6 +208,8 @@ pub(super) struct Worker {
     state: Arc<State>,
     events: Sender<Event>,
     size: Size,
+    control: Option<control::Endpoint>,
+    parent: Option<control::Response>,
 }
 
 pub(crate) fn login_shell() -> PathBuf {
@@ -441,8 +447,24 @@ impl Worker {
             .map_err(|_| anyhow::anyhow!("会话已关闭"))
     }
 
-    fn local(&mut self, cwd: Option<&Path>, relay: &Relay) -> Result<String> {
+    fn local(
+        &mut self,
+        cwd: Option<&Path>,
+        relay: &Relay,
+        launch: Option<Box<control::Launch>>,
+    ) -> Result<String> {
         self.running()?;
+        let id = match relay {
+            Relay::Auto(id) | Relay::Resume(id) => Some(id.clone()),
+            Relay::Off => Some(super::session_id()),
+            _ => None,
+        };
+        if let Some(id) = id {
+            match control::Endpoint::bind(id) {
+                Ok(endpoint) => self.control = Some(endpoint),
+                Err(err) => eprintln!("无法打开本地控制接口 · {err:#}"),
+            }
+        }
         match relay {
             Relay::Off => {}
             Relay::End(id) => {
@@ -491,15 +513,23 @@ impl Worker {
             Relay::JoinJump(_) => anyhow::bail!("跳板会话需要 SSH"),
         }
         self.running()?;
-        self.direct_shell(cwd)
-    }
-
-    fn direct_shell(&mut self, cwd: Option<&Path>) -> Result<String> {
+        if let Some(program) = launch {
+            ensure!(!program.response.disconnected(), "调用方已取消");
+            let cmd = program.command();
+            if program.wait {
+                self.parent = Some(program.response);
+            }
+            return self.direct(cmd, cwd, true);
+        }
         let shell = login_shell();
         let mut login = OsString::from("-");
         login.push(shell.file_name().context("本地登录 shell 路径无效")?);
         let mut cmd = Command::new(&shell);
         cmd.arg0(login);
+        self.direct(cmd, cwd, false)
+    }
+
+    fn direct(&mut self, mut cmd: Command, cwd: Option<&Path>, program: bool) -> Result<String> {
         #[cfg(target_os = "macos")]
         if env::var_os("LANG").is_none() {
             cmd.env("LANG", "en_US.UTF-8");
@@ -509,12 +539,22 @@ impl Worker {
             cmd.current_dir(dir);
         }
         let mut tty = self.start(cmd)?;
+        if program {
+            self.emit(Event::ProgramStarted)?;
+        }
         self.state
             .local_pid
             .store(tty.process.0.id() as i32, Ordering::Release);
-        let status = self
-            .interact(&mut tty, None, Scope::Local)?
-            .context("本地终端退出状态丢失")?;
+        let Some(status) = self.interact(&mut tty, None, Scope::Local)? else {
+            return Ok("本地会话已结束".into());
+        };
+        if let Some(parent) = self.parent.take() {
+            use std::os::unix::process::ExitStatusExt;
+            let code = status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
+            parent.reply(&serde_json::json!({"exit":code}));
+        }
         Ok(if status.success() {
             "本地会话已结束".into()
         } else {
@@ -525,6 +565,11 @@ impl Worker {
     pub(super) fn start(&self, mut cmd: Command) -> Result<Terminal> {
         self.running()?;
         let (master, slave) = open_pair(&self.size).context("无法打开伪终端")?;
+        cmd.env_remove(control::ENV).env_remove("PICO_BIN");
+        if let Some(endpoint) = &self.control {
+            control::local_env(&mut cmd)?;
+            cmd.env(control::ENV, &endpoint.path);
+        }
         cmd.env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("TERM_PROGRAM", "pico")
@@ -608,6 +653,16 @@ impl Worker {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: self.control.as_mut().map_or(-1, control::Endpoint::fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.parent.as_ref().map_or(-1, control::Response::fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
             let browser_pending = browser.pending();
             let timeout = if paused {
@@ -619,13 +674,23 @@ impl Worker {
             } else {
                 250
             };
-            let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
             if ready < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
                 return Err(e.into());
+            }
+            if fds[3].revents != 0 {
+                // The caller cancelled a --wait job. Dropping Process hangs up
+                // precisely this PTY and its process group.
+                return Ok(None);
+            }
+            if fds[2].revents != 0
+                && let Some(endpoint) = &mut self.control
+            {
+                endpoint.ready(&self.events);
             }
             if ready == 0 && browser_pending {
                 browser.flush(|event| {
@@ -957,6 +1022,8 @@ mod tests {
             state,
             events,
             size: size(80, 24, 800, 480),
+            control: None,
+            parent: None,
         };
         let mut cmd = Command::new("/bin/sh");
         cmd.current_dir(dir.path()).args([

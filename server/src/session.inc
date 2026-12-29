@@ -57,7 +57,7 @@ static void reap(void) {
 }
 
 #ifdef PICO_LOCAL
-static void exec_child(const char *cwd) {
+static void exec_child(const char *cwd,const char *id) {
 #else
 static void exec_child(struct destination *to,struct ticket *ticket) {
 #endif
@@ -70,6 +70,11 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
     }
 #ifdef PICO_LOCAL
     if (chdir(cwd) || setenv("PWD",cwd,1)) _exit(126);
+    /* The desktop rebinds this pane's socket when it resumes the PTY. */
+    char endpoint[sizeof(addr.sun_path)];
+    int n=snprintf(endpoint,sizeof(endpoint),"%s/%.*s",control_directory,IDLEN,id);
+    if (n>0 && (size_t)n<sizeof(endpoint))
+        setenv("PICO_LISTEN_ON",endpoint,1);
     unsetenv("SSH_TTY"); unsetenv("LINES"); unsetenv("COLUMNS");
 #ifdef __APPLE__
     setenv("LANG","en_US.UTF-8",0);
@@ -136,7 +141,7 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
 static bool start_session(struct session *s,const char *id,struct winsize *ws,const char *cwd) {
     int master;
     pid_t pid=forkpty(&master,NULL,NULL,ws);
-    if (!pid) exec_child(cwd);
+    if (!pid) exec_child(cwd,id);
     if (pid<0) return false;
 #else
 static bool start_session(struct session *s,const char *id,struct winsize *ws,struct destination *to) {

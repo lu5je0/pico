@@ -14,6 +14,35 @@ Linux 和 macOS 的原生终端和 SSH 客户端。GPUI 绘制窗口和标签栏
 4. 「持久化」默认开启。普通连接只探测服务，未安装时回退到普通 SSH。要启用服务，请在已保存的服务器配置里点「安装或升级持久化服务」并核对安装主机。直连时安装到目标机，经跳板机时只安装到跳板机。详情见 [服务端指南](../server/README.md)。
 5. 跳板机上的持久化 Shell 用它自己的 OpenSSH 登录目标。已保存的目标密码会在新建持久化跳板会话时自动通过经过验证的 SSH 通道转交。**跳板机及其管理员能读取这次转交的密码**，请只配置可信的跳板机。恢复和后台查询不发送目标密码。桌面端没有把自己的私钥复制到跳板机。
 
+## 在本地终端控制 pico
+
+在 pico 的本地 Shell 里直接运行子命令。分屏以发出命令的窗格为基准，即使焦点随后移走，也能开在编辑器旁边。macOS 只安装了应用、没有把 `pico` 加到 PATH 时，可以用 `"$PICO_BIN"` 调用同一个可执行文件。
+
+```sh
+pico split right --size 40% --keep-focus -- terminal-browser open --no-merge https://example.org
+pico split down
+pico new-tab --cwd ~/Projects
+pico ls
+```
+
+| 命令 | 行为 |
+| --- | --- |
+| `pico split [right\|left\|up\|down]` | 默认向右平分。用 `--size 10%` 到 `--size 90%` 设置新窗格比例，`--keep-focus` 保留原焦点 |
+| `pico new-tab` | 在同一个桌面窗口打开新标签 |
+| `pico ls` | 用 JSON 列出调用方所在标签的窗格。每项包含 `id`、`caller`、`active`、`local` 和 `persistent` |
+| `pico focus ID` | 聚焦同一标签的指定窗格 |
+| `pico close ID` | 关闭同一标签的指定窗格，和手动关闭一样会结束对应会话 |
+
+`split` 和 `new-tab` 默认使用调用方当前目录，也可以传 `--cwd 路径`。省略程序时打开本地登录 Shell，遵循本地持久化设置。用 `-- 程序 参数...` 直接在临时 PTY 中执行程序，参数不经过 Shell 解释。程序继承桌面进程的环境。脚本如果修改过 PATH，请将程序解析成绝对路径。
+
+默认在标准输出打印新窗格 ID。指定程序时可加 `--wait`，此时 CLI 等待程序结束并返回其退出码。取消等待会一并关闭对应的临时窗格。比如编辑器可以异步启动以下进程，停止预览时只需结束这个 CLI 进程。
+
+```sh
+"$PICO_BIN" split right --keep-focus --wait -- "$(command -v terminal-browser)" open --no-merge "$url"
+```
+
+控制接口只接受同一用户的本机 Unix 套接字连接，地址由 `PICO_LISTEN_ON` 指定。不需要网络端口，也不解析终端输出作为控制命令。请勿向 SSH 远端转发这些变量或套接字。首次升级后，请在新版打开的新本地会话中使用。如果旧版持久化后台仍在运行，待旧会话结束、后台空闲退出后再打开新会话。
+
 ## 窗口缩放和输入法
 
 macOS 用 `⌘+`、`⌘-` 和 `⌘0`，Linux 用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。等号键也能放大。缩放只影响当前窗口的标签和分屏，按 0 组合键恢复配置字号。使用 `clear_all_shortcuts yes` 的自定义键表需要自行绑定 `increase_font_size`、`decrease_font_size` 和 `reset_font_size`。

@@ -78,7 +78,9 @@ impl Repaint {
 }
 
 pub enum Notice {
+    LaunchFailed,
     GroupInput,
+    Control(crate::transport::control::Request),
     Focus,
     ImeChanged,
     Changed,
@@ -220,8 +222,19 @@ impl Pane {
             rows.saturating_mul(h),
             tx,
         );
+        // A command belongs to this launch only. Do not keep its arguments
+        // or the requesting socket in the pane after the worker takes over.
+        let mut launch = match &mut self.target {
+            Target::Local { launch, .. } => launch.take(),
+            _ => None,
+        };
         match start {
             Err(e) => {
+                if let Some(job) = launch {
+                    job.response.error(&format!("{e:#}"));
+                    cx.emit(Notice::LaunchFailed);
+                    return;
+                }
                 self.exit = Some(format!("{e:#}"));
                 cx.notify();
                 return;
@@ -267,6 +280,14 @@ impl Pane {
                                     }
                                     painted = true;
                                 }
+                                Event::ProgramStarted => {
+                                    if let Some(job) = launch.take() {
+                                        job.response.reply(
+                                            &serde_json::json!({"id": cx.entity_id().as_u64()}),
+                                        );
+                                    }
+                                }
+                                Event::Control(request) => cx.emit(Notice::Control(request)),
                                 Event::Browser(image) => {
                                     painted |= p.is_local() && p.vt.browser_frame(&image);
                                 }
@@ -311,8 +332,13 @@ impl Pane {
                                     p.transfer = None;
                                     force = true;
                                     p.pty = None;
-                                    p.exit = Some(msg);
-                                    cx.emit(Notice::Closed);
+                                    if let Some(job) = launch.take() {
+                                        job.response.error(&msg);
+                                        cx.emit(Notice::LaunchFailed);
+                                    } else {
+                                        p.exit = Some(msg);
+                                        cx.emit(Notice::Closed);
+                                    }
                                 }
                             }
                         }

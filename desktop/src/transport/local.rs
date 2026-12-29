@@ -33,7 +33,7 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 const SOCKET: &str = "server.sock";
 
 unsafe extern "C" {
-    fn pico_local_serve(path: *const libc::c_char) -> libc::c_int;
+    fn pico_local_serve(path: *const libc::c_char, control: *const libc::c_char) -> libc::c_int;
 }
 
 pub(super) fn runtime() -> Result<PathBuf> {
@@ -98,13 +98,14 @@ fn serve() -> Result<()> {
         return Err(e.into());
     }
     let path = CString::new(dir.join(SOCKET).as_os_str().as_bytes())?;
+    let control = CString::new(super::control::directory().as_os_str().as_bytes())?;
     // SAFETY: the C event loop runs in a fresh process before GPUI or workers start.
-    let rc = unsafe { pico_local_serve(path.as_ptr()) };
+    let rc = unsafe { pico_local_serve(path.as_ptr(), control.as_ptr()) };
     ensure!(rc == 0, "本机持久化服务异常退出");
     Ok(())
 }
 
-fn verified(socket: &UnixStream) -> bool {
+pub(super) fn verified(socket: &UnixStream) -> bool {
     let fd = socket.as_raw_fd();
     #[cfg(target_os = "linux")]
     unsafe {
@@ -171,15 +172,13 @@ fn start() -> Result<UnixStream> {
         return Ok(s);
     }
     let mut cmd = Command::new(env::current_exe()?);
+    super::control::local_env(&mut cmd)?;
     cmd.args(["--local-server", "serve"])
         .env("SHELL", super::linux::login_shell())
         .env("TERM_PROGRAM", "pico")
         .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
         .env_remove("LINES")
         .env_remove("COLUMNS")
-        .env_remove("SSH_TTY")
-        .env_remove("SSH_CONNECTION")
-        .env_remove("SSH_CLIENT")
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

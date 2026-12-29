@@ -34,19 +34,27 @@ impl<T: Clone + PartialEq> Node<T> {
         }
     }
     pub fn split(&mut self, at: &T, other: &T, vertical: bool) {
+        self.split_at(at, other, vertical, false, 0.5);
+    }
+    pub fn split_at(&mut self, at: &T, other: &T, vertical: bool, before: bool, share: f32) {
         match self {
             Self::Leaf(v) if v == at => {
+                let (first, second) = if before {
+                    (other.clone(), v.clone())
+                } else {
+                    (v.clone(), other.clone())
+                };
                 *self = Self::Split {
                     vertical,
-                    fraction: 0.5,
-                    left: Box::new(Self::Leaf(v.clone())),
-                    right: Box::new(Self::Leaf(other.clone())),
+                    fraction: if before { share } else { 1. - share },
+                    left: Box::new(Self::Leaf(first)),
+                    right: Box::new(Self::Leaf(second)),
                 }
             }
             Self::Leaf(_) => {}
             Self::Split { left, right, .. } => {
-                left.split(at, other, vertical);
-                right.split(at, other, vertical)
+                left.split_at(at, other, vertical, before, share);
+                right.split_at(at, other, vertical, before, share)
             }
         }
     }
@@ -180,6 +188,25 @@ impl SplitPlan {
             Box::new(Self::build(&paths[mid..], index + mid, depth + 4)?),
         ))
     }
+}
+
+#[test]
+fn directional_split_only_changes_the_target_leaf() {
+    let mut root = Node::Leaf(1);
+    root.split_at(&1, &2, true, false, 0.4);
+    root.split_at(&2, &3, false, true, 0.35);
+    let mut paths = Vec::new();
+    collect(&root, "", &mut paths);
+    assert_eq!(
+        paths,
+        [
+            (1, "L600".into()),
+            (3, "R600U350".into()),
+            (2, "R600D350".into())
+        ]
+    );
+    root.remove(&3);
+    assert_eq!(root.leaves(), [1, 2]);
 }
 
 #[test]
