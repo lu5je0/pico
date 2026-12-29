@@ -93,12 +93,22 @@ impl Filter {
         }
         out.extend(data);
     }
+    fn close_verified_download(&mut self, eof: bool, out: &mut VecDeque<u8>) {
+        if let Some(session) = self.active.take_if(|s| s.ready_to_close(eof)) {
+            session.close_download(&mut Wire {
+                pending: out,
+                events: &mut self.events,
+            });
+        }
+    }
     pub fn tick(&mut self, out: &mut VecDeque<u8>) {
+        self.close_verified_download(false, out);
         if self.active.as_ref().is_some_and(Session::expired) {
             self.stop("文件传输超时", true, out);
         }
     }
     pub fn eof(&mut self, out: &mut VecDeque<u8>) {
+        self.close_verified_download(true, out);
         self.stop("连接已关闭", false, out);
         self.probe.drain(..std::mem::take(&mut self.shown));
         if !self.probe.is_empty() {

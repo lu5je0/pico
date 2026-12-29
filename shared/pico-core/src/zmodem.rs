@@ -216,6 +216,24 @@ impl Protocol {
         }
         Ok(())
     }
+    /// After matching ZEOF and a verified ZFIN, the sender may restore the
+    /// PTY before its final "OO" gets through. No file data is pending here.
+    pub fn awaiting_close(&self) -> bool {
+        self.state == Phase::OverAndOut
+    }
+
+    pub fn close_download(&mut self, h: &mut impl Host) -> Result<()> {
+        if !self.awaiting_close() {
+            return Err(BAD);
+        }
+        h.commit(false)?;
+        // A single O followed by ordinary text belongs to the shell.
+        if self.oo == 1 {
+            h.terminal(b"O")?;
+        }
+        Ok(())
+    }
+
     pub fn push(&mut self, part: &[u8], h: &mut impl Host) -> Result<bool> {
         use Phase::*;
         for (i, &c) in part.iter().enumerate() {
@@ -235,19 +253,24 @@ impl Protocol {
                 return Ok(true);
             }
             if self.state == OverAndOut {
-                if c == b'O' {
-                    self.oo += 1;
-                } else if !matches!(c, 13 | 10 | 138 | 17) {
-                    return Err(BAD);
-                }
-                if self.oo == 2 {
-                    h.commit(false)?;
-                    if i + 1 < part.len() {
-                        h.terminal(&part[i + 1..])?;
+                let tail = match c {
+                    13 | 10 | 138 | 17 if self.oo == 0 => continue,
+                    b'O' => {
+                        self.oo += 1;
+                        if self.oo == 1 {
+                            continue;
+                        }
+                        &part[i + 1..]
                     }
-                    return Ok(true);
+                    // The shell may already have printed its prompt. Preserve
+                    // that first byte too, especially ESC for a colored prompt.
+                    _ => &part[i..],
+                };
+                self.close_download(h)?;
+                if !tail.is_empty() {
+                    h.terminal(tail)?;
                 }
-                continue;
+                return Ok(true);
             }
             let Some(frame) = self.decoder.byte(c)? else {
                 continue;
@@ -266,7 +289,9 @@ impl Protocol {
                     self.decoder.data();
                 }
                 (Receiving, ZDATA) if pos as u64 == self.offset => self.decoder.data(),
-                (Receiving, ZEOF) if pos as u64 == self.size && self.offset == self.size => {
+                (Receiving | ClosedFile, ZEOF)
+                    if pos as u64 == self.size && self.offset == self.size =>
+                {
                     self.state = ClosedFile;
                     h.send(&hex(ZRINIT, FLAGS))?;
                 }

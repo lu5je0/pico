@@ -89,6 +89,7 @@ pub enum Transfer {
         name: String,
         done: u64,
         total: u64,
+        bytes_per_second: Option<u64>,
     },
     Finished {
         id: u64,

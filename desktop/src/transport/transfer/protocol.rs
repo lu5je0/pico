@@ -23,6 +23,36 @@ struct Files {
     source: Option<File>,
     target: Option<(NamedTempFile, PathBuf)>,
     progress: Option<Instant>,
+    speed: Speed,
+}
+
+#[derive(Default)]
+struct Speed {
+    start: Option<Instant>,
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl Speed {
+    // Sample in the transport thread, after the save dialog. UI scheduling
+    // and the final handshake do not change the measured payload rate.
+    fn sample(&mut self, now: Instant, done: u64, total: u64) -> Option<u64> {
+        let start = *self.start.get_or_insert(now);
+        while self
+            .samples
+            .get(1)
+            .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(1))
+        {
+            self.samples.pop_front();
+        }
+        let (since, before) = if done == total {
+            (start, 0)
+        } else {
+            self.samples.front().copied().unwrap_or((start, 0))
+        };
+        self.samples.push_back((now, done));
+        let secs = now.duration_since(since).as_secs_f64();
+        (secs > 0.0 && done > 0).then(|| (done.saturating_sub(before) as f64 / secs).round() as u64)
+    }
 }
 
 pub(super) struct Session {
@@ -44,6 +74,13 @@ impl Session {
     }
     pub fn picking(&self) -> bool {
         self.protocol.picking()
+    }
+    pub fn ready_to_close(&self, eof: bool) -> bool {
+        self.protocol.awaiting_close() && (eof || self.last.elapsed() >= Duration::from_secs(2))
+    }
+    pub fn close_download(mut self, w: &mut Wire) {
+        let problem = self.drive(w, |p, host| p.close_download(host)).err();
+        self.finish(problem, false, w);
     }
     pub fn expired(&self) -> bool {
         self.last.elapsed() >= Duration::from_secs(if self.picking() { 300 } else { 60 })
@@ -174,14 +211,42 @@ impl Host for DesktopHost<'_> {
         {
             return Ok(());
         }
-        self.files.progress = Some(Instant::now());
+        let now = Instant::now();
+        self.files.progress = Some(now);
+        let bytes_per_second = self.files.speed.sample(now, done, total);
         self.events.push(Event::Transfer(Transfer::Progress {
             id: self.id,
             upload,
             name: name.to_owned(),
             done,
             total,
+            bytes_per_second,
         }));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_uses_recent_bytes_then_total_average() {
+        let mut speed = Speed::default();
+        let t = Instant::now();
+        assert_eq!(speed.sample(t, 0, 8192), None);
+        assert_eq!(
+            speed.sample(t + Duration::from_millis(500), 1024, 8192),
+            Some(2048)
+        );
+        assert_eq!(
+            speed.sample(t + Duration::from_millis(1500), 5120, 8192),
+            Some(4096)
+        );
+        assert_eq!(
+            speed.sample(t + Duration::from_secs(2), 8192, 8192),
+            Some(4096)
+        );
+        assert_eq!(Speed::default().sample(t, 0, 0), None);
     }
 }

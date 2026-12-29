@@ -9,6 +9,7 @@ pub(super) struct TransferCard {
     label: String,
     detail: String,
     progress: Option<f32>,
+    average: Option<u64>,
     finished: bool,
     failed: bool,
 }
@@ -69,6 +70,7 @@ impl Pane {
                         size_label(size)
                     },
                     progress: None,
+                    average: None,
                     finished: false,
                     failed: false,
                 });
@@ -119,11 +121,19 @@ impl Pane {
                 name,
                 done,
                 total,
+                bytes_per_second,
             } => {
                 if let Some(card) = self.transfer.as_mut().filter(|t| t.id == id && !t.finished) {
                     let direction = if upload { "上传" } else { "下载" };
                     card.label = format!("{direction}  {}", basename(&name));
                     card.detail = format!("{} / {}", size_label(done), size_label(total));
+                    if let Some(speed) = bytes_per_second {
+                        card.detail
+                            .push_str(&format!("  ·  {}/s", size_label(speed)));
+                    }
+                    if done == total {
+                        card.average = bytes_per_second;
+                    }
                     card.progress = Some(if total == 0 {
                         1.
                     } else {
@@ -143,16 +153,22 @@ impl Pane {
                 {
                     return;
                 }
+                let average = self
+                    .transfer
+                    .as_ref()
+                    .filter(|t| t.id == id)
+                    .and_then(|t| t.average);
+                let label = match (success, average) {
+                    (true, Some(rate)) => format!("传输完成  ·  平均 {}/s", size_label(rate)),
+                    (true, None) => "传输完成".into(),
+                    (false, _) => "传输已停止".into(),
+                };
                 self.transfer = Some(TransferCard {
                     id,
-                    label: if success {
-                        "传输完成"
-                    } else {
-                        "传输已停止"
-                    }
-                    .into(),
+                    label,
                     detail,
                     progress: None,
+                    average: None,
                     finished: true,
                     failed: !success,
                 });
@@ -185,7 +201,7 @@ impl Pane {
                 .absolute()
                 .top(px(12.))
                 .right(px(12.))
-                .w(px(284.))
+                .w(px(318.))
                 .max_w_full()
                 .p(px(12.))
                 .occlude()
