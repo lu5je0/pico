@@ -288,6 +288,8 @@ unsafe extern "C" {
     fn paw_vt_kitty_keyboard(v: *const c_void) -> bool;
     fn paw_vt_paste_event(v: *mut c_void, mime: *const u8, len: usize) -> bool;
     fn paw_vt_mode(v: *const c_void, number: u16) -> bool;
+    fn paw_vt_pwd(v: *const c_void, buf: *mut u8, capacity: usize) -> usize;
+    fn paw_vt_clear_pwd(v: *mut c_void);
     fn paw_vt_title(v: *const c_void, len: *mut usize) -> *const u8;
     fn paw_vt_frame(v: *mut c_void, info: *mut FrameInfo) -> *const RenderCell;
     fn paw_vt_sync_epoch(v: *const c_void) -> u64;
@@ -457,6 +459,19 @@ impl Terminal {
     pub fn sync_epoch(&self) -> u64 {
         // SAFETY: Read-only query on a live terminal.
         unsafe { paw_vt_sync_epoch(self.native.as_ptr()) }
+    }
+
+    pub fn clear_pwd(&mut self) {
+        // SAFETY: This VT is exclusively borrowed.
+        unsafe { paw_vt_clear_pwd(self.native.as_ptr()) }
+    }
+
+    pub fn reported_pwd(&self) -> Option<std::path::PathBuf> {
+        let mut bytes = [0; 4096];
+        // SAFETY: pico_cwd checks capacity and only writes into this buffer.
+        let n = unsafe { paw_vt_pwd(self.native.as_ptr(), bytes.as_mut_ptr(), bytes.len()) };
+        let path = std::str::from_utf8(&bytes[..n]).ok()?;
+        (!path.is_empty()).then(|| path.into())
     }
 
     pub fn title(&self) -> String {
@@ -705,6 +720,25 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cwd_is_per_terminal_and_only_changes_on_complete_osc7() {
+        let mut left = Terminal::new(80, 24);
+        let right = Terminal::new(80, 24);
+        left.write(b"\x1b]7;file://localhost/tmp/a%20");
+        assert!(left.reported_pwd().is_none());
+        left.write(b"b\x1b\\");
+        assert_eq!(left.reported_pwd(), Some("/tmp/a b".into()));
+        assert!(right.reported_pwd().is_none());
+        left.write(b"\x1b]7;file://ignored/tmp/%E7%9B%AE%E5%BD%95%20%27%24HOME%3B%20%25%23%3F\x07");
+        assert_eq!(left.reported_pwd(), Some("/tmp/目录 '$HOME; %#?".into()));
+        left.clear_pwd();
+        for bad in ["relative", "ssh://host/tmp", "file://host/%00", "file://host/a%0Ab", "file://host/%ZZ"] {
+            left.write(format!("\x1b]7;{bad}\x07").as_bytes());
+            assert!(left.reported_pwd().is_none());
+        }
+        assert!(left.reported_pwd().is_none());
+    }
 
     #[test]
     fn kitty_multi_cursor_queries_are_ordered_even_across_pty_boundaries() {

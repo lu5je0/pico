@@ -146,6 +146,7 @@ stdenv.mkDerivation (
           ../shared/kitty_image.h
           ../shared/image_pixels.h
           ../shared/terminal_cells.h
+          ../shared/terminal_metadata.h
           ../shared/multiple_cursors.h
           ../shared/assets
           ../server/assets/relay

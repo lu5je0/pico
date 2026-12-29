@@ -9,6 +9,7 @@ static void usage(FILE *out) {
           "       pico-server stop PREFIX | stop --all  (keep the service running)\n"
           "       pico-server prepare-jump ID HOST PORT USER  (password via non-tty stdin)\n"
           "       pico-server jump ID HOST PORT USER  (start SSH on this gateway; resume with resume ID)\n"
+          "       pico-server split NEW_ID SOURCE_ID  (new PTY, same connection and directory)\n"
           "       pico-server attach ID | resume ID | end ID | serve | version\n"
           "       pico-server status | color-status | resize-status | modes-status | frames-status | utf8-status\n"
           "ID is 32 lowercase hex digits. PREFIX is a unique 8-32 digit prefix.\n",out);
@@ -24,7 +25,7 @@ int main(int argc,char **argv) {
         close(dir);
         return result;
     }
-    if (argc==2 && !strcmp(argv[1],"version")) { puts("pico-server 1.3.10"); return 0; }
+    if (argc==2 && !strcmp(argv[1],"version")) { puts("pico-server 1.3.12"); return 0; }
     if (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) { usage(stdout); return 0; }
     bool serving=argc==2 && !strcmp(argv[1],"serve");
     char op=0;
@@ -33,6 +34,10 @@ int main(int argc,char **argv) {
     if (argc==6 && (!strcmp(argv[1],"jump") || !strcmp(argv[1],"prepare-jump")) && strlen(argv[2])==IDLEN &&
         valid_prefix(argv[2],IDLEN) && destination_args(&to,argv[3],argv[4],argv[5])) {
         op=!strcmp(argv[1],"jump")?'J':'P'; id=argv[2];
+    }
+    if (argc==4 && !strcmp(argv[1],"split") && strlen(argv[2])==IDLEN && strlen(argv[3])==IDLEN &&
+        valid_prefix(argv[2],IDLEN) && valid_prefix(argv[3],IDLEN)) {
+        op='B'; id=argv[2];
     }
     if (argc==2 && !strcmp(argv[1],"status")) op='S';
     if (argc==2 && !strcmp(argv[1],"color-status")) op='C';
@@ -60,7 +65,7 @@ int main(int argc,char **argv) {
         return 1;
     }
     // Never transmit credential material to a legacy daemon.
-    int rc=serving?serve():op=='P'?(client('V',NULL,NULL) || send_password(id,&to)):client(op,id,&to);
+    int rc=serving?serve():op=='B'?client_with_parent(op,id,NULL,argv[3]):op=='P'?(client('V',NULL,NULL) || send_password(id,&to)):client(op,id,&to);
     close(lock);
     return rc;
 }

@@ -18,6 +18,7 @@ impl Desktop {
         match op {
             Local(cwd) => self.local(cwd, None, w, cx),
             Back => match self.overlay {
+                Layer::Gateways => self.popup(Layer::Host, w, cx),
                 Layer::Sessions | Layer::Hosts | Layer::Appearance => {
                     self.popup(Layer::Settings, w, cx)
                 }
@@ -84,28 +85,21 @@ impl Desktop {
                     self.popup(Layer::Hosts, w, cx)
                 }
             }
-            Jump | Persist | Clear => {
-                let e = self.editor.as_mut().unwrap();
-                let p = &mut e.profile;
-                match op {
-                    Jump => {
-                        let mut options = vec![None];
-                        options.extend(
-                            self.settings
-                                .servers
-                                .iter()
-                                .filter(|v| v.jump.is_none() && v.id != p.id)
-                                .map(|v| Some(v.id.clone())),
-                        );
-                        if options.len() < 2 {
-                            anyhow::bail!("请先添加另一台直连服务器")
-                        }
-                        let pos = options.iter().position(|o| o == &p.jump).unwrap_or(0);
-                        p.jump = options[(pos + 1) % options.len()].clone();
-                    }
-                    Persist => p.persistent = !p.persistent,
-                    Clear => e.clear = !e.clear,
-                    _ => {}
+            Jump => self.popup(Layer::Gateways, w, cx),
+            SetJump(id) => {
+                self.editor
+                    .as_mut()
+                    .context("未打开服务器编辑器")?
+                    .profile
+                    .jump = id;
+                self.popup(Layer::Host, w, cx);
+            }
+            Persist | Clear => {
+                let e = self.editor.as_mut().context("未打开服务器编辑器")?;
+                if matches!(op, Persist) {
+                    e.profile.persistent = !e.profile.persistent;
+                } else {
+                    e.clear = !e.clear;
                 }
             }
             Install => {

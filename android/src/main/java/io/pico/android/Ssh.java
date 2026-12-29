@@ -44,6 +44,9 @@ public final class Ssh implements AutoCloseable {
         String exec(String command, byte[] input) throws Exception;
         default void legacyPath(boolean old) {}
     }
+    private static final String COMPAT_TERM="xterm-256color";
+    private volatile String termType;
+    String termType(){return termType;}
     private volatile boolean legacyPath;
     private String serverPath(String command){
         return legacyPath?command.replace("$HOME/.local/bin/pico-server","$HOME/.local/bin/relay-server"):command;
@@ -54,6 +57,8 @@ public final class Ssh implements AutoCloseable {
     static final String LIST_RELAY="PICO_ORIGINS=1 exec \"$HOME/.local/bin/pico-server\" list --json";
     public interface Listener {
         default String deviceName(){return "";}
+        default String loginScript() throws IOException {return null;}
+        default byte[] terminfoScript() throws IOException { return null; }
         default String prepareRelay(Remote remote) throws Exception { return null; }
         default Host targetCredentials(Host endpoint) throws Exception { return endpoint; }
         // Only a new, validated persistent jump can request a target password.
@@ -102,6 +107,14 @@ public final class Ssh implements AutoCloseable {
             1, 1, 10, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1024),
             task -> daemon("ssh-write", task));
     private volatile Thread reader;
+    // A shell owns only its channel. The authenticated session(s), socket
+    // and timeout monitoring live until the last sibling releases them.
+    private static final class Connection {
+        final java.util.concurrent.CopyOnWriteArrayList<Ssh> owners=new java.util.concurrent.CopyOnWriteArrayList<>();
+        volatile Socket socket;
+    }
+    private Connection connection=new Connection();
+    private boolean released;
     private volatile Session gateway, destination;
     private volatile Channel shell;
     private volatile OutputStream output;
@@ -116,7 +129,7 @@ public final class Ssh implements AutoCloseable {
     public boolean exitedNormally() { return exitedNormally; }
     private volatile int[] size;
     private volatile boolean monitoring;
-    private volatile Socket socket;
+
     private volatile ScheduledFuture<?> warning;
     private final Object warningLock=new Object();
     private boolean warned;
@@ -126,7 +139,7 @@ public final class Ssh implements AutoCloseable {
     private final class Transport implements SocketFactory {
         public Socket createSocket(String host,int port) throws IOException {
             Socket s=new Socket();
-            socket=s;
+            connection.socket=s;
             try {
                 if (closed.get()) throw new InterruptedIOException();
                 s.connect(new InetSocketAddress(host,port),connectTimeout());
@@ -142,11 +155,11 @@ public final class Ssh implements AutoCloseable {
                 @Override public int read(byte[] b,int off,int len) throws IOException {
                     try {
                         int n=super.read(b,off,len);
-                        if (n>0 && warning!=null) clearWarning();
+                        if(n>0)for(Ssh owner:connection.owners)if(owner.warning!=null)owner.clearWarning();
                         return n;
                     } catch (SocketTimeoutException timeout) {
                         // JSch sends its own keepalive on this timeout.
-                        awaitReply();
+                        for(Ssh owner:connection.owners)owner.awaitReply();
                         throw timeout;
                     }
                 }
@@ -176,6 +189,7 @@ public final class Ssh implements AutoCloseable {
     }
 
     public Ssh(Listener listener) {
+        connection.owners.add(this);
         this.listener = listener;
         writer.allowCoreThreadTimeOut(true);
     }
@@ -220,22 +234,43 @@ public final class Ssh implements AutoCloseable {
         size = dimensions(cols, rows, width, height);
         // Clear the captured credentials before entering the potentially long-lived receive loop.
         Host[] endpoints = {target, jump};
-        reader = daemon("ssh-read", () -> run(endpoints));
+        reader = daemon("ssh-read", () -> run(endpoints,null,null,null));
         reader.start();
     }
 
-    private void run(Host[] endpoints) {
-        String stage = endpoints[1] == null ? "目标服务器" : "跳板机";
+    synchronized boolean splitFrom(Ssh from,String cwd,String parent,String id,int cols,int rows,int width,int height){
+        if(reader!=null||closed.get())return false;
+        synchronized(from){
+            if(from.released||from.closed.get()||from.output==null||!from.destination.isConnected())return false;
+            connection.owners.remove(this);
+            connection=from.connection;
+            connection.owners.add(this);
+            gateway=from.gateway;
+            destination=from.destination;
+            legacyPath=from.legacyPath;
+            termType=from.termType;
+        }
+        size=dimensions(cols,rows,width,height);
+        reader=daemon("ssh-split",()->run(null,cwd,parent,id));
+        reader.start();
+        return true;
+    }
+
+    private static String quote(String value){return "'"+value.replace("'","'\\''")+"'";}
+
+    private void run(Host[] endpoints,String cwd,String parent,String splitId) {
+        boolean shared=endpoints==null;
+        String stage = shared?"分屏":endpoints[1] == null ? "目标服务器" : "跳板机";
         String reason = "连接已关闭";
         boolean cleanExit = false;
         ScheduledFuture<?> keepalive = null;
         try {
-            boolean via = endpoints[1] != null;
-            login(via ? endpoints[1] : endpoints[0], via);
+            boolean via = !shared && endpoints[1] != null;
+            if(!shared)login(via ? endpoints[1] : endpoints[0], via);
             // Probe, install, resume and end always use the first authenticated host.
             // No Relay commands ever run on a target behind the gateway.
             stage = "持久化会话";
-            String sessionId = listener.prepareRelay(firstHop());
+            String sessionId = shared?splitId:listener.prepareRelay(firstHop());
             if (closed.get()) return;
             if (sessionId == null && listener.resuming()) {
                 transportFailure = !destination.isConnected();
@@ -247,7 +282,10 @@ public final class Ssh implements AutoCloseable {
                 destination.setServerAliveInterval(5_000);
                 destination.setServerAliveCountMax(2);
                 monitoring=true;
-                if (listener.resuming()) attach=relayCommand("resume", sessionId);
+                if (shared) {
+                    if(parent==null||!parent.matches("[a-f0-9]{32}"))throw new IOException("无效的源会话");
+                    attach=relayCommand("split",sessionId)+" "+parent;
+                } else if (listener.resuming()) attach=relayCommand("resume", sessionId);
                 else if (via) {
                     attach=jumpCommand("jump",sessionId, endpoints[0]);
                     if(attach==null){reason="跳板持久化会话需要标准主机名和用户名";return;}
@@ -269,19 +307,21 @@ public final class Ssh implements AutoCloseable {
                 Host auth=listener.targetCredentials(endpoints[0]);
                 if(auth==null||closed.get()){reason="已取消连接";return;}
                 login(auth, false);
+            }
+            if(sessionId==null&&gateway!=null){
                 // A direct-tcpip channel has no socket timeout to trigger automatic keepalives.
                 keepalive = CLOCK.scheduleWithFixedDelay(() -> enqueue(() -> {
                     if (destination.isConnected()) destination.sendKeepAliveMsg();
                 }), 30, 30, TimeUnit.SECONDS);
             }
-            Arrays.fill(endpoints, null);
+            if(endpoints!=null)Arrays.fill(endpoints, null);
             stage = "终端";
             Channel channel;
             int[] initial = size;
             if (sessionId != null) {
                 ChannelExec exec = (ChannelExec) destination.openChannel("exec");
                 exec.setPty(true);
-                exec.setPtyType("xterm-256color", initial[0], initial[1], initial[2], initial[3]);
+                exec.setPtyType(COMPAT_TERM, initial[0], initial[1], initial[2], initial[3]);
                 exec.setEnv("COLORTERM", "truecolor");
                 String prefix=listener.viewport()?"PAWSSH_VIEWPORT=1 PICO_GROUP_RESIZE=1 ":"";
                 if(listener.viewport()&&!listener.resuming()){
@@ -291,12 +331,26 @@ public final class Ssh implements AutoCloseable {
                 exec.setCommand(serverPath(prefix+attach));
                 channel = exec;
             } else {
-                ChannelShell ordinary = (ChannelShell)destination.openChannel("shell");
-                ordinary.setPtyType("xterm-256color", initial[0], initial[1], initial[2], initial[3]);
-                ordinary.setEnv("COLORTERM", "truecolor");
-                channel = ordinary;
+                if(!shared)termType=prepareTerm();
+                if(closed.get())return;
+                String script=listener.loginScript();
+                if(script==null){
+                    ChannelShell ordinary=(ChannelShell)destination.openChannel("shell");
+                    ordinary.setPtyType(termType,initial[0],initial[1],initial[2],initial[3]);
+                    ordinary.setEnv("COLORTERM","truecolor");
+                    channel=ordinary;
+                }else{
+                    ChannelExec terminal=(ChannelExec)destination.openChannel("exec");
+                    terminal.setPty(true);
+                    terminal.setPtyType(termType,initial[0],initial[1],initial[2],initial[3]);
+                    terminal.setCommand("exec sh -c "+quote(script)+" pico "+quote(cwd==null?"":cwd));
+                    channel=terminal;
+                }
             }
-            shell = channel;
+            synchronized(this){
+                if(closed.get()){channel.disconnect();return;}
+                shell = channel;
+            }
             InputStream input = channel.getInputStream();
             OutputStream sink = channel.getOutputStream();
             channel.connect(connectTimeout());
@@ -324,7 +378,7 @@ public final class Ssh implements AutoCloseable {
                     case 3, -1 -> reason = "服务器连接已断开";
                     default -> {
                         relayResult = RelayResult.REJECTED;
-                        reason = rc == 2 ? "会话已在其他连接中打开" : "无法接入远端会话";
+                        reason = shared ? "分屏失败，请检查远端目录并升级 pico-server" : rc == 2 ? "会话已在其他连接中打开" : "无法接入远端会话";
                     }
                 }
             }
@@ -379,17 +433,34 @@ public final class Ssh implements AutoCloseable {
         return execute(command,input,false);
     }
     private String execute(String command,byte[] input,boolean sensitive) throws Exception {
-        Session session=gateway!=null?gateway:destination;
+        return execute(gateway!=null?gateway:destination,command,input,sensitive,input.length>1024*1024?120:25);
+    }
+
+    // An ordinary tunnel owns a second authenticated session. Only that
+    // destination should receive the terminfo entry, never the TCP proxy.
+    private String prepareTerm() throws InterruptedException {
+        try {
+            byte[] script=listener.terminfoScript();
+            if(script!=null){
+                String reply=execute(destination,"sh -s",script,false,5);
+                if(reply.equals("xterm-pico")||reply.endsWith("\nxterm-pico"))return "xterm-pico";
+            }
+        } catch(InterruptedException interrupted){ throw interrupted; }
+        catch(Exception unavailable){ /* The server may disallow exec requests. */ }
+        return COMPAT_TERM;
+    }
+
+    private String execute(Session session,String command,byte[] input,boolean sensitive,int seconds) throws Exception {
         if(closed.get()||session==null||!session.isConnected())throw new IOException("SSH 已断开");
         ChannelExec exec=(ChannelExec)session.openChannel("exec");
         // The installer streams a static binary including the terminal engine.
-        ScheduledFuture<?> deadline=CLOCK.schedule(exec::disconnect,input.length>1024*1024?120:25,TimeUnit.SECONDS);
+        ScheduledFuture<?> deadline=CLOCK.schedule(exec::disconnect,seconds,TimeUnit.SECONDS);
         try {
             exec.setCommand(serverPath(command));
             exec.setInputStream(new ByteArrayInputStream(input));
             exec.setErrStream(new OutputStream(){public void write(int ignored){}},true);
             InputStream stream=exec.getInputStream();
-            exec.connect(10000);
+            exec.connect(Math.min(10,seconds)*1000);
             ByteArrayOutputStream out=new ByteArrayOutputStream();
             byte[] block=new byte[1024];
             int limit=(LIST_RELAY.equals(command)||GROUP_LIST.equals(command))?65536:8192;
@@ -514,12 +585,17 @@ public final class Ssh implements AutoCloseable {
         Thread worker = reader;
         if (worker != null) worker.interrupt();
         daemon("ssh-close", ()->{
-            try { if(socket!=null)socket.close(); } catch(IOException ignored){}
             disconnect();
         }).start();
     }
 
     private synchronized void disconnect() {
+        if(released)return;
+        released=true;
+        if(shell!=null)shell.disconnect();
+        connection.owners.remove(this);
+        if(!connection.owners.isEmpty())return;
+        try { if(connection.socket!=null)connection.socket.close(); } catch(IOException ignored){}
         try { if (destination != null) destination.disconnect(); }
         finally { if (gateway != null && gateway != destination) gateway.disconnect(); }
     }

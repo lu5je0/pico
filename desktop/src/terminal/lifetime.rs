@@ -67,6 +67,7 @@ impl OpenSessions {
 
     pub(super) fn track(target: &Target, cx: &mut Context<Pane>) {
         let (server, relay) = match target {
+            Target::Mux { .. } => return,
             Target::Local { relay, .. } => (None, relay),
             Target::Ssh { host, jump, relay } => (Some(jump.as_ref().unwrap_or(host)), relay),
         };
@@ -123,6 +124,7 @@ impl OpenSessions {
             let target = pane.target.clone();
             std::thread::spawn(move || {
                 let result = match target {
+                    Target::Mux { .. } => return,
                     Target::Local { .. } => transport::stop_local(&id),
                     Target::Ssh { .. } => transport::stop_remote(&target, &id),
                 };

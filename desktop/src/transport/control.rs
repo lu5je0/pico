@@ -3,6 +3,7 @@
 mod cli;
 use super::{Event, local};
 use anyhow::{Context, Result, bail, ensure};
+pub(super) use cli::register_ssh;
 pub use cli::{HELP, run};
 use serde_json::Value;
 use std::{
@@ -62,7 +63,7 @@ impl Response {
     pub(super) fn fd(&self) -> RawFd {
         self.0.as_raw_fd()
     }
-    pub(super) fn disconnected(&self) -> bool {
+    pub(crate) fn disconnected(&self) -> bool {
         let mut fd = libc::pollfd {
             fd: self.fd(),
             events: libc::POLLIN,
@@ -104,6 +105,7 @@ pub struct Request {
 }
 #[derive(Debug, Clone)]
 pub enum Action {
+    SshSession(super::ssh_cli::Mux),
     List,
     Focus(u64),
     Close(u64),
@@ -111,6 +113,7 @@ pub enum Action {
 }
 #[derive(Debug, Clone)]
 pub struct Open {
+    pub inherit_ssh: bool,
     pub cwd: PathBuf,
     pub split: Option<Split>,
     pub keep_focus: bool,

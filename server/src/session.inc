@@ -56,10 +56,37 @@ static void reap(void) {
     }
 }
 
+#ifndef PICO_LOCAL
+#include "../../shared/terminal_metadata.h"
+
+// The only dynamic part of the remote command is one single-quoted path.
+// Host, SSH options and control socket always come from the parent session.
+static void login_command(char *out,const char *cwd) {
+    memcpy(out,PICO_TERMINFO_LOGIN,sizeof(PICO_TERMINFO_LOGIN)-1);
+    out+=sizeof(PICO_TERMINFO_LOGIN)-1;
+    *out++=39;
+    for (;*cwd;cwd++) {
+        if (*cwd==39) { *out++=39; *out++=92; *out++=39; }
+        *out++=*cwd;
+    }
+    *out++=39;
+    *out=0;
+}
+// Run in the forked PTY child, never in the multiplexing loop. Using a
+// dedicated pipe keeps the probe result and any compiler output off the PTY.
+static bool prepare_terminfo(void) {
+    FILE *result = popen(PICO_TERMINFO_SCRIPT, "r");
+    if (!result) return false;
+    char name[32];
+    bool ready = fgets(name, sizeof(name), result) && !strcmp(name, "xterm-pico\n");
+    return pclose(result) == 0 && ready;
+}
+#endif
+
 #ifdef PICO_LOCAL
 static void exec_child(const char *cwd,const char *id) {
 #else
-static void exec_child(struct destination *to,struct ticket *ticket) {
+static void exec_child(struct destination *to,struct ticket *ticket,char *mux,const char *cwd,bool split) {
 #endif
     const char *shell=getenv("SHELL"), *home=getenv("HOME");
     struct passwd pw,*found=NULL;
@@ -86,7 +113,15 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
     /* The daemon's private socket mask is not a shell preference. */
     umask(0022);
 #endif
-    setenv("TERM","xterm-256color",1);
+#ifdef PICO_LOCAL
+    // Desktop verified the entry before starting its local daemon.
+    const char *term = getenv("TERM");
+    if (!term || strcmp(term,"xterm-pico")) setenv("TERM","xterm-256color",1);
+#else
+    // For jump sessions only the final host runs the login probe. The SSH
+    // client on the gateway starts with a conventional bootstrap PTY type.
+    setenv("TERM", !to && prepare_terminfo() ? "xterm-pico" : "xterm-256color", 1);
+#endif
     setenv("COLORTERM","truecolor",1);
     setenv("TERM_PROGRAM","pico",1);
 #ifndef PICO_LOCAL
@@ -96,6 +131,14 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
     on(SIGPIPE,SIG_DFL); on(SIGINT,SIG_DFL); on(SIGTERM,SIG_DFL); on(SIGHUP,SIG_DFL);
 #ifndef PICO_LOCAL
     if (to) {
+        char login[sizeof(PICO_TERMINFO_LOGIN)+4*PICO_CWD_CAP+3];
+        login_command(login,cwd);
+        if (split) {
+            char *args[]={"ssh","-F","/dev/null","-tt","-S",mux,"-oControlMaster=no",
+                          "-oProxyCommand=false","-oBatchMode=yes","--",to->host,login,NULL};
+            execvp(args[0],args);
+            _exit(127);
+        }
         if (ticket) {
             struct rlimit core={0,0};
             if (setrlimit(RLIMIT_CORE,&core)) _exit(126);
@@ -114,13 +157,15 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
                           "-oClearAllForwardings=yes","-oServerAliveInterval=30",
                           "-oNumberOfPasswordPrompts=1","-oKbdInteractiveAuthentication=no",
                           "-oPubkeyAuthentication=no","-oPreferredAuthentications=password",
-                          "-oSendEnv=TERM_PROGRAM","-p",to->port,"-l",to->user,"--",to->host,NULL};
+                          "-oSendEnv=TERM_PROGRAM","-p",to->port,"-l",to->user,"-S",mux,"-oControlMaster=yes","-oControlPersist=10s",
+                          "--",to->host,login,NULL};
             fexecve(ticket->executable,args,environ);
             _exit(127);
         }
         char *args[]={"ssh","-tt","-oStrictHostKeyChecking=ask","-oForwardAgent=no",
                       "-oClearAllForwardings=yes","-oServerAliveInterval=30",
-                      "-oSendEnv=TERM_PROGRAM","-p",to->port,"-l",to->user,"--",to->host,NULL};
+                      "-oSendEnv=TERM_PROGRAM","-p",to->port,"-l",to->user,"-S",mux,"-oControlMaster=yes","-oControlPersist=10s",
+                          "--",to->host,login,NULL};
         /* Only use identities on the gateway and prompt on the persistent PTY. */
         unsetenv("SSH_AUTH_SOCK");
         setenv("SSH_ASKPASS_REQUIRE","never",1);
@@ -132,6 +177,14 @@ static void exec_child(struct destination *to,struct ticket *ticket) {
     if (!shell || *shell!='/' || access(shell,X_OK)) shell="/bin/sh";
     if (setenv("SHELL",shell,1)) _exit(126);
     shell=getenv("SHELL");
+#ifndef PICO_LOCAL
+    if (split && chdir(cwd)) { perror("pico: cd"); _exit(1); }
+    const char *base=strrchr(shell,'/')+1;
+    if (!strcmp(base,"zsh") || !strcmp(base,"bash")) {
+        execl("/bin/sh","sh","-c",PICO_SHELL_LOGIN,"pico",cwd,(char*)NULL);
+        _exit(127);
+    }
+#endif
     snprintf(arg,sizeof(arg),"-%s",strrchr(shell,'/')+1);
     execl(shell,arg,(char*)NULL);
     _exit(127);
@@ -144,8 +197,25 @@ static bool start_session(struct session *s,const char *id,struct winsize *ws,co
     if (!pid) exec_child(cwd,id);
     if (pid<0) return false;
 #else
-static bool start_session(struct session *s,const char *id,struct winsize *ws,struct destination *to) {
+static bool start_session(struct session *s,const char *id,struct winsize *ws,struct destination *to,struct session *parent) {
+    char cwd[PICO_CWD_CAP]={0},mux[sizeof(addr.sun_path)]={0};
+    if (parent && !pico_cwd(parent->vt,cwd)) return false;
+    if (to) {
+        if (parent) memcpy(mux,parent->master,sizeof(mux));
+        else {
+            unsigned long long nonce;
+            int random=open("/dev/urandom",O_RDONLY|O_CLOEXEC);
+            if (random<0) return false;
+            ssize_t n=read(random,&nonce,sizeof(nonce));
+            close(random);
+            if (n!=sizeof(nonce)) return false;
+            int dir=(int)(strrchr(addr.sun_path,'/')-addr.sun_path);
+            int len=snprintf(mux,sizeof(mux),"%.*s/m-%016llx",dir,addr.sun_path,nonce);
+            if (len<0 || len+17>=(int)sizeof(mux)) return false;
+        }
+    }
     struct ticket *ticket=lookup_ticket(id);
+    if (parent && ticket) return false;
     if (ticket && (!to || ticket->ssh || ticket->expires<=now() ||
             strcmp(ticket->to.host,to->host) || strcmp(ticket->to.user,to->user) ||
             strcmp(ticket->to.port,to->port))) {
@@ -154,7 +224,7 @@ static bool start_session(struct session *s,const char *id,struct winsize *ws,st
     }
     int master;
     pid_t pid=forkpty(&master,NULL,NULL,ws);
-    if (!pid) exec_child(to,ticket);
+    if (!pid) exec_child(to,ticket,mux,cwd,parent!=NULL);
     if (pid<0) { forget(ticket); return false; }
     if (ticket) ticket->ssh=pid;
 #endif
@@ -162,7 +232,7 @@ static bool start_session(struct session *s,const char *id,struct winsize *ws,st
     memcpy(s->id,id,IDLEN);
     s->pid=pid; s->fd=master; s->owner=-1; s->activity=time(NULL);
 #ifndef PICO_LOCAL
-    if (to) s->to=*to;
+    if (to) { s->to=*to; memcpy(s->master,mux,sizeof(mux)); }
 #endif
     if (fcntl(master,F_SETFD,FD_CLOEXEC) || fcntl(master,F_SETFL,O_NONBLOCK)) {
         close_session(s); return false;

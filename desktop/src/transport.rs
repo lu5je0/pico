@@ -46,6 +46,11 @@ pub enum Relay {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
+    // Another channel on an existing pico ssh login, never a new route.
+    Mux {
+        link: ssh_cli::Mux,
+        cwd: PathBuf,
+    },
     Local {
         cwd: Option<PathBuf>,
         relay: Relay,
@@ -132,6 +137,6 @@ pub use linux::Pty;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use linux::login_shell;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use ssh::validate;
+pub(crate) use ssh::{cli as ssh_cli, mux, validate};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use ssh::{discover, stop_remote};

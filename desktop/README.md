@@ -14,6 +14,23 @@ Linux 和 macOS 的原生终端和 SSH 客户端。GPUI 绘制窗口和标签栏
 4. 「持久化」默认开启。普通连接只探测服务，未安装时回退到普通 SSH。要启用服务，请在已保存的服务器配置里点「安装或升级持久化服务」并核对安装主机。直连时安装到目标机，经跳板机时只安装到跳板机。详情见 [服务端指南](../server/README.md)。
 5. 跳板机上的持久化 Shell 用它自己的 OpenSSH 登录目标。已保存的目标密码会在新建持久化跳板会话时自动通过经过验证的 SSH 通道转交。**跳板机及其管理员能读取这次转交的密码**，请只配置可信的跳板机。恢复和后台查询不发送目标密码。桌面端没有把自己的私钥复制到跳板机。
 
+## 在当前终端使用 SSH
+
+```sh
+pico ssh dev
+pico ssh -p 2222 -i ~/.ssh/id_ed25519 user@example.org
+pico ssh -J gateway dev
+pico ssh -t dev tmux attach
+```
+
+`pico ssh` 直接在当前终端运行系统 OpenSSH，可使用 `~/.ssh/config` 的 Host 别名、用户、端口和密钥。交互登录在主机验证和认证完成后复用连接，自动为最终目标准备 `xterm-pico`。安装或验证失败时使用 `xterm-256color`。正常退出时关闭本次专用的 SSH 主连接。命令行选项放在目标主机之前。
+
+非交互远程命令、`-T`、纯转发和显式管理复用连接的命令直接交给 OpenSSH。给远程命令分配终端时用 `-t`，从管道强制分配用 `-tt`。如需使用 Pico 保存的服务器、密码和持久会话，请用 `pico --connect 名称`。
+
+在 Pico 窗格内执行交互式 `pico ssh` 后，用分屏快捷键或菜单打开独立远端 Shell，沿用认证连接、跳板路径和当前分屏最后上报的目录。关闭发起连接的窗格不影响其他分屏。所有远端通道关闭后，OpenSSH 主连接空闲 10 秒会退出。需要主机允许多个 SSH 会话通道。
+
+远端 Zsh、Bash 通过一次性启动文件加载 OSC 7 目录上报，加载后删除，不修改用户启动文件。Zsh 同时更新命令标题。其他 Shell 需自行报告 OSC 7。目录只用于已登记的连接，不按 OSC 内的主机名发起新连接。指定远程命令、在其他终端执行 `pico ssh` 或使用 `pico --connect` 时不注册这种本地分屏。普通 SSH 通道不提供断网持久化。
+
 ## 在本地终端控制 pico
 
 在 pico 的本地 Shell 里直接运行子命令。分屏以发出命令的窗格为基准，即使焦点随后移走，也能开在编辑器旁边。macOS 只安装了应用、没有把 `pico` 加到 PATH 时，可以用 `"$PICO_BIN"` 调用同一个可执行文件。
@@ -47,9 +64,11 @@ pico ls
 
 macOS 用 `⌘+`、`⌘-` 和 `⌘0`，Linux 用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。等号键也能放大。缩放只影响当前窗口的标签和分屏，按 0 组合键恢复配置字号。使用 `clear_all_shortcuts yes` 的自定义键表需要自行绑定 `increase_font_size`、`decrease_font_size` 和 `reset_font_size`。
 
-新启动的本地 Shell 可以通过 `TERM_PROGRAM=pico` 识别终端，`TERM` 保持 `xterm-256color`。普通 SSH 需要目标 sshd 接受 `TERM_PROGRAM`。已有 Shell 的环境不会随客户端更新。Neovim 启用 Kitty 键盘协议后，未绑定的 Command 字母和数字会以 Super 修饰键传入，例如 `<D-i>`。
+新终端通过 `TERM=xterm-pico` 识别。桌面端在本地或 SSH 认证成功后自动检查 terminfo，缺少时用 `tic` 将继承 `xterm-256color` 的条目安装到当前用户的 `~/.terminfo`。不需要 root，不替换已有文件。若无编译工具、无写权限或验证失败，本次使用 `xterm-256color`。普通 SSH 使用同一条认证连接，不依赖 sshd 接收 `TERM_PROGRAM`。本机后台与远端服务需要运行新版才支持这一行为，已启动的 Shell 保持原环境。详见 [持久连接的处理](../server/README.md#终端类型)。
 
-输入法开关由模式和焦点变化直接更新，不依赖下一帧重绘。每个分屏单独处理 `OSC 1337;SetUserVar=tui-bridge=<base64>`。只识别 JSON 中 `module` 为 `ime` 的 `normal`（暂停输入法）与 `insert`（允许输入法）。退出编辑器时发送 `insert`，或用 `Ctrl+B I` 重新启用。不会切换系统全局输入源。
+Neovim 启用 Kitty 键盘协议后，未绑定的 Command 字母和数字会以 Super 修饰键传入，例如 `<D-i>`。
+
+每个分屏独立处理 [OSC 1337 输入法控制](../docs/ime-protocol.md)。发送 `SetUserVar=ime_enabled=MA==` 暂停输入法，发送 `SetUserVar=ime_enabled=MQ==` 解除暂停。焦点和模式变化立即生效，系统全局输入源保持不变。退出编辑器时应解除暂停，也可以用 `Ctrl+B I` 手动恢复。
 
 ## 剪贴板与 SSH 截图
 

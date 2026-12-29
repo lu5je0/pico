@@ -10,12 +10,18 @@ normalized manifest. The examples, integration tests and their target entries
 are omitted. Compare these files with the corresponding files in the crate
 archive when updating.
 
+- On Linux, a focus change publishes the incoming input handler's caret in
+  the same frame. Deferred updates skip the outgoing handler. Wayland treats
+  an empty preedit as the end of composition so it can accept the new caret.
+- On Linux Wayland, `Window::show_drag_cursor` gives the compositor a
+  scaled preview for the active pointer grab. The subscription scopes it
+  to the drag and restores the requested pointer style on release.
 - Linux clipboard backends export image bytes with their actual MIME type
   on X11 and Wayland. This lets other applications consume images written by
   terminal programs. OSC 5522 parsing remains in libghostty.
 - `src/window.rs` exposes `present_interactive` to draw and submit a pending
-  frame between scheduled callbacks. The desktop terminal requests this only
-  from the foreground executor after releasing its entity borrow. See
+  frame between scheduled callbacks. Input echoes and local browser frames
+  request this on the foreground executor after releasing the entity borrow. See
   `desktop/src/terminal/echo.rs` for rate limiting.
 - The window keeps a bounded cache of glyph atlas tiles. Only permanent
   font tiles are eligible. Scene replay records consecutive glyphs as ranges,

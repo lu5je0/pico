@@ -34,6 +34,10 @@ public final class SshTest implements Ssh.Listener {
         this.credentials = credentials;
     }
 
+    @Override public byte[] terminfoScript() {
+        return (mode==Mode.ORDINARY?"term-ok\n":"term-denied\n").getBytes(StandardCharsets.US_ASCII);
+    }
+
     @Override public boolean resuming() {
         return mode == Mode.RESUME || mode == Mode.MISSING_RESUME;
     }
@@ -100,7 +104,7 @@ public final class SshTest implements Ssh.Listener {
             }
             if (!connected.await(10, TimeUnit.SECONDS)) throw new AssertionError(mode + ": " + reason);
             if (!verified.equals(pins.keySet())) throw new AssertionError("not all endpoints verified");
-            expect("xterm-256color 83x25");
+            expect(mode==Mode.ORDINARY?"xterm-pico 83x25":"xterm-256color 83x25");
             transport.send("hello 中文\003\033[A".getBytes(StandardCharsets.UTF_8));
             expect("echo:hello 中文\003\033[A");
             transport.resize(106, 37);
@@ -117,7 +121,7 @@ public final class SshTest implements Ssh.Listener {
     private void remoteExit(Ssh.Host target, Ssh.Host jump, String command, boolean normal) throws Exception {
         try (Ssh transport = new Ssh(this)) {
             transport.connect(target, jump, 83, 25);
-            expect("xterm-256color 83x25");
+            expect(mode==Mode.ORDINARY?"xterm-pico 83x25":"xterm-256color 83x25");
             transport.send(command.getBytes(StandardCharsets.US_ASCII));
             if (!ended.await(5, TimeUnit.SECONDS) || transport.exitedNormally() != normal)
                 throw new AssertionError(mode + " " + command + " unexpected end: " + reason);

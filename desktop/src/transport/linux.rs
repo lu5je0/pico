@@ -27,6 +27,37 @@ use std::{
     time::{Duration, Instant},
 };
 
+const TERMINFO: &[u8] = include_bytes!("../../../server/assets/relay/terminfo.sh");
+pub(super) const COMPAT_TERM: &str = "xterm-256color";
+
+/// A private, non-interactive channel installs only in the authenticated
+/// user's home. Never copy the remote stdout into an environment variable.
+pub(super) fn prepare_term(worker: Option<&Worker>, cmd: Command) -> &'static str {
+    match execute(
+        worker,
+        cmd,
+        TERMINFO,
+        Instant::now() + Duration::from_secs(5),
+    ) {
+        Ok(reply) if reply.lines().last() == Some("xterm-pico") => "xterm-pico",
+        _ => COMPAT_TERM,
+    }
+}
+
+pub(super) fn local_term() -> &'static str {
+    static READY: AtomicBool = AtomicBool::new(false);
+    if READY.load(Ordering::Relaxed) {
+        return "xterm-pico";
+    }
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-s");
+    let term = prepare_term(None, cmd);
+    if term == "xterm-pico" {
+        READY.store(true, Ordering::Relaxed);
+    }
+    term
+}
+
 type Size = libc::winsize;
 fn size(cols: u16, rows: u16, width: u16, height: u16) -> Size {
     Size {
@@ -89,6 +120,7 @@ impl Pty {
             .name("pico-pty".into())
             .spawn(move || {
                 let result = match target {
+                    Target::Mux { link, cwd } => worker.mux_shell(&link, &cwd),
                     Target::Local { cwd, relay, launch } => {
                         worker.local(cwd.as_deref(), &relay, launch)
                     }
@@ -538,7 +570,7 @@ impl Worker {
         if let Some(dir) = cwd.or(home.as_deref()) {
             cmd.current_dir(dir);
         }
-        let mut tty = self.start(cmd)?;
+        let mut tty = self.start_with_term(cmd, local_term())?;
         if program {
             self.emit(Event::ProgramStarted)?;
         }
@@ -562,7 +594,11 @@ impl Worker {
         })
     }
 
-    pub(super) fn start(&self, mut cmd: Command) -> Result<Terminal> {
+    pub(super) fn start(&self, cmd: Command) -> Result<Terminal> {
+        self.start_with_term(cmd, COMPAT_TERM)
+    }
+
+    pub(super) fn start_with_term(&self, mut cmd: Command, term: &str) -> Result<Terminal> {
         self.running()?;
         let (master, slave) = open_pair(&self.size).context("无法打开伪终端")?;
         cmd.env_remove(control::ENV).env_remove("PICO_BIN");
@@ -570,7 +606,7 @@ impl Worker {
             control::local_env(&mut cmd)?;
             cmd.env(control::ENV, &endpoint.path);
         }
-        cmd.env("TERM", "xterm-256color")
+        cmd.env("TERM", term)
             .env("COLORTERM", "truecolor")
             .env("TERM_PROGRAM", "pico")
             .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))

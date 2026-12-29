@@ -199,7 +199,12 @@ impl Desktop {
                     "p" | "n" if key.modifiers.control => name == "p",
                     _ => return false, // Field handles editing, pastes and IME.
                 };
-                self.selected = (self.selected + if reverse { n - 1 } else { 1 }) % n;
+                self.selected = if self.menu_keyboard.is_none() {
+                    if reverse { n - 1 } else { 0 }
+                } else {
+                    (self.selected + if reverse { n - 1 } else { 1 }) % n
+                };
+                self.menu_keyboard = Some(w.mouse_position());
                 picker.scroll.scroll_to_item(self.selected);
                 cx.notify();
             }
@@ -239,7 +244,7 @@ impl Desktop {
             let entry = &picker.entries[hit.index];
             let local = matches!(entry.op, Op::Local(_));
             let via = !local && !entry.route.is_empty();
-            let selected = self.selected == index;
+            let selected = self.menu_keyboard.is_some() && self.selected == index;
             let op = entry.op.clone();
             let ranges = |detail| {
                 if hit.detail == detail {
@@ -273,7 +278,9 @@ impl Desktop {
                                 .bg(rgb(0xf4c28b)),
                         )
                     })
-                    .when(!selected, |d| d.hover(|d| d.bg(rgb(0x393b3a))))
+                    .when(self.menu_keyboard.is_none(), |d| {
+                        d.hover(|d| d.bg(rgb(0x393b3a)))
+                    })
                     .on_click(cx.listener(move |s, _, w, cx| s.perform(op.clone(), w, cx)))
                     .child(icon(
                         if local { "local" } else { "server" },

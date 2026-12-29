@@ -91,6 +91,57 @@ impl Cursor {
         self.set_scaled_size(size);
     }
 
+    /// Reuse the seat's cursor surface, which moves with the pointer even
+    /// outside the source window. Upload once per drag, never per motion.
+    #[cfg(target_os = "linux")]
+    pub fn set_drag_image(
+        &self,
+        globals: &Globals,
+        pointer: &WlPointer,
+        serial: u32,
+        image: &resvg::tiny_skia::Pixmap,
+        hotspot: crate::Point<i32>,
+        scale: i32,
+    ) -> anyhow::Result<()> {
+        use std::{
+            fs::File,
+            io::Write,
+            os::fd::{AsFd, FromRawFd},
+        };
+        use wayland_client::protocol::wl_shm::Format;
+
+        let len = i32::try_from(image.data().len())?;
+        let width = image.width() as i32;
+        let height = image.height() as i32;
+        // tiny-skia supplies premultiplied RGBA. wl_shm ARGB8888 uses
+        // native-endian words and the same premultiplied alpha.
+        let mut bytes = Vec::with_capacity(len as usize);
+        for p in image.data().chunks_exact(4) {
+            bytes.extend_from_slice(&u32::from_be_bytes([p[3], p[0], p[1], p[2]]).to_ne_bytes());
+        }
+        // SAFETY: the name is NUL-terminated and a successful call returns
+        // a fresh fd whose ownership is transferred exactly once to File.
+        let fd = unsafe { libc::memfd_create(c"gpui-drag".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(&bytes)?;
+        let pool = self.shm.create_pool(file.as_fd(), len, &globals.qh, ());
+        let buffer =
+            pool.create_buffer(0, width, height, width * 4, Format::Argb8888, &globals.qh, ());
+        pool.destroy();
+        self.surface.set_buffer_scale(scale);
+        pointer.set_cursor(serial, Some(&self.surface), hotspot.x, hotspot.y);
+        self.surface.attach(Some(&buffer), 0, 0);
+        self.surface.damage(0, 0, width / scale, height / scale);
+        self.surface.commit();
+        // This immutable buffer is never reused. The compositor retains
+        // the backing storage while the committed contents are visible.
+        buffer.destroy();
+        Ok(())
+    }
+
     pub fn set_icon(
         &mut self,
         wl_pointer: &WlPointer,

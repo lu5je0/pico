@@ -354,6 +354,29 @@ impl Desktop {
                 }
                 rows.push(Item::new("plus", "添加服务器", "", Edit(None)));
             }
+            Layer::Gateways => {
+                let p = &self.editor.as_ref().unwrap().profile;
+                rows.push(Item::new(
+                    if p.jump.is_none() { "check" } else { "shell" },
+                    "直连",
+                    "不使用跳板机",
+                    SetJump(None),
+                ));
+                for via in self
+                    .settings
+                    .servers
+                    .iter()
+                    .filter(|s| s.jump.is_none() && s.id != p.id)
+                {
+                    let chosen = p.jump.as_ref() == Some(&via.id);
+                    rows.push(Item::new(
+                        if chosen { "check" } else { "server" },
+                        &via.name,
+                        address(via),
+                        SetJump(Some(via.id.clone())),
+                    ));
+                }
+            }
             Layer::Host => {
                 let e = self.editor.as_ref().unwrap();
                 let p = &e.profile;

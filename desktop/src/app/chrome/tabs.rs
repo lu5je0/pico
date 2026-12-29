@@ -10,6 +10,115 @@ const H: f32 = if MAC { 24. } else { 28. };
 const MENU_WIDTH: f32 = 35.;
 const MENU_GAP: f32 = 5.;
 const MIN_TAB: f32 = if MAC { 60. } else { 70. };
+
+#[cfg(target_os = "linux")]
+fn drag_svg(title: &str) -> String {
+    // OSC titles can come from a remote shell. Only interpolate escaped,
+    // bounded text into the preview, never raw markup.
+    let label = title
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{fffe}' | '\u{ffff}'))
+        .take(64)
+        .collect::<String>()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="176" height="40">
+            <rect x=".5" y="7.5" width="175" height="32" rx="7" fill="#515254" stroke="#848586"/>
+            <path d="M81 8 88 1 95 8" fill="#515254" stroke="#bdbdbd" stroke-linejoin="round"/>
+            <path d="M13 28 23 18M15 18H23V26" fill="none" stroke="#eee" stroke-width="1.6"/>
+            <clipPath id="label"><rect x="32" y="9" width="134" height="29"/></clipPath>
+            <text x="33" y="29" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="14" fill="#eee" clip-path="url(#label)">{label}</text>
+        </svg>"##
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn drag_cursor(w: &Window, cx: &App, title: &str) -> Result<Subscription> {
+    w.show_drag_cursor(drag_svg(title).as_bytes(), point(88, 1), cx)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod drag_tests {
+    #[test]
+    fn drag_title_is_plain_text() {
+        let svg = super::drag_svg("dev & </text><image/>\n");
+        assert!(svg.contains("dev &amp; &lt;/text&gt;&lt;image/&gt;</text>"));
+        assert!(!svg.contains("<image"));
+    }
+}
+
+// At tab sizes some fonts draw the empty Braille cells almost as brightly
+// as the filled ones. Keep a stable advance and paint only the set dots.
+fn tab_title(w: &Window, mut text: String, width: f32, em: f32, color: u32) -> Div {
+    let mask = text
+        .chars()
+        .next()
+        .filter(|ch| ('\u{2800}'..='\u{28ff}').contains(ch));
+    let mut title = div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .overflow_hidden()
+        .max_w(px(width));
+    let mut available = width;
+    if let Some(ch) = mask {
+        text.drain(..ch.len_utf8());
+        let advance = (em * 0.65).round();
+        available -= advance;
+        let mut glyph = div().relative().flex_shrink_0().w(px(advance)).h(px(em));
+        let step = em / 4.;
+        let dot = (step * 0.65).max(1.5);
+        for (row, bits) in [[0, 3], [1, 4], [2, 5], [6, 7]].iter().enumerate() {
+            for (col, bit) in bits.iter().enumerate() {
+                if (ch as u32) & (1 << bit) != 0 {
+                    glyph = glyph.child(
+                        div()
+                            .absolute()
+                            .rounded_full()
+                            .size(px(dot))
+                            .bg(rgb(color))
+                            .left(px((advance - step - dot) * 0.5 + col as f32 * step))
+                            .top(px((step - dot) * 0.5 + row as f32 * step)),
+                    );
+                }
+            }
+        }
+        title = title.child(glyph);
+    }
+    // A width-constrained flex child can clip the last glyph before GPUI
+    // applies text overflow. Measure at the tab font size, on grapheme edges.
+    use unicode_segmentation::UnicodeSegmentation;
+    let shape = |value: &str| {
+        let run = TextRun {
+            len: value.len(),
+            font: font(".SystemUIFont"),
+            color: rgb(color).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        w.text_system()
+            .shape_line(value.to_owned().into(), px(em), &[run], None)
+    };
+    let line = shape(&text);
+    if line.width > px(available) {
+        let limit = px(available - 1.) - shape("…").width;
+        let cut = text
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .take_while(|i| line.x_for_index(*i) <= limit)
+            .last()
+            .unwrap_or(0);
+        text.truncate(cut);
+        if limit >= px(0.) {
+            text.push('…')
+        }
+    }
+    title.child(div().whitespace_nowrap().child(text))
+}
+
 impl Desktop {
     fn menu_button(lit: bool) -> Stateful<Div> {
         // Bare filenames can parse as URI authorities. Resolve the local asset explicitly.
@@ -169,7 +278,14 @@ impl Desktop {
             let i = tick.label.index;
             let key = tick.label.key;
             let active = tick.label.active;
-            let title = tick.label.title;
+            let room = (tick.width - 34. - if tick.label.dot.is_some() { 12. } else { 0. }).max(0.);
+            let title = tab_title(
+                w,
+                tick.label.title,
+                room,
+                self.settings.tab_font_size,
+                tick.fg,
+            );
             let x = tick.x;
             let chip = div()
                 .id(("tab", key))
@@ -201,7 +317,7 @@ impl Desktop {
                             s.switch(i, w, cx);
                             s.drag = Some(Drag::Tab {
                                 key,
-                                #[cfg(target_os = "macos")]
+                                #[cfg(any(target_os = "macos", target_os = "linux"))]
                                 preview: None,
                                 origin: x,
                                 pos: f32::from(e.position.x),
@@ -237,9 +353,16 @@ impl Desktop {
                         .pr(px(25.))
                         .overflow_hidden()
                         .when_some(tick.label.dot, |d, color| {
-                            d.child(div().size(px(6.)).mr(px(6.)).rounded_full().bg(rgb(color)))
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(6.))
+                                    .mr(px(6.))
+                                    .rounded_full()
+                                    .bg(rgb(color)),
+                            )
                         })
-                        .child(div().truncate().child(title)),
+                        .child(title),
                 )
                 .child(
                     div()

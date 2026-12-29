@@ -1,108 +1,134 @@
-//! Recognize the two OSC 1337 tui-bridge messages used by Neovim.
-//! The original stream still goes to libghostty, including unrelated OSCs.
-use base64::{Engine, engine::general_purpose::STANDARD};
+//! Observe OSC 1337 ime_enabled per pane. The original bytes still reach
+//! libghostty. Keep only the state of a partial sequence across PTY reads.
 
-const PREFIX: &[u8] = b"\x1b]1337;SetUserVar=tui-bridge=";
-const LIMIT: usize = 512;
+const PREFIX: &[u8] = b"]1337;SetUserVar=ime_enabled=M";
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Idle,
+    Prefix(usize),
+    Csi,
+    SoftReset,
+    Value,
+    Padding(bool),
+    LastPadding(bool),
+    End(bool),
+    St(bool),
+}
 
 #[derive(Default)]
 pub(super) struct Ime {
-    pending: Vec<u8>,
+    state: State,
     pub bypass: bool,
 }
 
 impl Ime {
     pub fn feed(&mut self, mut bytes: &[u8]) {
+        use State::*;
         while !bytes.is_empty() {
-            if self.pending.is_empty() {
-                // Avoid copying text and large graphics payloads.
+            if matches!(self.state, Idle) {
+                // Avoid walking large images and text one byte at a time.
                 if !bytes.contains(&27) {
                     return;
                 }
-                let pos = bytes.iter().position(|&b| b == 27).unwrap();
-                bytes = &bytes[pos..];
-                let n = PREFIX.len().min(bytes.len());
-                if bytes[..n] != PREFIX[..n] {
-                    bytes = &bytes[1..];
-                    continue;
-                }
-                self.pending.extend_from_slice(&bytes[..n]);
-                bytes = &bytes[n..];
-                continue;
+                bytes = &bytes[bytes.iter().position(|&b| b == 27).unwrap()..];
+            } else if matches!(self.state, St(_)) && bytes[0] != b'\\' {
+                // Incomplete ST. The ESC may start the next sequence.
+                self.state = Prefix(0);
             }
             let b = bytes[0];
-            if self.pending.len() >= PREFIX.len()
-                && (b == 7 || (b == b'\\' && self.pending.last() == Some(&27)))
-            {
-                let end = self.pending.len() - usize::from(b == b'\\');
-                if let Some(mode) = decode(&self.pending[PREFIX.len()..end]) {
-                    self.bypass = mode;
-                }
-                self.pending.clear();
-            } else if self.pending.len() < LIMIT
-                && (PREFIX.get(self.pending.len()).is_some_and(|c| *c == b)
-                    || (self.pending.len() >= PREFIX.len()
-                        && (b == 27 || b.is_ascii_graphic())
-                        && self.pending.last() != Some(&27)))
-            {
-                self.pending.push(b);
-            } else {
-                self.pending.clear();
-                continue;
-            }
             bytes = &bytes[1..];
+            self.state = match (&self.state, b) {
+                (Prefix(0), b'[') => Csi,
+                (Csi, b'!') => SoftReset,
+                (Prefix(0), b'c') | (SoftReset, b'p') => {
+                    self.bypass = false;
+                    Idle
+                }
+                (Prefix(i), c) if PREFIX[*i] == c => {
+                    if i + 1 == PREFIX.len() {
+                        Value
+                    } else {
+                        Prefix(i + 1)
+                    }
+                }
+                // Only canonical Base64 for ASCII '0' (MA==) and '1' (MQ==).
+                (Value, b'A' | b'Q') => Padding(b == b'A'),
+                (Padding(off), b'=') => LastPadding(*off),
+                (LastPadding(off), b'=') => End(*off),
+                (End(off), 27) => St(*off),
+                (End(off), 7) | (St(off), b'\\') => {
+                    self.bypass = *off;
+                    Idle
+                }
+                (_, 27) => Prefix(0),
+                _ => Idle,
+            };
         }
-    }
-}
-
-fn decode(data: &[u8]) -> Option<bool> {
-    let body = STANDARD.decode(data).ok()?;
-    let msg: serde_json::Value = serde_json::from_slice(&body).ok()?;
-    if msg["module"] != "ime" {
-        return None;
-    }
-    match msg["method"].as_str()? {
-        "normal" => Some(true),
-        "insert" => Some(false),
-        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn message(method: &str) -> Vec<u8> {
-        let json = format!(r#"{{"id":1,"module":"ime","method":"{method}","params":{{}}}}"#);
-        [PREFIX, STANDARD.encode(json).as_bytes()].concat()
-    }
+
+    const OFF: &[u8] = b"\x1b]1337;SetUserVar=ime_enabled=MA==\x07";
+    const ON: &[u8] = b"\x1b]1337;SetUserVar=ime_enabled=MQ==\x1b\\";
+
     #[test]
-    fn split_osc_and_isolation() {
+    fn complete_messages_only_at_every_split() {
+        for (msg, off) in [(OFF, true), (ON, false)] {
+            for i in 0..msg.len() {
+                let mut a = Ime {
+                    bypass: !off,
+                    ..Default::default()
+                };
+                a.feed(&msg[..i]);
+                assert_eq!(a.bypass, !off);
+                a.feed(&msg[i..]);
+                assert_eq!(a.bypass, off);
+                a.feed(msg);
+                assert_eq!(a.bypass, off);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_messages_do_not_change_state_or_consume_next_escape() {
+        let mut a = Ime::default();
+        for invalid in [
+            b"\x1b]1337;SetUserVar=tui-bridge=eyJtb2R1bGUiOiJpbWUiLCJtZXRob2QiOiJub3JtYWwifQ==\x07"
+                .as_slice(),
+            b"\x1b]1337;SetUserVar=other=MA==\x07",
+            b"\x1b]1337;SetUserVar=IME_ENABLED=MA==\x07",
+            b"\x1b]1337;SetUserVar=ime_enabled=MA==extra\x07",
+            b"\x1b]1337;SetUserVar=ime_enabled=MA\x07",
+            b"\x1b]1337;SetUserVar=ime_enabled=Mg==\x07",
+            b"\x1b]1337;SetUserVar=ime_enabled=MA==",
+        ] {
+            a.feed(invalid);
+            assert!(!a.bypass);
+            a.feed(OFF);
+            assert!(a.bypass);
+            a.feed(ON);
+            assert!(!a.bypass);
+        }
+    }
+
+    #[test]
+    fn last_value_wins_and_resets_are_pane_local() {
         let mut a = Ime::default();
         let mut b = Ime::default();
-        for byte in message("normal") {
-            a.feed(&[byte]);
+        for reset in [b"\x1bc".as_slice(), b"\x1b[!p"] {
+            a.feed(&[OFF, ON, OFF].concat());
+            assert!(a.bypass);
+            b.feed(b"\x1b[31mhello\x1b[0m");
+            assert!(!b.bypass);
+            for byte in reset {
+                a.feed(&[*byte]);
+            }
+            assert!(!a.bypass);
         }
-        assert!(!a.bypass);
-        a.feed(b"\x07");
-        assert!(a.bypass);
-        b.feed(b"\x1b]2;title\x07");
-        assert!(!b.bypass);
-        a.feed(&message("invalid"));
-        a.feed(b"\x07");
-        assert!(a.bypass);
-        a.feed(&message("insert"));
-        a.feed(b"\x1b");
-        a.feed(b"\\");
-        assert!(!a.bypass);
-    }
-    #[test]
-    fn malformed_input_cannot_consume_next_request() {
-        let mut a = Ime::default();
-        a.feed(PREFIX);
-        a.feed(&[b'a'; LIMIT + 1]);
-        a.feed(b"\x1b[32m\x1b]");
-        a.feed(&message("normal"));
-        a.feed(b"\x07");
-        assert!(a.bypass);
     }
 }

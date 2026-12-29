@@ -40,7 +40,7 @@ class Echo(asyncssh.SSHServerSession):
         self.events.append((self.role, command))
         self.command = command
         if self.role != 'gateway':
-            return False
+            return command == 'sh -s' and self.banner is None
         if self.banner is not None:
             return command.startswith((RELAY + 'jump ', RELAY + 'resume '))
         return command in ('uname -sm', 'sh -s', RELAY + 'end ' + SID)
@@ -73,7 +73,10 @@ class Echo(asyncssh.SSHServerSession):
     def eof_received(self):
         if self.command != 'sh -s':
             return False
-        response = {'probe-ready\n': 'RELAY_READY', 'probe-missing\n': 'RELAY_INSTALL'}.get(self.probe)
+        if self.role == 'target':
+            response = 'xterm-pico' if self.probe == 'term-ok\n' else None
+        else:
+            response = {'probe-ready\n': 'RELAY_READY', 'probe-missing\n': 'RELAY_INSTALL'}.get(self.probe)
         if response:
             self.channel.write(response + '\n')
         self.channel.exit(0 if response else 1)
@@ -115,7 +118,7 @@ def verify_routes(events, port):
     # install on the target during a persistent jump must fail this check.
     probe = [('gateway', 'connect'), ('gateway', 'uname -sm'), ('gateway', 'sh -s')]
     ordinary = [('gateway', 'direct-tcpip', LOOPBACK, port),
-                ('target', 'connect'), ('target', 'shell')]
+                ('target', 'connect'), ('target', 'sh -s'), ('target', 'shell')]
     expected = (probe + ordinary
                 + probe + [('gateway', RELAY + f'jump {SID} {LOOPBACK} {port} test')]
                 + probe + [('gateway', RELAY + 'resume ' + SID), ('gateway', RELAY + 'end ' + SID)]

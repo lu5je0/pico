@@ -1,9 +1,9 @@
-//! One low-latency frame per input burst, never per PTY read.
+//! One low-latency presentation per input or browser burst, never per PTY read.
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Echo {
-    input: Option<Instant>,
+    armed: Option<Instant>,
     submitted: Option<Instant>,
 }
 
@@ -14,14 +14,14 @@ impl Echo {
     const INTERVAL: Duration = Duration::from_millis(6);
 
     pub fn arm(&mut self, now: Instant) {
-        self.input = Some(now);
+        self.armed = Some(now);
     }
 
     pub fn ready(&mut self, now: Instant) -> bool {
-        let Some(input) = self.input.take() else {
+        let Some(armed) = self.armed.take() else {
             return false;
         };
-        if now.duration_since(input) > Self::MAX_AGE
+        if now.duration_since(armed) > Self::MAX_AGE
             || self
                 .submitted
                 .is_some_and(|at| now.duration_since(at) < Self::INTERVAL)
@@ -46,6 +46,22 @@ mod tests {
         assert!(!echo.ready(t + Duration::from_millis(20)));
         echo.arm(t + Duration::from_millis(40));
         assert!(!echo.ready(t + Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn browser_bursts_coalesce_and_share_the_input_budget() {
+        let t = Instant::now();
+        let mut echo = Echo::default();
+        for frame in 0..60 {
+            let now = t + Duration::from_micros(frame * 16_667);
+            echo.arm(now);
+            echo.arm(now);
+            assert!(echo.ready(now));
+            assert!(!echo.ready(now));
+            let input = now + Duration::from_millis(1);
+            echo.arm(input);
+            assert!(!echo.ready(input));
+        }
     }
 
     #[test]

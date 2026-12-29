@@ -30,6 +30,7 @@ final class TerminalView extends FrameLayout {
         void typed(String name,boolean ctrl,boolean alt,boolean shift);
         void size(int cols,int rows,int width,int height);
         void viewportChanged();
+        void titleChanged(String title);
         void zoom(int value);
         void copyScreen(String text);
     }
@@ -243,10 +244,18 @@ final class TerminalView extends FrameLayout {
         }
         requestFrame();
     }
+    String remoteDirectory(){
+        byte[] raw=vt.cwd();
+        if(raw==null||raw.length==0)return null;
+        String value=new String(raw,StandardCharsets.UTF_8);
+        return Arrays.equals(value.getBytes(StandardCharsets.UTF_8),raw)?value:null;
+    }
     void feed(byte[] bytes){
         synchronized(vt){
             if(stopped)return;
             byte[] response=vt.write(bytes,canUseClipboard()?this:null);
+            byte[] title=vt.takeTitle();
+            if(title!=null)out.titleChanged(new String(title,StandardCharsets.UTF_8));
             if(!preview&&response!=null&&response.length!=0)out.send(response);
         }
         requestFrame();
@@ -339,6 +348,7 @@ final class TerminalView extends FrameLayout {
             if(stopped)return;
             preview=false;
             vt.write(new byte[]{27,'c'});
+            out.titleChanged("");
             if(viewCols!=localCols||viewRows!=localRows)resizeVt(localCols,localRows);
         }
         requestFrame();

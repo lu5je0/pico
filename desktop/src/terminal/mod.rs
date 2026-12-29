@@ -86,6 +86,7 @@ pub enum Notice {
     Control(crate::transport::control::Request),
     Focus,
     ImeChanged,
+    TitleChanged,
     Changed,
     Closed,
     Found(Vec<RemoteSession>),
@@ -108,6 +109,10 @@ pub struct Pane {
     drawn_mouse_mode: bool,
     transfer: Option<transfer::TransferCard>,
     last_title: String,
+    ssh_lease: Option<(
+        crate::transport::mux::Mux,
+        crate::transport::control::Response,
+    )>,
     vt: Terminal,
     pty: Option<Pty>,
     focus: FocusHandle,
@@ -166,6 +171,7 @@ impl Pane {
             drawn_mouse_mode: false,
             transfer: None,
             last_title: String::new(),
+            ssh_lease: None,
             target,
             profile,
             label,
@@ -207,6 +213,7 @@ impl Pane {
         self.repaint = Repaint::default();
         self.echo = echo::Echo::default();
         self.last_title.clear();
+        self.ssh_lease = None;
         self.transfer = None;
         self.generation += 1;
         let generation = self.generation;
@@ -292,7 +299,14 @@ impl Pane {
                                 }
                                 Event::Control(request) => cx.emit(Notice::Control(request)),
                                 Event::Browser(image) => {
-                                    painted |= p.is_local() && p.vt.browser_frame(&image);
+                                    if p.is_local() && p.vt.browser_frame(&image) {
+                                        painted = true;
+                                        // A browser frame can arrive just after the compositor
+                                        // callback, without any input to trigger an early paint.
+                                        // Arm once for the batch, including a trailing sync-end
+                                        // in the next read. Never present inside the drain loop.
+                                        p.echo.arm(Instant::now());
+                                    }
                                 }
                                 Event::Viewport {
                                     cols,
@@ -409,14 +423,11 @@ impl Pane {
         // Snapshot lazily, once at the next actual paint. A subsequent PTY
         // update can replace this frame without another GPUI notification.
         self.frame = None;
-        let mut layout = self.exit.is_some() || self.tracks_mouse() != self.drawn_mouse_mode;
-        if self.is_local() {
-            let title = self.vt.title();
-            if title != self.last_title {
-                self.last_title = title;
-                layout = true;
-                cx.emit(Notice::Changed);
-            }
+        let layout = self.exit.is_some() || self.tracks_mouse() != self.drawn_mouse_mode;
+        let title = self.vt.title();
+        if title != self.last_title {
+            self.last_title = title;
+            cx.emit(Notice::TitleChanged);
         }
         let first = self.repaint.request();
         if layout {
@@ -496,16 +507,15 @@ impl Pane {
             self.exit.as_deref(),
             Some("远端会话已结束" | "本地会话已结束")
         );
-        let relay = match &mut self.target {
-            Target::Local { relay, .. } | Target::Ssh { relay, .. } => relay,
-        };
-        *relay = match self.id.take() {
-            _ if matches!(relay, Relay::JoinJump(_)) => relay.clone(),
-            None if matches!(relay, Relay::Resume(_)) && !ended => relay.clone(),
-            Some(id) if !ended => Relay::Resume(id),
-            _ if matches!(relay, Relay::Off) => Relay::Off,
-            _ => Relay::Auto(crate::transport::session_id()),
-        };
+        if let Target::Local { relay, .. } | Target::Ssh { relay, .. } = &mut self.target {
+            *relay = match self.id.take() {
+                _ if matches!(relay, Relay::JoinJump(_)) => relay.clone(),
+                None if matches!(relay, Relay::Resume(_)) && !ended => relay.clone(),
+                Some(id) if !ended => Relay::Resume(id),
+                _ if matches!(relay, Relay::Off) => Relay::Off,
+                _ => Relay::Auto(crate::transport::session_id()),
+            };
+        }
         self.enable_ime(cx);
         self.ime_mode = ime::Ime::default();
         self.vt = Terminal::new(self.grid.0, self.grid.1);
@@ -517,9 +527,6 @@ impl Pane {
         cx.notify()
     }
     pub fn title(&self) -> String {
-        if !self.is_local() {
-            return self.label.clone();
-        }
         let title = &self.last_title;
         if !title.trim().is_empty() {
             return title
@@ -530,13 +537,35 @@ impl Pane {
         }
         self.label.clone()
     }
+    pub fn register_ssh(
+        &mut self,
+        link: crate::transport::mux::Mux,
+        lease: crate::transport::control::Response,
+    ) {
+        // Never let a previous shell's OSC 7 become the new host's cwd.
+        self.vt.clear_pwd();
+        self.ssh_lease = Some((link, lease));
+    }
+
+    pub fn ssh_split(&self) -> anyhow::Result<Option<(crate::transport::mux::Mux, PathBuf)>> {
+        let link = match &self.target {
+            Target::Mux { link, .. } => link,
+            _ => match &self.ssh_lease {
+                Some((link, lease)) if !lease.disconnected() => link,
+                _ => return Ok(None),
+            },
+        };
+        let cwd = self.vt.reported_pwd().ok_or_else(|| anyhow::anyhow!("未收到有效的远端目录，请在 Shell 提示符出现后重试"))?;
+        Ok(Some((link.clone(), cwd)))
+    }
+
     pub fn cwd(&self) -> Option<PathBuf> {
         self.pty
             .as_ref()
             .and_then(|p| p.cwd())
             .or_else(|| match &self.target {
                 Target::Local { cwd, .. } => cwd.clone(),
-                Target::Ssh { .. } => None,
+                Target::Ssh { .. } | Target::Mux { .. } => None,
             })
     }
     pub fn ime_enabled(&self) -> bool {

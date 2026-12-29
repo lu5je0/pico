@@ -94,6 +94,9 @@ struct session {
     long long terminate;
     time_t activity;
     struct destination to;
+#ifndef PICO_LOCAL
+    char master[sizeof(((struct sockaddr_un *)0)->sun_path)];
+#endif
     GhosttyTerminal vt;
     char program[160]; // Canonical root status only, never raw PTY bytes.
     struct history history;

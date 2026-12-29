@@ -1806,6 +1806,23 @@ impl Window {
         self.platform_window.start_window_move()
     }
 
+    /// Show a compositor-owned cursor for the current pointer grab. The SVG
+    /// and hotspot use logical pixels. Drop the subscription to restore the
+    /// hit-tested cursor, including when a drag is interrupted.
+    #[cfg(target_os = "linux")]
+    pub fn show_drag_cursor(
+        &self,
+        svg: &[u8],
+        hotspot: Point<i32>,
+        cx: &App,
+    ) -> Result<Subscription> {
+        let scale = self.scale_factor().ceil().max(1.) as i32;
+        let image = cx
+            .svg_renderer()
+            .render_pixmap(svg, crate::SvgSize::ScaleFactor(scale as f32))?;
+        self.platform_window.show_drag_cursor(&image, hotspot, scale)
+    }
+
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
@@ -2017,8 +2034,23 @@ impl Window {
 
         // Register requested input handler with the platform window.
         if let Some(input_handler) = self.next_frame.input_handlers.pop() {
-            self.platform_window
-                .set_input_handler(input_handler.unwrap());
+            let handler = input_handler.unwrap();
+            #[cfg(target_os = "linux")]
+            let mut handler = handler;
+            // Linux stores a single IME rectangle per window. A hidden tab
+            // doesn't paint on blur, so its caret can be unchanged on return.
+            // Publish the incoming handler's freshly laid-out caret before
+            // the first key, without waiting for another frame or preedit.
+            #[cfg(target_os = "linux")]
+            if self.next_frame.window_active
+                && (self.rendered_frame.focus != self.next_frame.focus
+                    || !self.rendered_frame.window_active)
+                && let Some(bounds) = handler.selected_bounds(self, cx)
+                && !bounds.is_empty()
+            {
+                self.platform_window.update_ime_position(bounds);
+            }
+            self.platform_window.set_input_handler(handler);
         }
 
         self.layout_engine.as_mut().unwrap().clear();
@@ -4428,6 +4460,12 @@ impl Window {
     /// Updates the IME panel position suggestions for languages like japanese, chinese.
     pub fn invalidate_character_coordinates(&self) {
         self.on_next_frame(|window, cx| {
+            // A deferred caret move belongs to the previously painted
+            // handler until draw() installs the newly focused one.
+            #[cfg(target_os = "linux")]
+            if !window.is_window_active() || window.focus != window.rendered_frame.focus {
+                return;
+            }
             if let Some(mut input_handler) = window.platform_window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
                     window.platform_window.update_ime_position(bounds);

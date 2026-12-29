@@ -19,8 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod cli;
 #[path = "discovery.rs"]
 mod discovery;
+pub(crate) mod mux;
 pub use discovery::{discover, stop_remote};
 
 // Finder launches apps outside the user's login shell. Use the same system
@@ -172,22 +174,6 @@ fn openssh(endpoint: &SshHost) -> Command {
     if !endpoint.identity.is_empty() {
         cmd.arg("-i").arg(&endpoint.identity);
     }
-    cmd
-}
-
-fn ordinary(host: &SshHost, gateway: Option<&Control>) -> Command {
-    let mut cmd = openssh(host);
-    cmd.args([
-        "-tt",
-        "-S",
-        "none",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "SendEnv=COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION",
-    ]);
-    proxy(&mut cmd, gateway);
-    cmd.arg("--").arg(hostname(&host.host));
     cmd
 }
 
@@ -454,12 +440,22 @@ fn exit_reason(status: ExitStatus, persistent: bool) -> String {
 }
 
 impl Worker {
+    pub(super) fn mux_shell(&mut self, link: &mux::Mux, cwd: &std::path::Path) -> Result<String> {
+        self.terminal(link.command(cwd)?, link.term, None)
+    }
+
+    fn ordinary_terminal(&mut self, target: &Control) -> Result<String> {
+        let term = linux::prepare_term(Some(self), target.channel(false, Some("sh -s")));
+        self.terminal(target.channel(true, None), term, None)
+    }
+
     fn terminal(
         &mut self,
         command: Command,
+        term: &str,
         session: Option<(&str, &Control, Capability)>,
     ) -> Result<String> {
-        let mut tty = self.start(command)?;
+        let mut tty = self.start_with_term(command, term)?;
         if let Some((id, control, capability)) = session {
             self.emit(Event::Persistent(
                 id.to_owned(),
@@ -486,9 +482,6 @@ impl Worker {
         jump: Option<&SshHost>,
         relay: &Relay,
     ) -> Result<String> {
-        if matches!(relay, Relay::Off) && jump.is_none() && host.credential.is_empty() {
-            return self.terminal(ordinary(host, None), None);
-        }
         let control = Control::new()?;
         let via = jump.is_some();
         let prepare = new_password_jump(host, via, relay);
@@ -509,18 +502,13 @@ impl Worker {
                 !matches!(relay, Relay::Resume(_) | Relay::End(_)),
                 "持久会话暂时不可用"
             );
-            if via && !host.credential.is_empty() {
-                // Ordinary tunnels authenticate end-to-end from this computer.
+            if via {
+                // Probe the target, not the gateway, over the same authenticated connection.
                 let target = Control::new()?;
                 let _inner = target.authenticate(self, host, Some(&control), false)?;
-                return self.terminal(target.channel(true, None), None);
+                return self.ordinary_terminal(&target);
             }
-            let cmd = if via {
-                ordinary(host, Some(&control))
-            } else {
-                control.channel(true, None)
-            };
-            return self.terminal(cmd, None);
+            return self.ordinary_terminal(&control);
         }
         if enabled.shared() {
             // Re-read on the authenticated connection before consuming a menu selection.
@@ -560,6 +548,7 @@ impl Worker {
         };
         let result = self.terminal(
             control.channel(true, Some(&enabled.interactive_command(&args))),
+            linux::COMPAT_TERM, // pico-server prepares TERM inside the new session.
             Some((id, &control, enabled)),
         );
         if self.ending() {

@@ -5,6 +5,9 @@ final class Vt implements AutoCloseable {
     static { System.loadLibrary("picovt"); }
     private static native long create(int cols,int rows);
     private static native void free(long ptr);
+    private static native byte[] metadata(long ptr,boolean pwd);
+    synchronized byte[] takeTitle(){return ptr==0?null:metadata(ptr,false);}
+    synchronized byte[] cwd(){return ptr==0?null:metadata(ptr,true);}
     private static native byte[] feed(long ptr,byte[] input,TerminalView clipboard);
     private static native void resize(long ptr,int cols,int rows,int width,int height);
     private static native void scroll(long ptr,int delta);

@@ -935,11 +935,10 @@ public final class MainActivity extends Ui {
     }
     private void splitPane(Tab at,boolean across){
         if(at!=currentTab||at.closed||at.ending)return;
-        JSONObject host=at.local?null:at.remoteJump==null?find(id(at.host)):at.remoteJump.savedTarget(find(id(at.firstHop)),servers);
-        if(!at.local&&(host==null||owner(host)==null||!RelaySessions.endpoint(owner(host)).equals(RelaySessions.endpoint(at.firstHop)))){
-            toast("请先保存同一连接路径的服务器");return;
-        }
-        Tab next=at.local?new Tab():new Tab(host);
+        if(!at.local&&(!at.connected||at.link==null)){toast("请先连接服务器");return;}
+        String cwd=at.local||at.persistent?null:at.display.remoteDirectory();
+        if(!at.local&&!at.persistent&&cwd==null){toast("未收到远端目录，请在 Shell 提示符出现后重试");return;}
+        Tab next=at.local?new Tab():new Tab(at);
         try{
             Split group=at.split;
             if(group==null){
@@ -950,7 +949,7 @@ public final class MainActivity extends Ui {
             group.focus=next;group.dirty=true;
             next.hidden=at.hidden;
             openTabs.add(openTabs.indexOf(at)+1,next);currentTab=next;
-            terminal();next.start();
+            terminal();next.start(Start.OPEN,at,cwd);
         }catch(org.json.JSONException e){next.close();toast("无法继续拆分此布局");}
     }
     private View mountPane(Tab t){
@@ -980,6 +979,20 @@ public final class MainActivity extends Ui {
         if(t.split==null||t!=currentTab){t.display.setForeground(null);return;}
         android.graphics.drawable.GradientDrawable edge=new android.graphics.drawable.GradientDrawable();
         edge.setStroke(dp(1),BLUE);t.display.setForeground(edge);
+    }
+    // Match the tab's text size while retaining a constant spinner advance.
+    private static final class SpinnerDots extends android.text.style.ReplacementSpan {
+        public int getSize(android.graphics.Paint p,CharSequence text,int start,int end,android.graphics.Paint.FontMetricsInt fm){
+            return Math.round(p.getTextSize()*.65f);
+        }
+        public void draw(android.graphics.Canvas c,CharSequence text,int start,int end,float x,int top,int y,int bottom,android.graphics.Paint p){
+            float step=p.getTextSize()/4, mid=(top+bottom)/2f;
+            int bits=text.charAt(start)&255;
+            for(int n=0;n<8;n++)if((bits&(1<<n))!=0){
+                int col=n<6?n/3:n-6,row=n<6?n%3:3;
+                c.drawCircle(x+step*(.8f+col),mid+(row-1.5f)*step,step*.32f,p);
+            }
+        }
     }
     private final class Tab implements TerminalView.Callbacks, RimeEngine.Events {
         final JSONObject host,firstHop;
@@ -1011,6 +1024,7 @@ public final class MainActivity extends Ui {
         }
         private volatile boolean persistent;
         private volatile RelayInstaller.State relayState;
+        private volatile String termType;
         private volatile String mode="普通 SSH";
         private volatile boolean legacy;
         Split split;
@@ -1040,6 +1054,12 @@ public final class MainActivity extends Ui {
         boolean configuredAs(JSONObject saved){
             return !local&&RelaySessions.sameProfile(host,saved)&&RelaySessions.sameProfile(firstHop,owner(saved));
         }
+        Tab(Tab source){
+            local=false;host=snapshot(source.host);firstHop=snapshot(source.firstHop);
+            routeKey=source.routeKey;remoteJump=source.remoteJump;
+            sessionKey=java.util.UUID.randomUUID().toString().replace("-","");
+            display=new TerminalView(MainActivity.this,mono,this);
+        }
         Tab(JSONObject h){this(h,java.util.UUID.randomUUID().toString().replace("-",""));}
         Tab(JSONObject h,String key){this(h,key,null);}
         Tab(JSONObject h,String key,RelaySessions.RemoteJump jump){
@@ -1059,19 +1079,32 @@ public final class MainActivity extends Ui {
         String state(){return delayed()?"网络不稳定":retry.pending()?"等待重连":reconnecting?"正在重连":
                 suspended?"可恢复":connected?(persistent?"已持久化":"已连接"):ended?"已断开":"正在连接";}
         int color(){return delayed()||retry.pending()||reconnecting?YELLOW:suspended?BLUE:connected?GREEN:ended?RED:YELLOW;}
+        private final java.util.concurrent.atomic.AtomicBoolean titleQueued=new java.util.concurrent.atomic.AtomicBoolean();
+        private volatile String dynamicTitle="";
+        public void titleChanged(String value){
+            StringBuilder clean=new StringBuilder();
+            value.codePoints().filter(c->!Character.isISOControl(c)).limit(128).forEach(clean::appendCodePoint);
+            String next=clean.toString().trim();
+            if(next.equals(dynamicTitle))return;
+            dynamicTitle=next;
+            if(titleQueued.compareAndSet(false,true))root.postOnAnimation(()->{
+                titleQueued.set(false);
+                if(!closed&&!destroyed)updateTitle();
+            });
+        }
         void updateTitle(){
-            if(title==null)return;
+            if(title==null||split!=null&&split.focus!=this)return;
             boolean attached=connected&&persistent;
-            String label=(attached&&display.previewing()?"预览 · ":"")+label();
-            if(!attached&&!resumable){
-                title.setText(label);
-                title.setContentDescription(null);
-                return;
-            }
-            SpannableString marked=new SpannableString((attached?"● ":"○ ")+label);
-            marked.setSpan(new ForegroundColorSpan(delayed()||retry.pending()||reconnecting?YELLOW:attached?GREEN:BLUE),0,1,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            String current=dynamicTitle;
+            String label=(attached&&display.previewing()?"预览 · ":"")+(connected&&!current.isEmpty()?current:label());
+            String prefix=attached?"● ":resumable?"○ ":"";
+            SpannableString marked=new SpannableString(prefix+label);
+            if(!prefix.isEmpty())
+                marked.setSpan(new ForegroundColorSpan(delayed()||retry.pending()||reconnecting?YELLOW:attached?GREEN:BLUE),0,1,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if(!label.isEmpty() && label.charAt(0)>=0x2800 && label.charAt(0)<=0x28ff)
+                marked.setSpan(new SpinnerDots(),prefix.length(),prefix.length()+1,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             title.setText(marked);
-            title.setContentDescription(label+(attached?"，持久化会话":"，持久化会话待恢复"));
+            title.setContentDescription(label+(attached?"，持久化会话":resumable?"，持久化会话待恢复":""));
         }
         private void startTermux(){
             if(task!=null)task.close();
@@ -1103,13 +1136,14 @@ public final class MainActivity extends Ui {
             workers.execute(()->source.session.run(cols,rows,pixelWidth,pixelHeight));
         }
         void start(){start(Start.OPEN);}
-        void start(Start request){
+        void start(Start request){start(request,null,null);}
+        void start(Start request,Tab parent,String cwd){
             if(closed||ending)return;
             root.removeCallbacks(retryTask);
             if(request==Start.RETRY)retry.cancel();else retry.reset();
             slow=false;
             if(local){startTermux();return;}
-            if(remoteJump!=null&&(!resumable||request==Start.INSTALL)){showRecovery();return;}
+            if(parent==null&&remoteJump!=null&&(!resumable||request==Start.INSTALL)){showRecovery();return;}
             JSONObject saved=find(id(host));
             if(ended&&!configuredAs(saved)){
                 if(saved==null||owner(saved)==null){toast("服务器配置不可用");return;}
@@ -1149,6 +1183,12 @@ public final class MainActivity extends Ui {
             viewFlags=0;suspended=detached=false;persistent=false;legacy=false;relayState=null;mode="普通 SSH";
             connected=false;ended=false;reason="";reconnecting=recovering;
             if(!recovering)display.reset();
+            if(parent!=null){
+                persistent=wantsPersistence=parent.persistent;
+                relayState=parent.relayState;
+                mode=parent.mode;
+                legacy=parent.legacy;
+            }
             final class Source implements Ssh.Listener{
                 final Ssh ssh=new Ssh(this);
                 final TransferFiles.Port port=files.new Port(name(host),display,ssh,
@@ -1169,6 +1209,12 @@ public final class MainActivity extends Ui {
                 boolean probeInterrupted;
                 final String device=readDevice();
                 public String deviceName(){return device;}
+                public String loginScript() throws java.io.IOException {
+                    return new String(RelayInstaller.asset(MainActivity.this,"login.sh"),java.nio.charset.StandardCharsets.UTF_8);
+                }
+                public byte[] terminfoScript() throws java.io.IOException {
+                    return RelayInstaller.asset(MainActivity.this,"terminfo.sh");
+                }
                 private String readDevice(){
                     String label=null;
                     try{label=android.provider.Settings.Global.getString(getContentResolver(),"device_name");}
@@ -1329,6 +1375,7 @@ public final class MainActivity extends Ui {
                     finally{target=null;proxy=null;}
                     if(!live(ssh))return;
                     if(recovering)display.reset();
+                    termType=ssh.termType();
                     connected=true;
                     runOnUiThread(()->{if(live(ssh)){
                         reconnecting=false;
@@ -1389,7 +1436,12 @@ public final class MainActivity extends Ui {
                 }
             }
             Source src=new Source();link=src.ssh;transfer=src.port;
-            status();syncService();workers.execute(src::prepare);
+            status();syncService();
+            if(parent==null)workers.execute(src::prepare);
+            else if(!src.ssh.splitFrom(parent.link,cwd,persistent?parent.sessionKey:null,
+                    persistent?sessionKey:null,cols,rows,pixelWidth,pixelHeight)){
+                src.ended("原连接已关闭");
+            }
         }
         private boolean hasCredentials(){
             try{
@@ -1626,6 +1678,9 @@ public final class MainActivity extends Ui {
             FrameLayout holder=new FrameLayout(this);
             TextView label=code(t.label(),13,current?0xfff0f0f1:0xffa9aaac);
             t.title=label;
+            label.setSingleLine(true);
+            label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            holder.setTag(t.label());
             label.setGravity(Gravity.CENTER);label.setMinWidth(dp(49));label.setMaxWidth(dp(138));pad(label,5,0);
             label.setBackground(rounded(current?0xff626366:0xff48494c,6));
             holder.addView(label,new FrameLayout.LayoutParams(-1,dp(TAB_FACE_DP),Gravity.CENTER));
@@ -1647,7 +1702,7 @@ public final class MainActivity extends Ui {
             for(int i=0;i<tabs.getChildCount();i+=2){
                 FrameLayout holder=(FrameLayout)tabs.getChildAt(i);
                 TextView label=(TextView)holder.getChildAt(0);
-                int required=Math.min(dp(138),(int)Math.ceil(label.getPaint().measureText(label.getText().toString()))+dp(12));
+                int required=Math.min(dp(138),(int)Math.ceil(label.getPaint().measureText((String)holder.getTag()))+dp(24));
                 int pixels=Math.min(width,Math.max(each,Math.max(dp(56),required)));
                 ViewGroup.LayoutParams params=holder.getLayoutParams();
                 if(params.width!=pixels){params.width=pixels;holder.setLayoutParams(params);}
@@ -1875,7 +1930,7 @@ public final class MainActivity extends Ui {
                 add(sheetBody,info,-1,44);
             }
             add(sheetBody,route(t.label(),via),-1,90);
-            add(sheetBody,text(t.state()+"   ·   "+t.cols+" × "+t.rows+"   ·   xterm-256color",14,t.color()),-1,34);
+            add(sheetBody,text(t.state()+"   ·   "+t.cols+" × "+t.rows+(t.termType==null?"":"   ·   "+t.termType),14,t.color()),-1,34);
             gap(sheetBody,8);
             if(t.remoteJump==null)persistenceChoice(find(id(t.host)));
         });

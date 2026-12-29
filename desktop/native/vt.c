@@ -19,6 +19,7 @@ size_t paw_vt_image_budget(void) {
 }
 
 #include "../../shared/terminal_cells.h"
+#include "../../shared/terminal_metadata.h"
 enum { MAX_REPLY=1024*1024 };
 
 #include "../../shared/multiple_cursors.h"
@@ -301,6 +302,14 @@ bool paw_vt_paste_event(PawVt *v, const uint8_t *name, size_t len) {
         .reader = {.read = no_paste_text},
     };
     return ghostty_terminal_paste(v->terminal, &paste, NULL) == GHOSTTY_SUCCESS;
+}
+
+size_t paw_vt_pwd(const PawVt *v, char *buf, size_t capacity) {
+    return capacity >= PICO_CWD_CAP ? pico_cwd(v->terminal, buf) : 0;
+}
+
+void paw_vt_clear_pwd(PawVt *v) {
+    ghostty_terminal_set(v->terminal, GHOSTTY_TERMINAL_OPT_PWD, NULL);
 }
 
 const uint8_t *paw_vt_title(const PawVt *v, size_t *len) {

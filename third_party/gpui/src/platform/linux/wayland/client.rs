@@ -230,6 +230,7 @@ pub(crate) struct WaylandClientState {
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, WaylandClientStatePtr>,
     cursor_style: Option<CursorStyle>,
+    drag_cursor_serial: Option<u32>,
     clipboard: Clipboard,
     data_offers: Vec<DataOffer<WlDataOffer>>,
     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
@@ -237,6 +238,31 @@ pub(crate) struct WaylandClientState {
     pending_activation: Option<PendingActivation>,
     event_loop: Option<EventLoop<'static, WaylandClientStatePtr>>,
     common: LinuxCommon,
+}
+
+impl WaylandClientState {
+    fn apply_cursor_style(&mut self) {
+        let (Some(window), Some(pointer), Some(style)) = (
+            &self.mouse_focused_window,
+            &self.wl_pointer,
+            self.cursor_style,
+        ) else {
+            return;
+        };
+        let serial = self.serial_tracker.get(SerialKind::MouseEnter);
+        if style == CursorStyle::None {
+            pointer.set_cursor(serial, None, 0, 0);
+        } else if let Some(device) = &self.cursor_shape_device {
+            device.set_shape(serial, style.to_shape());
+        } else {
+            self.cursor.set_icon(
+                pointer,
+                serial,
+                style.to_icon_names(),
+                window.primary_output_scale(),
+            );
+        }
+    }
 }
 
 pub struct DragState {
@@ -282,6 +308,50 @@ impl WaylandClientStatePtr {
 
     pub fn get_serial(&self, kind: SerialKind) -> u32 {
         self.0.upgrade().unwrap().borrow().serial_tracker.get(kind)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn show_drag_cursor(
+        &self,
+        origin: &WaylandWindowStatePtr,
+        image: &resvg::tiny_skia::Pixmap,
+        hotspot: Point<i32>,
+        scale: i32,
+    ) -> anyhow::Result<crate::Subscription> {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        anyhow::ensure!(
+            state.button_pressed == Some(MouseButton::Left)
+                && state
+                    .mouse_focused_window
+                    .as_ref()
+                    .is_some_and(|w| w.ptr_eq(origin)),
+            "drag cursor requires a left-button grab on the origin window"
+        );
+        let pointer = state
+            .wl_pointer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no Wayland pointer"))?;
+        let grab = state.serial_tracker.get(SerialKind::MousePress);
+        state.cursor.set_drag_image(
+            &state.globals,
+            pointer,
+            state.serial_tracker.get(SerialKind::MouseEnter),
+            image,
+            hotspot,
+            scale,
+        )?;
+        state.drag_cursor_serial = Some(grab);
+        let weak = self.0.clone();
+        Ok(crate::Subscription::new(move || {
+            if let Some(client) = weak.upgrade() {
+                let mut state = client.borrow_mut();
+                if state.drag_cursor_serial == Some(grab) {
+                    state.drag_cursor_serial = None;
+                    state.apply_cursor_style();
+                }
+            }
+        }))
     }
 
     pub fn set_pending_activation(&self, window: ObjectId) {
@@ -626,6 +696,7 @@ impl WaylandClient {
             loop_handle: handle.clone(),
             enter_token: None,
             cursor_style: None,
+            drag_cursor_serial: None,
             clipboard: Clipboard::new(conn.clone(), handle.clone()),
             data_offers: Vec::new(),
             primary_data_offer: None,
@@ -730,31 +801,12 @@ impl LinuxClient for WaylandClient {
 
     fn set_cursor_style(&self, style: CursorStyle) {
         let mut state = self.0.borrow_mut();
-
-        let need_update = state.cursor_style != Some(style);
-
-        if need_update {
-            let serial = state.serial_tracker.get(SerialKind::MouseEnter);
+        if state.cursor_style != Some(style) {
             state.cursor_style = Some(style);
-
-            if let CursorStyle::None = style {
-                let wl_pointer = state
-                    .wl_pointer
-                    .clone()
-                    .expect("window is focused by pointer");
-                wl_pointer.set_cursor(serial, None, 0, 0);
-            } else if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                cursor_shape_device.set_shape(serial, style.to_shape());
-            } else if let Some(focused_window) = &state.mouse_focused_window {
-                // cursor-shape-v1 isn't supported, set the cursor using a surface.
-                let wl_pointer = state
-                    .wl_pointer
-                    .clone()
-                    .expect("window is focused by pointer");
-                let scale = focused_window.primary_output_scale();
-                state
-                    .cursor
-                    .set_icon(&wl_pointer, serial, style.to_icon_names(), scale);
+            // Remember hit-test changes during a drag without replacing the
+            // preview when the pointer crosses the window's surface boundary.
+            if state.drag_cursor_serial.is_none() {
+                state.apply_cursor_style();
             }
         }
     }
@@ -1481,7 +1533,9 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 }
             }
             zwp_text_input_v3::Event::PreeditString { text, .. } => {
-                state.composing = true;
+                // IMEs can end composition with an empty preedit, including
+                // in the same batch as CommitString. Don't block the next caret.
+                state.composing = text.as_deref().is_some_and(|s| !s.is_empty());
                 state.ime_pre_edit = text;
             }
             zwp_text_input_v3::Event::Done { serial } => {
@@ -1539,7 +1593,7 @@ fn linux_button_to_gpui(button: u32) -> Option<MouseButton> {
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
-        wl_pointer: &wl_pointer::WlPointer,
+        _: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
@@ -1566,22 +1620,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     if state.enter_token.is_some() {
                         state.enter_token = None;
                     }
-                    if let Some(style) = state.cursor_style {
-                        if let CursorStyle::None = style {
-                            let wl_pointer = state
-                                .wl_pointer
-                                .clone()
-                                .expect("window is focused by pointer");
-                            wl_pointer.set_cursor(serial, None, 0, 0);
-                        } else if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                            cursor_shape_device.set_shape(serial, style.to_shape());
-                        } else {
-                            let scale = window.primary_output_scale();
-                            state
-                                .cursor
-                                .set_icon(wl_pointer, serial, style.to_icon_names(), scale);
-                        }
-                    }
+                    state.drag_cursor_serial = None;
+                    state.apply_cursor_style();
                     drop(state);
                     window.set_hovered(true);
                 }
@@ -1594,6 +1634,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         modifiers: state.modifiers,
                     });
                     state.mouse_focused_window = None;
+                    state.drag_cursor_serial = None;
                     state.mouse_location = None;
                     state.button_pressed = None;
 
@@ -1697,6 +1738,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     }
                     wl_pointer::ButtonState::Released => {
                         state.button_pressed = None;
+                        if button == MouseButton::Left && state.drag_cursor_serial.take().is_some() {
+                            state.apply_cursor_style();
+                        }
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseUp(MouseUpEvent {

@@ -24,6 +24,7 @@ pub enum Layer {
     TabMenu,
     Hosts,
     Host,
+    Gateways,
     Appearance,
     SafeArea,
     Delete(String),
@@ -71,6 +72,7 @@ enum Op {
     Install,
     Persist,
     Jump,
+    SetJump(Option<String>),
     Clear,
     Save(bool),
     Font(f32),
@@ -125,6 +127,7 @@ impl Item {
 impl Desktop {
     pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.overlay = Layer::None;
+        self.menu_keyboard = None;
         self.picker = None;
         self.message.clear();
         self.editor = None;
@@ -139,12 +142,19 @@ impl Desktop {
     }
     pub(super) fn popup(&mut self, layer: Layer, w: &mut Window, cx: &mut Context<Self>) {
         self.selected = 0;
+        self.menu_keyboard = None;
         self.message.clear();
         self.filter.clear();
         self.keys.reset();
         self.prefix = false;
+        let keep_editor = matches!(
+            (&self.overlay, &layer),
+            (Layer::Host, Layer::Gateways) | (Layer::Gateways, Layer::Host)
+        );
         self.overlay = layer;
-        self.editor = None;
+        if !keep_editor {
+            self.editor = None;
+        }
         self.picker = (self.overlay == Layer::NewTab).then(|| self.new_tab_picker(w, cx));
         if self.picker.is_none() {
             self.focus.focus(w);
@@ -156,6 +166,7 @@ impl Desktop {
         matches!(
             self.overlay,
             Layer::Tabs
+                | Layer::Gateways
                 | Layer::Hosts
                 | Layer::Servers(_)
                 | Layer::Hints
@@ -170,14 +181,23 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let first = self.menu_keyboard.is_none();
         if self.picker.is_some() {
-            return self.picker_key(k, w, cx);
+            let handled = self.picker_key(k, w, cx);
+            if self.picker.is_some() {
+                self.menu_keyboard = Some(w.mouse_position());
+                cx.notify();
+            }
+            return handled;
         }
+        self.menu_keyboard = Some(w.mouse_position());
         if k.key == "escape" {
             self.perform(Op::Back, w, cx);
             return true;
         }
-        if let Some(e) = &self.editor {
+        if self.overlay == Layer::Host
+            && let Some(e) = &self.editor
+        {
             if k.key == "tab" {
                 let n = e.fields.len();
                 let i = e
@@ -210,8 +230,14 @@ impl Desktop {
             }
         }
         match k.key.as_str() {
-            "down" | "tab" => self.selected = (self.selected + 1) % n,
-            "up" => self.selected = (self.selected + n - 1) % n,
+            "down" | "tab" => self.selected = if first { 0 } else { (self.selected + 1) % n },
+            "up" => {
+                self.selected = if first {
+                    n - 1
+                } else {
+                    (self.selected + n - 1) % n
+                }
+            }
             "right" | "left" if self.overlay == Layer::Sessions => {
                 if let Some(Op::Expand(key)) =
                     rows.get(self.selected).and_then(|r| r.extra.as_ref())

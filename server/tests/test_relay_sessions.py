@@ -115,7 +115,7 @@ class RelayTests(unittest.TestCase):
         self.p.wait(timeout=4)
 
     def test_host_isolation(self):
-        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.10\n')
+        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.12\n')
         help_text=self.command('--help')
         self.assertEqual(help_text.returncode,0)
         for token in (b'list',b'--json',b'stop --all',b'resume',b'jump ID HOST PORT USER'):
@@ -486,7 +486,11 @@ os.write(1,b'\\r\\nSTREAM-FINISHED\\r\\n')
         # authenticates a real account, invokes a remote shell, or logs secrets.
         password=secrets.token_hex(18)
         attempts=[]
+        connections=[]
+        paths=[]
         class Auth(asyncssh.SSHServer):
+            def connection_made(self, conn):
+                connections.append(conn)
             def begin_auth(self,username):
                 return True
             def password_auth_supported(self):
@@ -496,6 +500,9 @@ os.write(1,b'\\r\\nSTREAM-FINISHED\\r\\n')
                 attempts.append(ok)
                 return ok
         async def client(proc):
+            import shlex
+            paths.append(shlex.split(proc.command)[-1])
+            proc.stdout.write('\x1b]7;file://localhost/tmp/test%20%27%24HOME%23%25\x07')
             proc.stdout.write('REAL-SSH-READY\r\n')
             await proc.stdin.readline()
             proc.exit(0)
@@ -538,7 +545,21 @@ os.write(1,b'\\r\\nSTREAM-FINISHED\\r\\n')
                             snapshot=other.until(b'REAL-SSH-READY')
                             self.assertNotIn(password.encode(),snapshot)
                             self.assertEqual(self.metadata()[sid]['clients'],2)
+                            sibling = Terminal(self.env,'a'*32,op='split',args=(sid,))
+                            self.addCleanup(sibling.detach)
+                            sibling.until(b'REAL-SSH-READY')
+                            self.assertEqual(paths, ['', "/tmp/test '$HOME#%"])
+                            self.assertEqual(attempts, [True])
                             self.assertEqual(self.command('end',sid).returncode,0)
+                            again=Terminal(self.env,'b'*32,op='split',args=('a'*32,))
+                            try:
+                                again.until(b'REAL-SSH-READY')
+                                self.assertEqual(paths[-1],"/tmp/test '$HOME#%")
+                                self.assertEqual(attempts,[True])
+                                self.assertEqual(self.command('end','b'*32).returncode,0)
+                                self.assertEqual(self.command('end','a'*32).returncode,0)
+                            finally:
+                                again.detach()
                             self.assertEqual(other.p.wait(timeout=4),0)
                             self.assertEqual(term.p.wait(timeout=4),0)
                         finally:
@@ -554,6 +575,8 @@ os.write(1,b'\\r\\nSTREAM-FINISHED\\r\\n')
                     self.assertNotIn(password.encode(),path.read_bytes())
         finally:
             async def shutdown():
+                # A detached OpenSSH master otherwise keeps its idle timer alive.
+                for conn in connections: conn.close()
                 server.close()
                 await server.wait_closed()
             asyncio.run_coroutine_threadsafe(shutdown(),loop).result(timeout=3)
@@ -595,7 +618,7 @@ os.write(1,b'\\r\\nSTREAM-FINISHED\\r\\n')
         ssh = self.base/'ssh'
         ssh.write_text('''#!/usr/bin/env python3
 import os, sys, tty
-assert sys.argv[-2:] == ['--','image.invalid']
+assert sys.argv[-3:-1] == ['--','image.invalid'] and sys.argv[-1].startswith('exec sh -c ')
 tty.setraw(0)
 os.write(1, b'IMAGE-READY\\r\\n')
 i = 0
@@ -753,6 +776,51 @@ while os.read(0,1):
             self.assertEqual(bytes(after),packets[-1]+b'NEXT\r\n',
                              'base64 tail sent after the snapshot without its APC prefix')
 
+    @unittest.skipUnless(shutil.which("tic") and shutil.which("infocmp"), "requires ncurses tools")
+    def test_terminfo_jump_installs_at_destination_only(self):
+        # Run just the fixed jump command in a separate simulated home.
+        target = self.base / "remote home"
+        target.mkdir()
+        ssh = self.base / "ssh"
+        ssh.write_text("""#!/bin/sh
+for last do :; done
+export HOME="$HOME/remote home"
+exec /bin/sh -c "$last"
+""")
+        ssh.chmod(0o700)
+        shell = self.base / 'shell'
+        shell.write_text('#!/bin/sh\nprintf "LOGIN=%s FINISHED\\n" "$TERM"\nread -r line\n')
+        self.env['PATH'] = str(self.base) + ':' + self.env['PATH']
+        self.start()
+        args = ('test.invalid', '22', 'user')
+        for i in range(2):
+            term = Terminal(self.env, session=str(i)*32, op='jump', args=args)
+            try:
+                term.until(b'LOGIN=xterm-pico FINISHED')
+                self.assertFalse((self.base / '.terminfo').exists())
+                entry, = (target / '.terminfo').glob('*/xterm-pico')
+                stat_now = entry.stat()
+                if i:
+                    self.assertEqual((stat_now.st_ino, stat_now.st_mtime_ns), original)
+                else:
+                    original = (stat_now.st_ino, stat_now.st_mtime_ns)
+                term.send(b'exit')
+            finally:
+                term.detach()
+
+    def test_terminfo_unavailable_keeps_a_usable_shell(self):
+        blocked = self.base / '.terminfo'
+        blocked.write_bytes(b'user data')
+        self.start()
+        term = Terminal(self.env)
+        try:
+            term.until(b'READY> ')
+            term.send(b'echo ACTIVE-$TERM')
+            term.until(b'ACTIVE-xterm-256color')
+            self.assertEqual(blocked.read_bytes(), b'user data')
+        finally:
+            term.detach()
+
     def test_jump_persistent_ssh(self):
         # The fake gateway client reports argv and terminal state; it makes no network connection.
         ssh = self.base/'ssh'
@@ -763,7 +831,8 @@ assert os.environ['SSH_ASKPASS_REQUIRE']=='never'
 assert os.environ['TERM_PROGRAM']=='pico'
 assert 'TERM_PROGRAM_VERSION' not in os.environ
 assert all(os.isatty(i) for i in (0,1,2))
-print('ARGV='+'|'.join(sys.argv[1:]),flush=True)
+assert sys.argv[-1].startswith('exec sh -c ') and 'xterm-pico' in sys.argv[-1]
+print('ARGV='+'|'.join(sys.argv[1:-1]),flush=True)
 def size(*args):
     cols, rows=os.get_terminal_size()
     print('GEOMETRY',rows,cols,flush=True)
@@ -790,7 +859,7 @@ while input()!='exit':
             self.assertTrue(out.startswith(b'\x1b]777;PawSSH;size;80;24;1\x07'))
             self.assertIn(b'ARGV=-tt|-oStrictHostKeyChecking=ask|-oForwardAgent=no|'
                           b'-oClearAllForwardings=yes|-oServerAliveInterval=30|-oSendEnv=TERM_PROGRAM|-p|2222|-l|'
-                          b'foo_bar-1.test|--|2001:db8::5',out)
+                          b'foo_bar-1.test|-S|',out)
             self.assertIn(b'GEOMETRY 24 80',out)
             pid=self.sessions()[SESSION[:8]][0]
             info=self.metadata()[SESSION]
@@ -1268,7 +1337,8 @@ input()
             self.assertEqual(one.p.wait(timeout=2),0)
             two.send(b'echo other-$$-$TERM-$SSH_TTY')
             result=two.until(b'READY> ')
-            self.assertIn(b'xterm-256color-/dev/pts/',result)
+            expected = self.base/'.terminfo/x/xterm-pico'
+            self.assertIn(b'xterm-pico-/dev/pts/' if expected.exists() else b'xterm-256color-/dev/pts/',result)
             self.assertNotIn(b'scoped-',result)
             self.assertNotIn(b'other-',out)
             two.send(b'exit')

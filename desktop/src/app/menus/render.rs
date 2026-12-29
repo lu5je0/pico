@@ -17,6 +17,7 @@ impl Desktop {
         let (title, x, size) = match &self.overlay {
             Layer::Settings => ("pico", 5., 272.),
             Layer::Hosts => ("服务器", 5., 366.),
+            Layer::Gateways => ("选择跳板机", 5., 415.),
             Layer::Servers(x) => ("连接服务器", *x as f32 - 20., 382.),
             Layer::Host => ("服务器配置", 5., 415.),
             Layer::Sessions => ("恢复会话", 5., 456.),
@@ -96,6 +97,7 @@ impl Desktop {
             Layer::Hosts
                 | Layer::Sessions
                 | Layer::Host
+                | Layer::Gateways
                 | Layer::Appearance
                 | Layer::SafeArea
                 | Layer::Install(_)
@@ -111,7 +113,9 @@ impl Desktop {
                 .justify_center()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x4a4b49)))
+                .when(self.menu_keyboard.is_none(), |d| {
+                    d.hover(|s| s.bg(rgb(0x4a4b49)))
+                })
                 .child(icon(name, 15., 0xd1d1ce))
                 .on_click(cx.listener(move |s, _, w, cx| s.perform(op.clone(), w, cx)))
         };
@@ -175,7 +179,9 @@ impl Desktop {
                 )
             }
         }
-        if let Some(editor) = &self.editor {
+        if self.overlay == Layer::Host
+            && let Some(editor) = &self.editor
+        {
             for (i, field) in editor.fields.iter().enumerate() {
                 menu = menu.child(
                     div()
@@ -215,7 +221,9 @@ impl Desktop {
                         .justify_center()
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .hover(|d| d.bg(rgb(0x515250)))
+                        .when(self.menu_keyboard.is_none(), |d| {
+                            d.hover(|d| d.bg(rgb(0x515250)))
+                        })
                         .child(label)
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.selected = idx;
@@ -228,7 +236,9 @@ impl Desktop {
                         .items_center()
                         .flex_shrink_0()
                         .rounded(px(6.))
-                        .when(idx == self.selected, |d| d.bg(rgb(0x3c3e3d)))
+                        .when(self.menu_keyboard.is_some() && idx == self.selected, |d| {
+                            d.bg(rgb(0x3c3e3d))
+                        })
                         .px(px(10.))
                         .h(px(35.))
                         .child(icon(r.icon, 15., 0xb8bcb8))
@@ -276,13 +286,18 @@ impl Desktop {
                     .child(title.flex_1().min_w_0().truncate())
                     .child(caption.max_w(px(size * 0.51)))
             };
-            let selected = idx == self.selected && self.editor.is_none() && !alert;
+            let selected = self.menu_keyboard.is_some()
+                && idx == self.selected
+                && self.overlay != Layer::Host
+                && !alert;
             let mut strip = div()
                 .when(session, |d| {
                     d.rounded(px(6.))
                         .pr(px(4.))
                         .when(selected, |d| d.bg(rgb(0x393b3a)))
-                        .hover(|d| d.bg(rgb(0x464846)))
+                        .when(self.menu_keyboard.is_none(), |d| {
+                            d.hover(|d| d.bg(rgb(0x464846)))
+                        })
                 })
                 .flex()
                 .items_center()
@@ -301,7 +316,9 @@ impl Desktop {
                         .px(px(10.))
                         .cursor_pointer()
                         .when(selected && !session, |d| d.bg(rgb(0x3c3e3d)))
-                        .when(!session, |d| d.hover(|d| d.bg(rgb(0x4b4c4a))))
+                        .when(!session && self.menu_keyboard.is_none(), |d| {
+                            d.hover(|d| d.bg(rgb(0x4b4c4a)))
+                        })
                         .when(session, |d| d.pr(px(4.)))
                         .on_click(cx.listener(move |s, _, w, cx| s.perform(op.clone(), w, cx)))
                         .when(nested, |d| d.pl(px(30.)))
@@ -351,7 +368,9 @@ impl Desktop {
                         .justify_center()
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .hover(|d| d.bg(rgb(if stop { 0x70443d } else { 0x575a56 })))
+                        .when(self.menu_keyboard.is_none(), |d| {
+                            d.hover(|d| d.bg(rgb(if stop { 0x70443d } else { 0x575a56 })))
+                        })
                         .child(icon(name, 15., 0xbebfba))
                         .on_click(cx.listener(move |s, _, w, cx| s.perform(extra.clone(), w, cx))),
                 );

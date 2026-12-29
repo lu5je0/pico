@@ -23,7 +23,7 @@ final class RelayInstaller {
         this.arch=arch;
     }
 
-    private byte[] asset(String path) throws IOException {
+    static byte[] asset(Context context,String path) throws IOException {
         try(InputStream in=context.getAssets().open("relay/"+path);
             ByteArrayOutputStream out=new ByteArrayOutputStream()){
             byte[] block=new byte[32768];
@@ -32,7 +32,7 @@ final class RelayInstaller {
         }
     }
     private String script(String name) throws IOException {
-        return new String(asset(name), StandardCharsets.UTF_8);
+        return new String(asset(context,name), StandardCharsets.UTF_8);
     }
     private static String hex(byte[] content) throws Exception {
         StringBuilder result=new StringBuilder();
@@ -60,7 +60,7 @@ final class RelayInstaller {
         synchronized(probes){
             byte[] text=probes.get(arch);
             if(text==null){
-                String digest=hex(asset("pico-server-"+arch));
+                String digest=hex(asset(context,"pico-server-"+arch));
                 text=script("probe.sh").replace("__RELAY_SHA256__",digest).getBytes(StandardCharsets.UTF_8);
                 probes.put(arch,text);
             }
@@ -83,8 +83,8 @@ final class RelayInstaller {
     }
     boolean install(Ssh.Remote channel) throws Exception {
         String install=script("install.sh")
-                .replace("__RELAY_PROGRAM_B64__",Base64.encodeToString(asset("pico-server-"+arch),Base64.NO_WRAP))
-                .replace("__RELAY_UNIT_B64__",Base64.encodeToString(asset("pico-server.service"),Base64.NO_WRAP));
+                .replace("__RELAY_PROGRAM_B64__",Base64.encodeToString(asset(context,"pico-server-"+arch),Base64.NO_WRAP))
+                .replace("__RELAY_UNIT_B64__",Base64.encodeToString(asset(context,"pico-server.service"),Base64.NO_WRAP));
         String result=channel.exec("sh -s",install.getBytes(StandardCharsets.UTF_8));
         if(result.equals("RELAY_PENDING"))return false;
         if(!result.equals("RELAY_READY"))throw new IOException("用户服务未启动");

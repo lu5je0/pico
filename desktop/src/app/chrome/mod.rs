@@ -19,6 +19,8 @@ pub enum Drag {
         pos: f32,
         #[cfg(target_os = "macos")]
         preview: Option<mac::TabPreview>,
+        #[cfg(target_os = "linux")]
+        preview: Option<Subscription>,
         start: usize,
         width: f32,
     },
@@ -34,7 +36,9 @@ impl Desktop {
     fn drag_layer(&self, w: &Window, cx: &mut Context<Self>) -> Div {
         let pos = w.mouse_position();
         let sz = w.viewport_size();
-        let detached = !cfg!(target_os = "macos") && !self.rail.inside(pos);
+        // X11 uses a layer inside the source window. On Wayland the seat
+        // owns the preview so the window's clip cannot pin it to the edge.
+        let detached = !cfg!(target_os = "macos") && !sizing::wayland() && !self.rail.inside(pos);
         div()
             .absolute()
             .inset_0()
@@ -68,7 +72,7 @@ impl Desktop {
     fn finish_drag(&mut self, e: &MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.take() else { return };
         if let Drag::Tab { key, .. } = drag {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             drop(drag);
             self.motion.hover = None;
             if !self.rail.inside(e.position) {
@@ -79,7 +83,11 @@ impl Desktop {
         cx.notify();
     }
 
-    fn move_drag(&mut self, e: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn pointer_motion(&mut self, e: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_keyboard.is_some_and(|at| at != e.position) {
+            self.menu_keyboard = None;
+            cx.notify();
+        }
         if self.drag.is_none() {
             return;
         }
@@ -91,7 +99,7 @@ impl Desktop {
         cx.stop_propagation();
         match &mut self.drag {
             Some(Drag::Tab {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 preview,
                 key,
                 pos,
@@ -105,6 +113,22 @@ impl Desktop {
                     return;
                 }
                 if !self.rail.inside(e.position) {
+                    #[cfg(target_os = "linux")]
+                    if sizing::wayland() {
+                        if preview.is_some() {
+                            return;
+                        }
+                        let title = self.tabs[self.tab].active.read(cx).title();
+                        match tabs::drag_cursor(_w, cx, &title) {
+                            Ok(cursor) => *preview = Some(cursor),
+                            Err(error) => {
+                                eprintln!("无法显示标签拖动预览 · {error:#}");
+                                self.drag = None;
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
                     #[cfg(target_os = "macos")]
                     preview
                         .get_or_insert_with(|| {
@@ -114,7 +138,7 @@ impl Desktop {
                     cx.notify();
                     return;
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 preview.take();
                 let new = (*start as i32
                     + ((f32::from(e.position.x) - *pos) / *width).round() as i32)
@@ -290,13 +314,18 @@ impl Render for Desktop {
             // any terminal or resize handle can consume the release.
             .child({
                 let dragging = self.drag.is_some();
-                let motion = cx.listener(Self::move_drag);
+                let keyboard = self.menu_keyboard;
+                let motion = cx.listener(Self::pointer_motion);
                 let release = cx.listener(Self::finish_drag);
                 canvas(
                     |_, _, _| (),
                     move |_, _, w, _| {
                         w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
-                            if phase == DispatchPhase::Capture && (dragging || e.dragging()) {
+                            if phase == DispatchPhase::Capture
+                                && (dragging
+                                    || e.dragging()
+                                    || keyboard.is_some_and(|at| at != e.position))
+                            {
                                 motion(e, w, cx);
                             }
                         });

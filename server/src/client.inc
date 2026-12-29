@@ -43,11 +43,16 @@ static int proxy(int sock) {
     }
 }
 
+static int client_with_parent(char op,const char *id,const struct destination *to,const char *parent);
 static int client(char op,const char *id,const struct destination *to) {
+    return client_with_parent(op,id,to,NULL);
+}
+
+static int client_with_parent(char op,const char *id,const struct destination *to,const char *parent) {
     // The installer locks the same directory while checking for an idle
     // daemon. Release the shared lock on acknowledgement, before PTY I/O.
     int guard=-1;
-    if (op=='A' || op=='J') {
+    if (op=='A' || op=='J' || op=='B') {
         const char *home=getenv("HOME");
         char path[PATH_MAX];
         if (home && *home=='/' && snprintf(path,sizeof(path),"%s/.local/bin",home)<(int)sizeof(path)) {
@@ -61,7 +66,7 @@ static int client(char op,const char *id,const struct destination *to) {
     size_t len=1;
     if (id) { size_t size=strlen(id); memcpy(command+1,id,size); len+=size; }
     struct termios cooked,raw;
-    bool terminal=op=='A' || op=='R' || op=='J', listing=op=='I' || op=='Q';
+    bool terminal=op=='A' || op=='R' || op=='J' || op=='B', listing=op=='I' || op=='Q';
     if (terminal) {
         on(SIGINT,stop); on(SIGTERM,stop); on(SIGHUP,stop); on(SIGWINCH,winch);
         if (tcgetattr(0,&cooked) || !get_size(command+len)) return 1;
@@ -70,6 +75,7 @@ static int client(char op,const char *id,const struct destination *to) {
         len+=sizeof(struct winsize);
     }
     if (op=='J') { memcpy(command+len,to,sizeof(*to)); len+=sizeof(*to); }
+    if (op=='B') { memcpy(command+len,parent,IDLEN); len+=IDLEN; }
     // One capability check before opting in. A new binary may still be
     // talking to a 1.3.0 daemon while an in-place upgrade is pending.
     const char *preview=getenv("PAWSSH_VIEWPORT");

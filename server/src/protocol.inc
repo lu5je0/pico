@@ -1,6 +1,7 @@
 /* The remote Linux SOCK_SEQPACKET frames consist of a command
  * byte, a 32-byte lowercase hex session id for A/R/E/J, and native winsize for A/R/J/W.
  * R resumes an existing session only. A creates a session if absent.
+ * B appends the ID of a live source. Only the daemon supplies its route and working directory.
  * J appends a fixed-size destination and only creates new SSH sessions.
  * Y probes resize notifications, M input modes, F control-frame boundaries.
  * A/R/J accept an optional trailing byte 1
@@ -141,19 +142,19 @@ static void request(int p,const char *buf,ssize_t n) {
     } else if (!end && (!resume || (size_t)n!=header)) { reply(p,'E'); return; }
     if (!valid_prefix(buf+1,IDLEN)) { reply(p,'E'); return; }
 #else
-    bool end=buf[0]=='E',resume=buf[0]=='R',jump=buf[0]=='J';
+    bool end=buf[0]=='E',resume=buf[0]=='R',jump=buf[0]=='J',split=buf[0]=='B';
     struct destination to;
-    size_t expected=1+IDLEN+(end ? 0 : sizeof(struct winsize))+(jump ? sizeof(to) : 0);
+    size_t expected=1+IDLEN+(end ? 0 : sizeof(struct winsize))+(jump ? sizeof(to) : split ? IDLEN : 0);
     // The client requests this extension only after the G capability probe.
     peers[p].group_resize=!end && (size_t)n>expected && (buf[expected]==5 || buf[expected]==6);
     int kind=(size_t)n>expected ? buf[expected]-(peers[p].group_resize?4:0) : 0;
     size_t origin=0;
-    if ((buf[0]=='A' || jump) && (size_t)n>expected+1 && kind==2) {
+    if ((buf[0]=='A' || jump || split) && (size_t)n>expected+1 && kind==2) {
         origin=(size_t)n-expected-1;
         if (!valid_origin(buf+expected+1,origin)) { reply(p,'E'); return; }
     }
     bool notify=origin || (!end && (size_t)n==expected+1 && kind==1);
-    if ((!end && !resume && !jump && buf[0]!='A') || (size_t)n!=expected+notify+origin ||
+    if ((!end && !resume && !jump && !split && buf[0]!='A') || (size_t)n!=expected+notify+origin ||
         !valid_prefix(buf+1,IDLEN)) { reply(p,'E'); return; }
 #endif
     struct winsize ws={0};
@@ -172,6 +173,19 @@ static void request(int p,const char *buf,ssize_t n) {
         if (!sessions[i].pid) free_slot=i;
         else if (!memcmp(sessions[i].id,buf+1,IDLEN)) match=i;
     }
+#ifndef PICO_LOCAL
+    struct session *parent=NULL;
+    if (split) {
+        const char *source=buf+1+IDLEN+sizeof(ws);
+        if (match>=0 || !valid_prefix(source,IDLEN)) { reply(p,'E'); return; }
+        for (int i=0;i<SLOTS;i++) {
+            struct session *s=&sessions[i];
+            if (active(s) && !s->exited && !memcmp(s->id,source,IDLEN)) { parent=s; break; }
+        }
+        if (!parent) { reply(p,'N'); return; }
+        if (parent->to.host[0]) { to=parent->to; jump=true; }
+    }
+#endif
     if (end) {
 #ifndef PICO_LOCAL
         forget(lookup_ticket(buf+1));
@@ -210,7 +224,7 @@ static void request(int p,const char *buf,ssize_t n) {
 #ifdef PICO_LOCAL
         if (!start_session(&sessions[match],buf+1,&ws,cwd)) { reply(p,'E'); return; }
 #else
-        if (!start_session(&sessions[match],buf+1,&ws,jump?&to:NULL)) { reply(p,'E'); return; }
+        if (!start_session(&sessions[match],buf+1,&ws,jump?&to:NULL,parent)) { reply(p,'E'); return; }
         // Only a newly created PTY has an origin. Resume never changes it.
         if (origin) memcpy(sessions[match].origin,buf+expected+1,origin);
         sessions[match].origin[origin]=0;

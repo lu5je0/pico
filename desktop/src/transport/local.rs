@@ -175,6 +175,7 @@ fn start() -> Result<UnixStream> {
     super::control::local_env(&mut cmd)?;
     cmd.args(["--local-server", "serve"])
         .env("SHELL", super::linux::login_shell())
+        .env("TERM", super::linux::local_term())
         .env("TERM_PROGRAM", "pico")
         .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
         .env_remove("LINES")

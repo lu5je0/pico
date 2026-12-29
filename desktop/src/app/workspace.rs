@@ -48,6 +48,13 @@ impl Desktop {
                     }
                     return;
                 }
+                // Animated titles must not run the session bookmark code.
+                Notice::TitleChanged => {
+                    if &s.tabs[index].active == p {
+                        cx.notify();
+                    }
+                    return;
+                }
                 Notice::ImeChanged => {
                     if s.overlay == Layer::None && p.read(cx).focus_handle(cx).is_focused(w) {
                         s.sync_ime(w, cx);
@@ -269,8 +276,36 @@ impl Desktop {
         }
         self.switch(self.tab.min(self.tabs.len() - 1), w, cx)
     }
+    pub(super) fn ssh_split_view(
+        &mut self,
+        source: &View,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<View>> {
+        let Some((link, cwd)) = source.read(cx).ssh_split()? else {
+            return Ok(None);
+        };
+        let label = link.label.clone();
+        Ok(Some(self.create(
+            Target::Mux { link, cwd },
+            None,
+            label,
+            w,
+            cx,
+        )))
+    }
+
     pub(super) fn split(&mut self, axis: bool, w: &mut Window, cx: &mut Context<Self>) {
         let v = self.active();
+        match self.ssh_split_view(&v, w, cx) {
+            Ok(Some(view)) => return self.insert(view, axis, w, cx),
+            Err(e) => {
+                self.popup(Layer::TabMenu, w, cx);
+                self.message = e.to_string();
+                return;
+            }
+            Ok(None) => {}
+        }
         if let Some(p) = v
             .read(cx)
             .profile

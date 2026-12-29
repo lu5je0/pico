@@ -553,6 +553,15 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn request_decorations(&self, _decorations: WindowDecorations) {}
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn start_window_move(&self) {}
+    #[cfg(target_os = "linux")]
+    fn show_drag_cursor(
+        &self,
+        _image: &resvg::tiny_skia::Pixmap,
+        _hotspot: Point<i32>,
+        _scale: i32,
+    ) -> Result<crate::Subscription> {
+        anyhow::bail!("native drag cursors require Wayland")
+    }
     fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn window_decorations(&self) -> Decorations {
         Decorations::Server

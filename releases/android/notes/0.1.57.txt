@@ -1,0 +1,1 @@
+支持动态标签标题。SSH 分屏共享登录连接并继承当前远端目录，持久化分屏需升级 pico-server 至 1.3.12。SSH 登录自动准备 xterm-pico，失败时继续使用 xterm-256color。

@@ -20,6 +20,25 @@ else
 fi
 cd "$root"
 mkdir -p "$out" "$ZIG_LOCAL_CACHE_DIR"
+# Share the exact post-authentication probe with desktop and Android.
+# Quote the entire fixed command for the destination login shell at build time.
+header=$(mktemp "$ZIG_LOCAL_CACHE_DIR/terminfo.XXXXXXXX")
+trap 'rm -f -- "$header"; if $check; then rm -rf -- "$out"; fi' EXIT
+python3 - "$assets/terminfo.sh" >"$header" <<'PYTERM'
+import json, shlex, sys
+from pathlib import Path
+script = Path(sys.argv[1]).read_text()
+shell = Path(sys.argv[1]).with_name("login.sh").read_text()
+login = """TERM=$(
+%s
+)
+case "$TERM" in xterm-pico) ;; *) TERM=xterm-256color ;; esac
+export TERM
+""" % script + shell
+print("#define PICO_SHELL_LOGIN", json.dumps(shell))
+print("#define PICO_TERMINFO_SCRIPT", json.dumps(script))
+print("#define PICO_TERMINFO_LOGIN", json.dumps("exec sh -c " + shlex.quote(login) + " pico "))
+PYTERM
 for arch in x86_64 aarch64; do
     binary="$out/pico-server-$arch"
     vt="third_party/ghostty/linux-$arch/libghostty-vt.a"
@@ -29,7 +48,7 @@ for arch in x86_64 aarch64; do
     fi
     "$ZIG" cc -target "$arch-linux-musl" -static -std=c11 -Oz -s -Wall -Wextra -Werror \
         -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,noexecstack \
-        -DGHOSTTY_STATIC -I third_party/ghostty/include server/src/pico-server.c "$vt" -lc -o "$binary"
+        -DGHOSTTY_STATIC -include "$header" -I third_party/ghostty/include server/src/pico-server.c "$vt" -lc -o "$binary"
     file "$binary"
     if readelf -ld "$binary" | grep -Eq 'NEEDED|INTERP'; then
         echo "服务端不能依赖动态加载器" >&2

@@ -37,6 +37,7 @@ val terminal = shellLibrary("buildPicoVt", "picovt", "tools/build-native.sh",
     "android/native/build-jni.sh", "$cpp/relay.c", "$cpp/graphics.inc", "$cpp/clipboard.inc",
     "shared/clipboard.h", "shared/multiple_cursors.h", "third_party/ghostty/include",
     "shared/kitty_image.h", "shared/image_pixels.h", "shared/terminal_cells.h",
+    "shared/terminal_metadata.h",
     *abis.map { "third_party/ghostty/$it/libghostty-vt.a" }.toTypedArray())
 val ime = shellLibrary("buildPicoIme", "picoime", "tools/build-rime-jni.sh",
     "android/native/build-jni.sh", "$cpp/rime_bridge.c", "android/native/rime/include")

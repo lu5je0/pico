@@ -18,6 +18,10 @@ impl Desktop {
         }
         let tab = &self.tabs[index];
         match &request.action {
+            Action::SshSession(link) => {
+                source.update(cx, |pane, _| pane.register_ssh(link.clone(), reply.clone()));
+                reply.reply(&json!({"ok": true}));
+            }
             Action::List => {
                 let panes = tab
                     .root
@@ -66,7 +70,17 @@ impl Desktop {
                 } else {
                     Relay::Off
                 };
-                let view = self.create_local(Some(open.cwd.clone()), relay, launch, w, cx);
+                let inherited = if open.inherit_ssh {
+                    match self.ssh_split_view(source, w, cx) {
+                        Ok(view) => view,
+                        Err(e) => return reply.error(&e.to_string()),
+                    }
+                } else {
+                    None
+                };
+                let view = inherited.unwrap_or_else(|| {
+                    self.create_local(Some(open.cwd.clone()), relay, launch, w, cx)
+                });
                 let id = view.entity_id().as_u64();
                 if let Some(split) = open.split {
                     self.tabs[index].root.split_at(

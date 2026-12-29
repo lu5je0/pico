@@ -13,6 +13,7 @@ enum {
 };
 
 #include "../../../../shared/terminal_cells.h"
+#include "../../../../shared/terminal_metadata.h"
 #include "../../../../shared/multiple_cursors.h"
 
 typedef struct Vt {
@@ -26,7 +27,7 @@ typedef struct Vt {
     GhosttySizeReportSize size;
     jint *frame;
     size_t frame_capacity;
-    bool redraw;
+    bool redraw, title_changed;
     uint8_t *reply;
     size_t reply_len, reply_capacity;
     pthread_mutex_t lock;
@@ -111,6 +112,35 @@ static GhosttyColorRgb rgb(uint32_t color) {
 
 #include "graphics.inc"
 
+static void title_changed(GhosttyTerminal terminal, void *ctx) {
+    (void)terminal;
+    ((Vt *)ctx)->title_changed = true;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_pico_android_Vt_metadata(
+        JNIEnv *env, jclass cls, jlong id, jboolean pwd) {
+    (void)cls;
+    Vt *v = acquire(id);
+    if (!v) return NULL;
+    jbyteArray result = NULL;
+    if (pwd || v->title_changed) {
+        char path[PICO_CWD_CAP];
+        GhosttyString data = {0};
+        if (pwd) {
+            data.len = pico_cwd(v->terminal, path);
+            data.ptr = (const uint8_t *)path;
+        } else {
+            v->title_changed = false;
+            ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_TITLE, &data);
+        }
+        jsize n = (jsize)(data.len > sizeof(path) ? sizeof(path) : data.len);
+        result = (*env)->NewByteArray(env, n);
+        if (result && n) (*env)->SetByteArrayRegion(env, result, 0, n, (const jbyte *)data.ptr);
+    }
+    release(v);
+    return result;
+}
+
 static bool configure(Vt *v) {
     // kitty/gruvbox_dark.conf. Preserve Ghostty's xterm palette above index 15.
     static const uint32_t theme[16] = {
@@ -129,6 +159,8 @@ static bool configure(Vt *v) {
     ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES, (const void *)report_device);
     return ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_USERDATA, v) == GHOSTTY_SUCCESS &&
            pico_install_clipboard(t) &&
+           ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, (const void *)title_changed) == GHOSTTY_SUCCESS &&
+           ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_RESET, (const void *)title_changed) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)write_pty) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_SIZE, (const void *)report_size) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, (const void *)report_dark) == GHOSTTY_SUCCESS &&
@@ -194,7 +226,11 @@ JNIEXPORT jbyteArray JNICALL Java_io_pico_android_Vt_feed(
     if (!v) return NULL;
     jsize length = input ? (*env)->GetArrayLength(env, input) : 0;
     AndroidClipboard context = {.env = env, .view = view};
-    const PicoClipboard clipboard = {&context, android_clip_read, android_clip_write};
+    const PicoClipboard clipboard = {
+        .context = &context,
+        .read = android_clip_read,
+        .write = android_clip_write,
+    };
     v->clipboard = view ? &clipboard : NULL;
     jbyte buf[8192];
     for (jsize pos = 0; pos < length;) {

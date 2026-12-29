@@ -65,6 +65,7 @@ fn parse(args: &[String], base: &Path) -> Result<Action> {
         None
     };
     let (mut cwd, mut keep_focus, mut wait) = (base.to_owned(), false, false);
+    let mut explicit_cwd = false;
     let mut argv = Vec::new();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -78,6 +79,7 @@ fn parse(args: &[String], base: &Path) -> Result<Action> {
                     .next()
                     .filter(|d| !d.is_empty())
                     .context("--cwd 缺少目录")?;
+                explicit_cwd = true;
                 cwd = base.join(dir);
             }
             "--keep-focus" if split.is_some() => keep_focus = true,
@@ -96,6 +98,7 @@ fn parse(args: &[String], base: &Path) -> Result<Action> {
     }
     ensure!(!wait || !argv.is_empty(), "--wait 需要指定程序");
     Ok(Action::Open(Open {
+        inherit_ssh: split.is_some() && !explicit_cwd && argv.is_empty(),
         cwd,
         split,
         keep_focus,
@@ -111,6 +114,13 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Action> {
     );
     let wire: Wire = serde_json::from_slice(bytes)?;
     ensure!(wire.version == 1, "不支持的控制协议");
+    if let [op, id, term, label] = wire.args.as_slice()
+        && op == "ssh-session"
+    {
+        return Ok(Action::SshSession(crate::transport::ssh_cli::Mux::new(
+            id, term, label,
+        )?));
+    }
     parse(&wire.args, &wire.cwd)
 }
 
@@ -130,6 +140,35 @@ pub fn run(args: Vec<String>) -> Result<i32> {
     if let Action::Open(o) = &action {
         ensure!(o.cwd.is_dir(), "工作目录不存在");
     }
+    let socket = request(args, cwd)?;
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        ensure!(
+            reader.by_ref().take(65536).read_line(&mut line)? > 0,
+            "窗格已关闭"
+        );
+        let reply: Value = serde_json::from_str(&line)?;
+        if let Some(err) = reply["error"].as_str() {
+            bail!("{err}")
+        }
+        if let Some(code) = reply["exit"].as_i64() {
+            return Ok(code as i32);
+        }
+        if !wait {
+            if let Some(id) = reply["id"].as_u64() {
+                println!("{id}")
+            } else if reply.is_array() {
+                println!("{reply}")
+            }
+            return Ok(0);
+        }
+        reader.get_ref().set_read_timeout(None)?;
+    }
+}
+
+fn request(args: Vec<String>, cwd: PathBuf) -> Result<UnixStream> {
     let path = PathBuf::from(env::var_os(ENV).context("请在本机新版 pico 终端中运行")?);
     let dir = directory();
     ensure!(
@@ -160,31 +199,30 @@ pub fn run(args: Vec<String>) -> Result<i32> {
     socket.set_write_timeout(Some(TIMEOUT))?;
     socket.set_read_timeout(Some(TIMEOUT))?;
     socket.write_all(&msg)?;
-    let mut reader = BufReader::new(socket);
+    Ok(socket)
+}
+
+// This connection is also the lease. The UI stops offering this route as
+// soon as the foreground ssh command exits, even on an unclean disconnect.
+pub(crate) fn register_ssh(link: &crate::transport::ssh_cli::Mux) -> Result<UnixStream> {
+    let args = vec![
+        "ssh-session".into(),
+        link.id.clone(),
+        link.term.into(),
+        link.label.clone(),
+    ];
+    let mut socket = request(args, PathBuf::from("/"))?;
     let mut line = String::new();
-    loop {
-        line.clear();
-        ensure!(
-            reader.by_ref().take(65536).read_line(&mut line)? > 0,
-            "窗格已关闭"
-        );
-        let reply: Value = serde_json::from_str(&line)?;
-        if let Some(err) = reply["error"].as_str() {
-            bail!("{err}")
-        }
-        if let Some(code) = reply["exit"].as_i64() {
-            return Ok(code as i32);
-        }
-        if !wait {
-            if let Some(id) = reply["id"].as_u64() {
-                println!("{id}")
-            } else if reply.is_array() {
-                println!("{reply}")
-            }
-            return Ok(0);
-        }
-        reader.get_ref().set_read_timeout(None)?;
-    }
+    BufReader::new(&mut socket)
+        .take(4096)
+        .read_line(&mut line)?;
+    let reply: Value = serde_json::from_str(&line)?;
+    ensure!(
+        reply["ok"] == true,
+        "无法登记 SSH 会话 · {}",
+        reply["error"]
+    );
+    Ok(socket)
 }
 
 #[cfg(test)]
@@ -222,6 +260,21 @@ mod tests {
         assert_eq!(o.cwd, Path::new("/tmp/a b"));
         assert_eq!(split.size, 0.4);
     }
+    #[test]
+    fn only_implicit_shell_splits_inherit_a_live_ssh_login() {
+        for (args, inherit) in [
+            (&["split", "down"][..], true),
+            (&["split", "--cwd", "/tmp"], false),
+            (&["split", "--", "nvim"], false),
+            (&["new-tab"], false),
+        ] {
+            let Action::Open(o) = action(args).unwrap() else {
+                panic!()
+            };
+            assert_eq!(o.inherit_ssh, inherit);
+        }
+    }
+
     #[test]
     fn reject_invalid_pane_commands() {
         for args in [

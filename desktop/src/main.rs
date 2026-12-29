@@ -14,6 +14,15 @@ fn main() {
     if transport::askpass() {
         return;
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ssh")) {
+        match transport::ssh_cli::run(std::env::args_os().skip(2).collect()) {
+            Ok(status) => std::process::exit(status),
+            Err(error) => {
+                eprintln!("pico ssh · {error:#}");
+                std::process::exit(255);
+            }
+        }
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--local-server")) {
         if let Err(e) = transport::local_cli() {
             eprintln!("pico · {e:#}");
@@ -57,7 +66,11 @@ fn main() {
                     config::servers_path().display(),
                     config::state_path().display()
                 );
-                println!("\n{}", transport::control::HELP);
+                println!(
+                    "\n{}\n\n{}",
+                    transport::ssh_cli::HELP,
+                    transport::control::HELP
+                );
                 return;
             }
             s => {

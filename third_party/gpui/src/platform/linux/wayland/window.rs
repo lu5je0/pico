@@ -1076,6 +1076,18 @@ impl PlatformWindow for WaylandWindow {
         state.toplevel._move(&state.globals.seat, serial);
     }
 
+    #[cfg(target_os = "linux")]
+    fn show_drag_cursor(
+        &self,
+        image: &resvg::tiny_skia::Pixmap,
+        hotspot: Point<i32>,
+        scale: i32,
+    ) -> anyhow::Result<crate::Subscription> {
+        self.borrow()
+            .client
+            .show_drag_cursor(&self.0, image, hotspot, scale)
+    }
+
     fn start_window_resize(&self, edge: crate::ResizeEdge) {
         let state = self.borrow();
         state.toplevel.resize(

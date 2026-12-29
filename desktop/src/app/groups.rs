@@ -64,7 +64,7 @@ fn unchanged(
 }
 fn owner(target: &Target) -> Option<&transport::SshHost> {
     match target {
-        Target::Local { .. } => None,
+        Target::Local { .. } | Target::Mux { .. } => None,
         Target::Ssh { host, jump, .. } => Some(jump.as_ref().unwrap_or(host)),
     }
 }
