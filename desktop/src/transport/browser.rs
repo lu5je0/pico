@@ -18,7 +18,6 @@ const PROBE: &[u8] = b"\x1b_Gi=300,a=q,t=f,f=32,s=1,v=1;";
 const DIRECT_PROBE: &[u8] = b"\x1b_Gi=300,a=q,t=d,f=32,s=1,v=1;AAAAAA==\x1b\\";
 const FRAME: &[u8] = b"\x1b_Ga=T,f=32,s=";
 const MAX_APC: usize = 512;
-const MAX_BYTES: u64 = 24 * 1024 * 1024;
 const SLOTS: usize = 8;
 
 #[derive(Debug)]
@@ -76,7 +75,7 @@ fn parse(apc: &[u8], tmp: &Path) -> Option<Request> {
         let (width, rest) = body.split_once(",v=")?;
         let (height, encoded) = rest.split_once(",t=f,i=1,p=1,C=1,q=2;")?;
         let (w, h) = (decimal(width)?, decimal(height)?);
-        if w > 8192 || h > 8192 || u64::from(w) * u64::from(h) * 4 > MAX_BYTES {
+        if !crate::terminal::valid_image(w, h) {
             return None;
         }
         (Some((w, h)), encoded.as_bytes())
@@ -88,7 +87,7 @@ fn parse(apc: &[u8], tmp: &Path) -> Option<Request> {
         .strip_suffix(".rgba")?
         .split_once("-0-")?;
     // A resized viewport creates another numbered ring for the same daemon.
-    // Only the original capability probe can establish a grant.
+    // Probes always refer to the initial generation's reserved slot.
     let (generation, slot) = ring.split_once('-')?;
     if generation != "0" && (size.is_none() || decimal(generation).is_none()) {
         return None;
@@ -115,8 +114,21 @@ fn parse(apc: &[u8], tmp: &Path) -> Option<Request> {
 
 impl Grant {
     fn authorize(master: &File, req: &Request) -> Option<Self> {
+        let owner = Owner::authorize(master, req.daemon)?;
+        if req.size.is_none() {
+            // Check the probe without ever reading its contents. A frame
+            // arriving without a probe goes through frame() before caching.
+            let (probe, meta) = pin(&req.path)?;
+            if meta.len() != 4
+                || !matches!(meta.mode() & 0o7777, 0o600 | 0o644)
+                || !owner.can_inspect(&probe)
+                || !owner.live(master)
+            {
+                return None;
+            }
+        }
         Some(Self {
-            owner: Owner::authorize(master, req)?,
+            owner,
             slots: Default::default(),
         })
     }
@@ -181,10 +193,19 @@ impl Browser {
             self.grant.as_ref()?;
             return Some(Event::Data(DIRECT_PROBE.to_vec()));
         }
-        self.grant
-            .as_mut()?
-            .frame(master, &request)
-            .map(Event::Browser)
+        if let Some(grant) = &mut self.grant
+            && grant.owner.daemon == request.daemon
+        {
+            return grant.frame(master, &request).map(Event::Browser);
+        }
+        // The Kitty query is optional (e.g. TERMINAL_BROWSER_FRAMES=file
+        // or a client reattaching to an already running local browser).
+        // A fresh owner must prove both PTY identities and a writable
+        // mapping of this exact frame before we retain any descriptors.
+        let mut grant = Grant::authorize(master, &request)?;
+        let frame = grant.frame(master, &request)?;
+        self.grant = Some(grant);
+        Some(Event::Browser(frame))
     }
 
     pub(super) fn feed(
@@ -293,7 +314,7 @@ mod tests {
         for (before, after) in [
             ("s=1110", "s=8193"),
             ("s=1110", "s=0"),
-            ("s=1110", "s=8192"),
+            ("s=1110,v=836", "s=8192,v=2049"),
             ("f=32", "f=24"),
             ("q=2", "q=1"),
             ("t=f", "t=t"),
@@ -305,6 +326,39 @@ mod tests {
             let prefix = std::str::from_utf8(IMAGE).unwrap().replace(before, after);
             assert!(parse(&packet(prefix.as_bytes(), &frame), tmp).is_none());
         }
+    }
+
+    #[test]
+    fn retina_frames_use_the_same_bounds_as_the_vt() {
+        let tmp = Path::new("/tmp");
+        let frame = tmp.join("terminal-browser-1234-0-0-7.rgba");
+        for (w, h, accepted) in [
+            (3834, 2145, true),
+            (5120, 2880, true),
+            (8192, 2048, true),
+            (8192, 2049, false),
+            (10, 8193, false),
+            (u32::MAX, u32::MAX, false),
+        ] {
+            let header = format!("\x1b_Ga=T,f=32,s={w},v={h},t=f,i=1,p=1,C=1,q=2;");
+            assert_eq!(
+                parse(&packet(header.as_bytes(), &frame), tmp).is_some(),
+                accepted
+            );
+        }
+    }
+
+    #[test]
+    fn frame_without_probe_cannot_authorize_an_unrelated_process() {
+        let master = File::open("/dev/null").unwrap();
+        let path = env::temp_dir().join(format!(
+            "terminal-browser-{}-0-0-0.rgba",
+            std::process::id()
+        ));
+        let bytes = packet(IMAGE, &path);
+        let mut browser = Browser::default();
+        assert!(browser.accept(&master, &bytes).is_none());
+        assert!(browser.grant.is_none());
     }
 
     #[test]

@@ -2,8 +2,10 @@ use super::*;
 use std::os::unix::fs::OpenOptionsExt;
 
 unsafe extern "C" {
+    fn pico_browser_cli(master: i32, daemon: i32) -> i32;
     fn pico_browser_owner(master: i32, cli: i32, daemon: i32, fd: i32, times: *mut u64) -> i32;
     fn pico_browser_mapped(pid: i32, fd: i32) -> bool;
+    fn pico_browser_can_inspect(pid: i32) -> bool;
 }
 
 pub(super) struct Owner {
@@ -14,23 +16,29 @@ pub(super) struct Owner {
 }
 
 impl Owner {
-    pub(super) fn authorize(master: &File, req: &Request) -> Option<Self> {
+    pub(super) fn authorize(master: &File, daemon: i32) -> Option<Self> {
         // SAFETY: all fds are borrowed and the array is live for this call.
-        let cli = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
+        let cli = unsafe { pico_browser_cli(master.as_raw_fd(), daemon) };
+        if cli <= 1 {
+            return None;
+        }
         let mut starts = [0; 2];
-        let tty = unsafe {
-            pico_browser_owner(master.as_raw_fd(), cli, req.daemon, -1, starts.as_mut_ptr())
-        };
+        let tty =
+            unsafe { pico_browser_owner(master.as_raw_fd(), cli, daemon, -1, starts.as_mut_ptr()) };
         if tty < 0 {
             return None;
         }
-        let (_, meta) = pin(&req.path)?;
-        (meta.len() == 4 && matches!(meta.mode() & 0o7777, 0o600 | 0o644)).then_some(Self {
+        Some(Self {
             cli,
-            daemon: req.daemon,
+            daemon,
             tty,
             starts,
         })
+    }
+
+    pub(super) fn can_inspect(&self, _: &File) -> bool {
+        // SAFETY: libproc only queries mapping metadata for the paired daemon.
+        unsafe { pico_browser_can_inspect(self.daemon) }
     }
 
     pub(super) fn live(&self, master: &File) -> bool {

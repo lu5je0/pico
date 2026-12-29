@@ -185,39 +185,36 @@ pub(super) fn mapped(daemon: i32, path: &Path, pinned: &File, meta: &Metadata) -
 }
 
 impl Owner {
-    pub(super) fn authorize(master: &File, req: &Request) -> Option<Self> {
+    pub(super) fn authorize(master: &File, daemon: i32) -> Option<Self> {
         // SAFETY: master is a borrowed, live PTY descriptor.
         let cli = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
         if cli <= 1 {
             return None;
         }
-        let processes = [pidfd(cli)?, pidfd(req.daemon)?];
+        let processes = [pidfd(cli)?, pidfd(daemon)?];
         let executable = installed()?;
         // The foreground CLI accepts both "open URL" and a bare URL.
         process(cli, &executable, false)?;
-        process(req.daemon, &executable, true)?;
+        process(daemon, &executable, true)?;
         let slave = slave(master)?;
-        let daemon_tty = fs::read_dir(format!("/proc/{}/fd", req.daemon))
+        let daemon_tty = fs::read_dir(format!("/proc/{daemon}/fd"))
             .ok()?
             .take(4096)
             .flatten()
             .map(|e| e.path())
             .find(|fd| fs::read_link(fd).ok().as_ref() == Some(&slave))?;
-        let grant = Self {
+        Some(Self {
             cli,
-            daemon: req.daemon,
+            daemon,
             processes,
             executable,
             slave,
             daemon_tty,
-        };
-        // Preflight the same kernel interfaces needed for a real frame
-        // before responding to the capability probe. Never read its file.
-        let (probe, meta) = pin(&req.path)?;
-        mount_device(&probe)?;
-        File::open(format!("/proc/{}/maps", req.daemon)).ok()?;
-        (meta.len() == 4 && matches!(meta.mode() & 0o7777, 0o600 | 0o644) && grant.live(master))
-            .then_some(grant)
+        })
+    }
+
+    pub(super) fn can_inspect(&self, probe: &File) -> bool {
+        mount_device(probe).is_some() && File::open(format!("/proc/{}/maps", self.daemon)).is_ok()
     }
 
     pub(super) fn live(&self, master: &File) -> bool {

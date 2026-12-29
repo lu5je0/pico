@@ -31,14 +31,30 @@ static bool same_browser(int cli, int daemon) {
     return n >= sizeof suffix && !strcmp(a + n - (sizeof suffix - 1), suffix);
 }
 
+// tcgetpgrp returns a job ID. The group leader can be a launcher shell,
+// even though the browser itself owns both ends of the terminal job.
+int pico_browser_cli(int master, int daemon) {
+    pid_t group = tcgetpgrp(master), jobs[64];
+    char name[128] = {0};
+    if (group <= 1 || !started(daemon) || ioctl(master, TIOCPTYGNAME, name)) return -1;
+    int bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)group, jobs, sizeof jobs);
+    for (int i = 0; i < bytes / (int)sizeof(*jobs); i++) {
+        pid_t pid = jobs[i];
+        if (pid > 1 && same_browser(pid, daemon) &&
+            holds_tty(pid, 0, name) && holds_tty(pid, 1, name)) return pid;
+    }
+    return -1;
+}
+
 // Cache the matching slave descriptor, but recheck it and both process
 // lifetimes on each packet. A daemon can serve multiple terminal tabs.
 int pico_browser_owner(int master, int cli, int daemon, int fd, uint64_t times[2]) {
     char name[128] = {0};
     uint64_t a = started(cli), b = started(daemon);
-    if (!a || !b || tcgetpgrp(master) != cli ||
+    pid_t group = tcgetpgrp(master);
+    if (!a || !b || group <= 1 || getpgid(cli) != group ||
         ioctl(master, TIOCPTYGNAME, name) || !holds_tty(cli, 0, name) ||
-        !same_browser(cli, daemon)) return -1;
+        !holds_tty(cli, 1, name) || !same_browser(cli, daemon)) return -1;
     if (fd >= 0) {
         return times[0] == a && times[1] == b && holds_tty(daemon, fd, name) ? fd : -1;
     }
@@ -52,6 +68,13 @@ int pico_browser_owner(int master, int cli, int daemon, int fd, uint64_t times[2
         }
     }
     return -1;
+}
+
+// Only advertise file frames if we can perform the same libproc query
+// required for the first ring slot. The probe itself need not be mapped.
+bool pico_browser_can_inspect(int pid) {
+    struct proc_regionwithpathinfo r;
+    return proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, 0, &r, sizeof r) == sizeof r;
 }
 
 // The daemon closes the fd after mmap. Validate the writable file mapping

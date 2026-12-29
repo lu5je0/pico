@@ -3,6 +3,7 @@
 #include <android/bitmap.h>
 #include <time.h>
 
+#define PICO_IMAGE_BUDGET (24*1024*1024)
 #include "../../../../shared/kitty_image.h"
 #define IMAGE_RECORD 17
 

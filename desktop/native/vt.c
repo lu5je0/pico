@@ -6,7 +6,17 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+// Physical pixels: one 5120 x 2880 RGBA frame uses 56.25 MiB.
+#define PICO_IMAGE_BUDGET (64*1024*1024)
 #include "../../shared/kitty_image.h"
+
+bool paw_vt_valid_image(uint32_t width, uint32_t height) {
+    return valid_image(width, height);
+}
+
+size_t paw_vt_image_budget(void) {
+    return MAX_IMAGE_BYTES;
+}
 
 #include "../../shared/terminal_cells.h"
 enum { MAX_REPLY=1024*1024 };
@@ -63,7 +73,10 @@ static const PicoClipboard *pico_clipboard(void *userdata) {
 static void *vt_alloc(void *ctx, size_t len, uint8_t alignment, uintptr_t address) {
     (void)address;
     PawVt *v = ctx;
-    if (len > 48*1024*1024 || v->allocated > 128*1024*1024 - len || alignment > 24)
+    // Replacing an image can hold the old pixels, the input and the new
+    // pixels at once. Leave room for the grid and scrollback as well.
+    const size_t limit = 3 * MAX_IMAGE_BYTES + 16 * 1024 * 1024;
+    if (len > MAX_IMAGE_BYTES || v->allocated > limit - len || alignment > 24)
         return NULL;
     size_t align = (size_t)1 << alignment;
     void *ptr = align <= _Alignof(max_align_t) ? malloc(len) :

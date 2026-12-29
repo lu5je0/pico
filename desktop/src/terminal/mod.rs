@@ -13,6 +13,7 @@ mod mouse;
 mod render;
 mod transfer;
 mod vt;
+pub(crate) use vt::valid_image;
 
 use crate::{
     config::FONT,

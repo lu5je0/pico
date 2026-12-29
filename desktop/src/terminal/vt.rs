@@ -9,7 +9,12 @@ use std::{
     sync::{Arc, Once},
 };
 
-const IMAGE_BUDGET: usize = 24 * 1024 * 1024;
+const PNG_SCRATCH_BUDGET: usize = 24 * 1024 * 1024;
+
+pub(crate) fn valid_image(width: u32, height: u32) -> bool {
+    // SAFETY: pure size check shared with the VT's Kitty image importer.
+    unsafe { paw_vt_valid_image(width, height) }
+}
 
 /// A Kitty image in physical viewport pixels. Clip to the terminal viewport.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,7 +205,7 @@ fn decode_png(bytes: &[u8], rgba: &mut [u8], width: u32, height: u32) -> Option<
     let mut decoder = png::Decoder::new_with_limits(
         Cursor::new(bytes),
         png::Limits {
-            bytes: IMAGE_BUDGET,
+            bytes: PNG_SCRATCH_BUDGET,
         },
     );
     decoder.set_ignore_iccp_chunk(true);
@@ -264,6 +269,8 @@ unsafe extern "C" fn paw_decode_png(
 }
 
 unsafe extern "C" {
+    fn paw_vt_valid_image(width: u32, height: u32) -> bool;
+    fn paw_vt_image_budget() -> usize;
     fn paw_vt_setup() -> bool;
     fn paw_vt_browser_frame(v: *mut c_void, fd: i32, width: u32, height: u32) -> bool;
     fn paw_vt_new(cols: u16, rows: u16) -> *mut c_void;
@@ -510,7 +517,8 @@ impl Terminal {
         }
         let mut images = Vec::with_capacity(self.images.len());
         let mut visible = ImageCache::with_capacity(self.image_cache.len());
-        let mut remaining = IMAGE_BUDGET;
+        // SAFETY: returns the VT's constant decoded pixel budget in bytes.
+        let mut remaining = unsafe { paw_vt_image_budget() };
         let mut im = ImageInfo::default();
         // SAFETY: The iterator and image store belong to this live terminal.
         while unsafe { paw_vt_next_image(self.native.as_ptr(), &mut im) } {
@@ -1093,6 +1101,31 @@ mod tests {
         );
         vt.write(format!("\x1b_Ga=T,f=32,s=1,v=1,t=f,i=2;{encoded}\x1b\\").as_bytes());
         assert!(vt.frame().images.iter().all(|im| im.id == 1));
+    }
+
+    #[test]
+    fn consecutive_retina_browser_frames_keep_the_replacement_visible() {
+        use std::os::{fd::AsRawFd, unix::fs::FileExt};
+        let mut vt = Terminal::new(32, 8);
+        vt.resize(32, 8, 12, 24);
+        // A sparse fixture still exercises libghostty's full import and
+        // replacement allocations. Keep the same image id across frames.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (width, height) = (5120u32, 2880u32);
+        file.as_file()
+            .set_len(u64::from(width * height * 4))
+            .unwrap();
+        for red in [85, 170] {
+            file.as_file().write_all_at(&[red, 0, 0, 255], 0).unwrap();
+            // SAFETY: the private file is pinned through this import.
+            assert!(unsafe {
+                paw_vt_browser_frame(vt.native.as_ptr(), file.as_raw_fd(), width, height)
+            });
+            let frame = vt.frame();
+            assert_eq!(frame.images.len(), 1);
+            let pixels = frame.images[0].texture.as_bytes(0).unwrap();
+            assert_eq!(&pixels[..4], &[0, 0, red, 255]);
+        }
     }
 
     #[test]

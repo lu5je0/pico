@@ -3,7 +3,9 @@
 #include <ghostty/vt.h>
 #include "image_pixels.h"
 
-enum { MAX_IMAGE_BYTES=24*1024*1024, MAX_IMAGE_SIDE=8192, MAX_PLACEMENTS=2048 };
+// Callers supply the image budget for their device class. The decoded
+// dimensions, crop checks and pixel conversion use the same limit.
+enum { MAX_IMAGE_BYTES=PICO_IMAGE_BUDGET, MAX_IMAGE_SIDE=8192, MAX_PLACEMENTS=2048 };
 
 // Also the desktop FFI layout. x and y are signed viewport pixel offsets.
 typedef struct {
