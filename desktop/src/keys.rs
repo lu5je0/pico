@@ -125,7 +125,7 @@ fn stroke(mut modifiers: Modifiers, key: &str) -> Keystroke {
     }
 }
 
-fn parse_key(key: &str) -> Result<Keystroke, String> {
+pub(crate) fn parse_key(key: &str) -> Result<Keystroke, String> {
     let source = key.to_ascii_lowercase();
     let mut rest = source.as_str();
     let mut modifiers = Modifiers::default();
@@ -289,6 +289,19 @@ fn bindings(config: &str) -> HashMap<Vec<Keystroke>, Action> {
     bindings
 }
 
+pub(crate) fn normalized(event: &Keystroke) -> Keystroke {
+    let mut key = event.key.as_str();
+    if let Some(symbol) = event.key_char.as_deref()
+        && symbol.len() == 1
+        && symbol.as_bytes()[0].is_ascii_punctuation()
+        && !event.modifiers.alt
+        && !event.modifiers.platform
+    {
+        key = symbol;
+    }
+    stroke(event.modifiers, key)
+}
+
 pub struct KeyMap {
     bindings: HashMap<Vec<Keystroke>, Action>,
     pending: Vec<Keystroke>,
@@ -320,20 +333,16 @@ impl KeyMap {
         self.pending.clear();
     }
 
+    #[cfg(test)]
+    fn press(&mut self, event: &Keystroke) -> Option<Action> {
+        self.press_normalized(normalized(event))
+    }
+
     /// None means the PTY owns this key. A failed sequence consumes its last
     /// key too, so cancelling a prefix cannot type into the foreground shell.
-    pub fn press(&mut self, event: &Keystroke) -> Option<Action> {
+    pub fn press_normalized(&mut self, event: Keystroke) -> Option<Action> {
         let prefixed = !self.pending.is_empty();
-        let mut key = event.key.as_str();
-        if let Some(symbol) = event.key_char.as_deref()
-            && symbol.len() == 1
-            && symbol.as_bytes()[0].is_ascii_punctuation()
-            && !event.modifiers.alt
-            && !event.modifiers.platform
-        {
-            key = symbol;
-        }
-        self.pending.push(stroke(event.modifiers, key));
+        self.pending.push(event);
         let action = self.bindings.get(&self.pending).cloned();
         if action != Some(Action::Prefix) {
             self.reset();

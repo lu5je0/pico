@@ -95,6 +95,7 @@ struct session {
     time_t activity;
     struct destination to;
     GhosttyTerminal vt;
+    char program[160]; // Canonical root status only, never raw PTY bytes.
     struct history history;
     struct winsize size;
     unsigned char in[BLOCK];

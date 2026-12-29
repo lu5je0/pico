@@ -10,6 +10,9 @@ normalized manifest. The examples, integration tests and their target entries
 are omitted. Compare these files with the corresponding files in the crate
 archive when updating.
 
+- Linux clipboard backends export image bytes with their actual MIME type
+  on X11 and Wayland. This lets other applications consume images written by
+  terminal programs. OSC 5522 parsing remains in libghostty.
 - `src/window.rs` exposes `present_interactive` to draw and submit a pending
   frame between scheduled callbacks. The desktop terminal requests this only
   from the foreground executor after releasing its entity borrow. See

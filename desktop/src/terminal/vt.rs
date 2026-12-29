@@ -1,5 +1,5 @@
 //! Owned libghostty-vt terminal and snapshots for one desktop tab.
-use super::clipboard::{Bridge, Callbacks, TextClipboard};
+use super::clipboard::{Bridge, Callbacks, ClipboardAccess};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -281,10 +281,12 @@ unsafe extern "C" {
         n: usize,
         len: *mut usize,
         clipboard: *const Callbacks,
+        programs: *mut c_void,
     ) -> *const u8;
     fn paw_vt_resize(v: *mut c_void, cols: u16, rows: u16, width: u16, height: u16) -> bool;
     fn paw_vt_scroll(v: *mut c_void, lines: i32, bottom: bool) -> bool;
     fn paw_vt_kitty_keyboard(v: *const c_void) -> bool;
+    fn paw_vt_paste_event(v: *mut c_void, mime: *const u8, len: usize) -> bool;
     fn paw_vt_mode(v: *const c_void, number: u16) -> bool;
     fn paw_vt_title(v: *const c_void, len: *mut usize) -> *const u8;
     fn paw_vt_frame(v: *mut c_void, info: *mut FrameInfo) -> *const RenderCell;
@@ -303,6 +305,7 @@ unsafe extern "C" {
 /// A terminal has one owner. Access it serially even if moved to a worker.
 pub struct Terminal {
     native: NonNull<c_void>,
+    pub(super) programs: super::program::Programs,
     pending_paint: [u64; 16],
     from_below: [u64; 16],
     cells: Arc<[Cell]>,
@@ -347,6 +350,7 @@ impl Terminal {
         // SAFETY: The grid is non-empty and bounded. We take sole ownership.
         let ptr = unsafe { paw_vt_new(cols, rows) };
         Self {
+            programs: Default::default(),
             native: NonNull::new(ptr).expect("unable to allocate libghostty terminal"),
             pending_paint: [u64::MAX; 16],
             from_below: [0; 16],
@@ -366,7 +370,7 @@ impl Terminal {
     pub(super) fn write_with_clipboard(
         &mut self,
         bytes: &[u8],
-        clipboard: &mut dyn TextClipboard,
+        clipboard: &mut dyn ClipboardAccess,
     ) -> Vec<u8> {
         let mut bridge = Bridge::new(clipboard);
         self.feed(bytes, &bridge.callbacks())
@@ -383,6 +387,7 @@ impl Terminal {
                 bytes.len(),
                 &mut len,
                 clipboard,
+                std::ptr::from_mut(&mut self.programs).cast(),
             );
             if len == 0 || ptr.is_null() {
                 Vec::new()
@@ -435,6 +440,14 @@ impl Terminal {
     }
 
     /// Query a DEC private mode, e.g. 1 for cursor keys or 2004 for bracketed paste.
+    pub(super) fn paste_event(&mut self, mime: &str) -> Vec<u8> {
+        // SAFETY: the MIME name remains borrowed through the synchronous call.
+        if unsafe { paw_vt_paste_event(self.native.as_ptr(), mime.as_ptr(), mime.len()) } {
+            self.drain_replies()
+        } else {
+            Vec::new()
+        }
+    }
     pub fn mode(&self, n: u16) -> bool {
         // SAFETY: Read-only query on a live terminal.
         unsafe { paw_vt_mode(self.native.as_ptr(), n) }

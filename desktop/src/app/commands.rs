@@ -29,7 +29,9 @@ impl Desktop {
     pub(super) fn reload(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let mut next = Settings::load()?;
         next.select_display(w);
-        self.keys = KeyMap::from_config(&config::shortcuts()?);
+        let keys = KeyMap::from_config(&config::shortcuts()?);
+        self.extensions = Extensions::load(&config::directory())?;
+        self.keys = keys;
         self.settings = next;
         w.set_vsync(self.settings.vsync);
         self.sync_layout(cx);
@@ -51,7 +53,38 @@ impl Desktop {
         }
         let v = self.active();
         let had_prefix = self.prefix;
-        let command = self.keys.press(key);
+        let normalized = keys::normalized(key);
+        if !had_prefix && let Some(ext) = &self.extensions {
+            match ext.key(&normalized, &v, cx).and_then(|effect| {
+                if effect == Effect::Pass {
+                    return Ok(false);
+                }
+                v.update(cx, |p, cx| -> Result<()> {
+                    match effect {
+                        Effect::Pass | Effect::Consume => {}
+                        Effect::Paste(text) => p.paste_text(&text, cx),
+                        Effect::Send(data) => p.send(&data, cx),
+                        Effect::Key(k) => {
+                            p.send(&keys::encode(&k, p.app_cursor(), p.kitty_keyboard()), cx)
+                        }
+                        Effect::Image(mime) => p.send_paste_event(mime, cx)?,
+                    }
+                    Ok(())
+                })?;
+                Ok(true)
+            }) {
+                Ok(false) => {}
+                result => {
+                    cx.stop_propagation();
+                    if let Err(e) = result {
+                        self.popup(Layer::Settings, w, cx);
+                        self.message = format!("Lua · {e:#}");
+                    }
+                    return;
+                }
+            }
+        }
+        let command = self.keys.press_normalized(normalized);
         self.prefix = false;
         if command.is_none()
             && v.read(cx).ime_enabled()
@@ -136,7 +169,7 @@ impl Desktop {
             Action::Reload => {
                 if let Err(e) = self.reload(w, cx) {
                     self.popup(Layer::Settings, w, cx);
-                    self.message = e.to_string()
+                    self.message = format!("{e:#}")
                 }
             }
             Action::Copy => v.update(cx, |p, cx| p.copy(cx)),

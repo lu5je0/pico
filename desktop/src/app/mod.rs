@@ -3,6 +3,8 @@
 mod chrome;
 mod commands;
 mod control;
+mod extensions;
+use extensions::{Effect, Extensions};
 mod groups;
 mod icons;
 mod layout;
@@ -36,6 +38,7 @@ struct Desktop {
     subscriptions: HashMap<EntityId, Subscription>,
     settings: Settings,
     keys: KeyMap,
+    extensions: Option<Extensions>,
     pt: f32,
     overlay: Layer,
     expanded_group: Option<String>,
@@ -122,12 +125,17 @@ impl Desktop {
             message = e.to_string();
             String::new()
         });
+        let extensions = Extensions::load(&config::directory()).unwrap_or_else(|e| {
+            message = format!("{e:#}");
+            None
+        });
         let mut s = Self {
             tabs: vec![],
             tab: 0,
             subscriptions: HashMap::new(),
             pt: settings.font_size,
             settings,
+            extensions,
             keys: KeyMap::from_config(&key_text),
             overlay: Layer::None,
             expanded_group: None,

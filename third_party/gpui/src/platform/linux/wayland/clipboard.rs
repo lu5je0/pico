@@ -21,7 +21,7 @@ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
 /// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 3] = TEXT_MIME_TYPES;
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -179,9 +179,14 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_internal(fd, text.as_bytes().to_owned());
+    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+        let Some(item) = &self.contents else { return };
+        if let Some(ClipboardEntry::Image(image)) = item.entries().first() {
+            if image.format.mime_type() == mime_type {
+                self.send_internal(fd, image.bytes.clone());
+            }
+        } else if let Some(text) = item.text() {
+            self.send_internal(fd, text.into_bytes());
         }
     }
 

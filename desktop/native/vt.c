@@ -47,6 +47,8 @@ typedef struct {
     size_t allocated;
     GhosttyTerminal terminal;
     const PicoClipboard *clipboard;
+    void *programs;
+    bool clipboard_reply;
     PicoMulti multi;
     PicoCells decoded;
     GhosttyRenderState render;
@@ -63,8 +65,25 @@ typedef struct {
     size_t reply_len, reply_cap;
 } PawVt;
 
+// Like the clipboard, the status store is lent for one synchronous feed.
+extern void pico_program_report(void *, const GhosttyTerminalProgramStatus *);
+
+static void program_status(GhosttyTerminal t, void *userdata, const GhosttyTerminalProgramStatus *report) {
+    (void)t;
+    PawVt *v = userdata;
+    if (v->programs) pico_program_report(v->programs, report);
+}
+
+static void shell_prompt(GhosttyTerminal t, void *userdata, const GhosttyTerminalSemanticPrompt *event) {
+    if (event->kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_START ||
+        event->kind == GHOSTTY_SEMANTIC_PROMPT_COMMAND_END)
+        program_status(t, userdata, NULL);
+}
+
 static const PicoClipboard *pico_clipboard(void *userdata) {
-    return ((PawVt *)userdata)->clipboard;
+    PawVt *v = userdata;
+    v->clipboard_reply = v->clipboard != NULL;
+    return v->clipboard;
 }
 
 // libghostty checks the image store limit after collecting/decompressing
@@ -116,11 +135,14 @@ void paw_vt_free(PawVt *v) {
 static void write_pty(GhosttyTerminal t, void *userdata, const uint8_t *bytes, size_t len) {
     (void)t;
     PawVt *v = userdata;
-    if (!bytes || !len || len > MAX_REPLY - v->reply_len) return;
+    // OSC 5522 can emit a full clipboard image as a sequence of base64 chunks.
+    size_t limit = v->clipboard_reply ? 96u * 1024 * 1024 : MAX_REPLY;
+    if (!bytes || !len || v->reply_len >= limit || len > limit - v->reply_len) return;
     size_t total = v->reply_len + len;
     if (total > v->reply_cap) {
         size_t cap = v->reply_cap ? v->reply_cap : 256;
         while (cap < total) cap *= 2;
+        if (cap > limit) cap = limit;
         uint8_t *p = realloc(v->reply, cap);
         if (!p) return;
         v->reply = p;
@@ -212,6 +234,8 @@ static bool configure(PawVt *v) {
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &image_budget) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_USERDATA, v) == GHOSTTY_SUCCESS &&
            pico_install_clipboard(t) &&
+           ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, (const void *)program_status) == GHOSTTY_SUCCESS &&
+           ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, (const void *)shell_prompt) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, (const void *)render_hold) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)write_pty) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_SIZE, (const void *)report_size) == GHOSTTY_SUCCESS &&
@@ -243,13 +267,40 @@ PawVt *paw_vt_new(uint16_t cols, uint16_t rows) {
 }
 
 const uint8_t *paw_vt_write(PawVt *v, const uint8_t *bytes, size_t n, size_t *len,
-                            const PicoClipboard *clipboard) {
+                            const PicoClipboard *clipboard, void *programs) {
+    // A previous reply is borrowed only until the next call.
+    if (!v->reply_len && v->reply_cap > MAX_REPLY) {
+        free(v->reply);
+        v->reply = NULL;
+        v->reply_cap = 0;
+    }
+    v->programs = programs;
     v->clipboard = clipboard;
     if (n) mc_write(&v->multi, v->terminal, v->size, write_pty, v, bytes, n);
+    v->programs = NULL;
     v->clipboard = NULL;
+    v->clipboard_reply = false;
     *len = v->reply_len;
     v->reply_len = 0;
     return v->reply;
+}
+
+// Mode 5522 events list types without consuming clipboard data.
+static bool no_paste_text(void *ud, GhosttyString mime, GhosttyWriter writer) {
+    (void)ud; (void)mime; (void)writer;
+    return false;
+}
+
+bool paw_vt_paste_event(PawVt *v, const uint8_t *name, size_t len) {
+    GhosttyString mime = {name, len};
+    GhosttyPaste paste = {
+        .size = sizeof(paste),
+        .source = GHOSTTY_PASTE_SOURCE_CLIPBOARD,
+        .location = GHOSTTY_CLIPBOARD_LOCATION_STANDARD,
+        .mimes = &mime, .mimes_len = 1,
+        .reader = {.read = no_paste_text},
+    };
+    return ghostty_terminal_paste(v->terminal, &paste, NULL) == GHOSTTY_SUCCESS;
 }
 
 const uint8_t *paw_vt_title(const PawVt *v, size_t *len) {

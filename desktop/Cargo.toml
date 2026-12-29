@@ -12,6 +12,7 @@ png = "0.18.1"
 tempfile = "3"
 gpui = { path = "../third_party/gpui", version = "=0.2.2", features = ["runtime_shaders"] }
 anyhow = "1"
+mlua = { version = "0.12", features = ["luajit", "vendored", "async", "error-send"] }
 async-channel = "2"
 libc = "=0.2.186"
 serde = { version = "1", features = ["derive"] }

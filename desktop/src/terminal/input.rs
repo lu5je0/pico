@@ -28,13 +28,32 @@ impl Pane {
         }
     }
     pub fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if self.vt.mode(5522) {
+            if let Some(entry) = item.entries().first() {
+                if let Err(e) = self.send_paste_event(clipboard::mime(entry), cx) {
+                    eprintln!("{e}");
+                }
+            }
+        } else if let Some(text) = item.text() {
             self.paste_text(&text, cx)
         }
     }
-    pub(super) fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub fn send_paste_event(&mut self, mime: &str, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.paste_events(), "当前程序未开启 OSC 5522 粘贴事件");
+        let event = self.vt.paste_event(mime);
+        anyhow::ensure!(!event.is_empty(), "无法生成 OSC 5522 粘贴事件");
+        self.send(&event, cx);
+        Ok(())
+    }
+    pub fn bracketed_paste(&self) -> bool {
+        self.vt.mode(2004)
+    }
+    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.replace('\x1b', "").replace("\r\n", "\n");
-        let text = if self.vt.mode(2004) {
+        let text = if self.bracketed_paste() {
             format!("\x1b[200~{text}\x1b[201~")
         } else {
             text.replace('\n', "\r")

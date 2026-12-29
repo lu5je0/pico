@@ -41,7 +41,7 @@ pico ls
 "$PICO_BIN" split right --keep-focus --wait -- "$(command -v terminal-browser)" open --no-merge "$url"
 ```
 
-控制接口只接受同一用户的本机 Unix 套接字连接，地址由 `PICO_LISTEN_ON` 指定。不需要网络端口，也不解析终端输出作为控制命令。请勿向 SSH 远端转发这些变量或套接字。首次升级后，请在新版打开的新本地会话中使用。如果旧版持久化后台仍在运行，待旧会话结束、后台空闲退出后再打开新会话。
+控制接口只接受同一用户的本机 Unix 套接字连接，地址由 `PICO_LISTEN_ON` 指定。不需要网络端口，也不解析终端输出作为控制命令。请勿向 SSH 远端转发这些变量或套接字。请在 pico 启动的本地会话中使用。
 
 ## 窗口缩放和输入法
 
@@ -50,6 +50,42 @@ macOS 用 `⌘+`、`⌘-` 和 `⌘0`，Linux 用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0
 新启动的本地 Shell 可以通过 `TERM_PROGRAM=pico` 识别终端，`TERM` 保持 `xterm-256color`。普通 SSH 需要目标 sshd 接受 `TERM_PROGRAM`。已有 Shell 的环境不会随客户端更新。Neovim 启用 Kitty 键盘协议后，未绑定的 Command 字母和数字会以 Super 修饰键传入，例如 `<D-i>`。
 
 输入法开关由模式和焦点变化直接更新，不依赖下一帧重绘。每个分屏单独处理 `OSC 1337;SetUserVar=tui-bridge=<base64>`。只识别 JSON 中 `module` 为 `ime` 的 `normal`（暂停输入法）与 `insert`（允许输入法）。退出编辑器时发送 `insert`，或用 `Ctrl+B I` 重新启用。不会切换系统全局输入源。
+
+## 剪贴板与 SSH 截图
+
+桌面端通过 libghostty 处理 [Kitty OSC 5522](https://sw.kovidgoyal.net/kitty/clipboard/index.html) 格式查询、分块读写和 5522 粘贴事件。支持纯文本与 PNG、JPEG、WebP、GIF、BMP、TIFF 图片。一次写入保存首个受支持的表示，无法同时保留 HTML、图片、文本等多种表示。Linux 的主选择区支持文本。OSC 52 仍用于纯文本。
+
+只有当前获得焦点的活动分屏可以读写系统剪贴板，旁观分屏不会回复。前台程序可以主动请求剪贴板数据，读取时没有额外弹窗。请只在可信的远端会话中使用。
+
+在目标机安装 `kitten` 后，可以用 `kitten clipboard -g screenshot.png` 读取本机截图，或用 `kitten clipboard screenshot.png` 把远端图片复制到本机。图片通过当前终端传输。
+
+## Lua 扩展
+
+桌面端内置 LuaJIT。把入口放在 `~/.config/pico/init.lua`，模块放在同目录的 `lua/` 下。每个窗口有独立的 Lua 环境。按 `Ctrl+B` 再按 `R` 重载当前窗口的配置和模块。没有入口文件时不启动 Lua。脚本在本机以当前用户身份执行，只加载可信配置。回调在界面线程执行，应避免耗时操作。
+
+下面的例子让名为 `editor` 的程序用 `Ctrl+V` 粘贴文本。其余程序沿用原来的按键设置。
+
+```lua
+local pico = require("pico")
+
+pico.keymap.set("ctrl+v", function(pane)
+    if pico.clipboard.has_text() then
+        return pane:paste(pico.clipboard.text())
+    end
+    return pico.pass
+end, { app = "editor" })
+
+pico.on("program_changed", function(pane, program)
+    pico.log(pane:id(), program and program.state or "clear")
+end)
+```
+
+- 每个分屏独立跟踪 OSC 7501。条件 `app` 匹配根记录的程序名，省略则适用于所有程序。同一按键由最后一个匹配的绑定处理。返回 `pico.pass` 继续匹配 `keys.conf`。菜单和已经开始的组合键优先。
+- `pane:program()` 返回根记录或 `nil`。记录包含 `app`、`state`、`kind`、`progress`、`title`、`message`。程序自行上报状态，不能用它验证身份。清除子记录不影响根记录。根记录清除、回到 Shell 提示符或终端重置后，应用专属绑定失效。
+- `pane:id()`、`pane:title()`、`pane:is_ssh()`、`pane:hostname()`、`pane:is_persistent()` 和 `pane:paste_events()` 查询当前分屏。手动运行 `ssh` 时，分屏仍属于本地终端。
+- 仅按键回调可使用 `pico.clipboard.text()`、`has_text()`、`has_image()` 和 `mime_types()` 读取剪贴板。每次回调最多执行一次操作，可选 `pane:paste(text)`、`pane:paste_image()`、`pane:send_key(key)` 或 `pane:send_text(text)`。多行粘贴需要程序开启括号粘贴。图片需要程序开启 DEC 5522，收到粘贴事件后自行请求图片数据。
+
+SSH 目标机可用 `ssh-paste --wrap <命令> [参数...]` 包装交互程序。助手上报程序名，接收 OSC 5522 粘贴事件，通过目标机的 `kitten clipboard` 取得图片，再将临时路径作为一次括号粘贴交给程序。助手退出时清理图片。按键与程序的对应关系由本机 Lua 配置决定。
 
 ## 本地终端持久化
 
@@ -76,12 +112,12 @@ pico --local-server stop --all
 
 在线编辑主机或跳板机只影响后续连接。当前标签保留原来的连接。重新连接时，客户端核对目标和跳板机，地址变化后不会把旧会话 ID 交给新主机。
 
-新建持久 SSH 会话时，发起设备统一记为「桌面端」。服务 1.3.6 起会记住发起设备，之后加入或恢复不改变该名称。所有能查看此账号会话的设备都能看到该信息。设备名仅用于展示。
+新建持久 SSH 会话时，发起设备统一记为「桌面端」。发起设备在创建时记录，之后加入或恢复不会改变该名称。所有能查看此账号会话的设备都能看到该信息。设备名仅用于展示。
 
 结束远端会话时，桌面端在后台通过已有登录凭据检查托管服务上的目标，确认后再结束，不打开临时标签页。后台无法登录时，可选择「仅移除本机记录」，以后查询成功时仍会列出活动会话。
 
 
-在各设备上保存托管会话的直连服务器或跳板机。安装 1.3.3 服务后，启动客户端会自动查询已开启持久化的服务器。后台只使用已知指纹、可用密钥或已解锁的已存密码，最多同时查询两台。看不到列表时先手动连接核对身份。凭据和配置各自保存在本机。
+在各设备上保存托管会话的直连服务器或跳板机。客户端启动时会自动查询已开启持久化的服务器。后台只使用已知指纹、可用密钥或已解锁的已存密码，最多同时查询两台。看不到列表时先手动连接核对身份。凭据和配置各自保存在本机。
 
 - 桌面点左上角的菜单按钮 → 恢复会话，手机点[顶部的恢复按钮](../docs/screenshots/recovery.png)。选中同一会话即可接入，绿色圆点表示已有持久会话。桌面端优先显示本机保存的目标名称。只保存跳板机时，其他跳板会话显示为 `用户@目标地址 · 经 跳板机`，可以加入或结束，无需保存目标。客户端会在操作前重新核对会话进程和目标，不会用列表中的地址新建连接。Android 可从「其他跳板会话」加入。
 - 两端共享输入和画面，新接入的设备按比例预览完整终端，按键输入后接管远端尺寸。只有当前操作端的窗口调整会改变共享网格。查看[手机实测](../docs/screenshots/android-shared.png)可见同一进程先后收到两端命令。

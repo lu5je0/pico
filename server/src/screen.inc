@@ -208,6 +208,34 @@ static bool screen_size(const struct winsize *ws) {
     return ws->ws_col && ws->ws_col<=512 && ws->ws_row && ws->ws_row<=256;
 }
 
+// The passive VT discards OSC strings. Keep only bounded, structured
+// application state for clients that attach after the initial report.
+static void remember_program(GhosttyTerminal t,void *userdata,const GhosttyTerminalProgramStatus *r) {
+    (void)t;
+    if (r->id.len) return;
+    struct session *s=userdata;
+    s->program[0]=0;
+    static const char *states[]={"idle","working","done","blocked","error"};
+    static const char *kinds[]={"",":kind=permission",":kind=question",":kind=auth"};
+    if ((unsigned)r->state>=sizeof(states)/sizeof(*states) ||
+        (unsigned)r->kind>=sizeof(kinds)/sizeof(*kinds) ||
+        !r->app.len || r->app.len>64) return;
+    for (size_t i=0;i<r->app.len;i++) {
+        unsigned char c=r->app.ptr[i];
+        if (!((c>='a' && c<='z') || (c>='A' && c<='Z') ||
+              (c>='0' && c<='9') || c=='-' || c=='_' || c=='.' || c=='+')) return;
+    }
+    snprintf(s->program,sizeof(s->program),"\033]7501;state=%s:app=%.*s%s\033\\",
+             states[r->state],(int)r->app.len,(const char *)r->app.ptr,kinds[r->kind]);
+}
+
+static void forget_program(GhosttyTerminal t,void *userdata,const GhosttyTerminalSemanticPrompt *event) {
+    (void)t;
+    if (event->kind==GHOSTTY_SEMANTIC_PROMPT_PROMPT_START ||
+        event->kind==GHOSTTY_SEMANTIC_PROMPT_COMMAND_END)
+        ((struct session *)userdata)->program[0]=0;
+}
+
 static void init_screen(struct session *s,const struct winsize *ws) {
     if (!screen_size(ws)) return;
     GhosttyTerminal vt=NULL;
@@ -218,6 +246,9 @@ static void init_screen(struct session *s,const struct winsize *ws) {
     ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,&images);
     ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,&history);
     ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,&lines);
+    ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_USERDATA,s);
+    ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,(const void *)remember_program);
+    ghostty_terminal_set(vt,GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,(const void *)forget_program);
     s->vt=vt;
 }
 
@@ -225,7 +256,7 @@ static void init_screen(struct session *s,const struct winsize *ws) {
  * Never record and replay arbitrary CSI, clipboard commands or device queries.
  * SGR pixel coordinates must be selected after ordinary SGR if both are set. */
 static bool restore_input_modes(GhosttyTerminal vt,int p) {
-    static const uint16_t modes[]={1,9,1000,1002,1003,1004,1005,1006,1015,1016,2004,2048};
+    static const uint16_t modes[]={1,9,1000,1002,1003,1004,1005,1006,1015,1016,2004,2048,5522};
     struct peer *c=&peers[p];
     for (size_t i=0;i<sizeof(modes)/sizeof(modes[0]);i++) {
         // Enabling in-band size reports can immediately produce a reply.
@@ -281,6 +312,10 @@ static bool snapshot(struct session *s,int p) {
     }
     write_history(p,&filtered);
     if (!restore_input_modes(vt,p)) goto done;
+    size_t program_len=strlen(s->program);
+    if (program_len>=OUTPUT-c->queued) goto done;
+    memcpy(output[p]+c->queued,s->program,program_len);
+    c->queued+=(unsigned)program_len;
     unsigned shape=cursor.visual_style==GHOSTTY_CURSOR_STYLE_BAR?5:
                    cursor.visual_style==GHOSTTY_CURSOR_STYLE_UNDERLINE?3:1;
     int n=snprintf((char*)output[p]+c->queued,OUTPUT-c->queued,

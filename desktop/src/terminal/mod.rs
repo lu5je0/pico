@@ -10,6 +10,8 @@ mod lifetime;
 pub(crate) use lifetime::OpenSessions;
 mod links;
 mod mouse;
+mod program;
+pub(crate) use program::{Program, Programs};
 mod render;
 mod transfer;
 mod vt;
@@ -78,6 +80,7 @@ impl Repaint {
 }
 
 pub enum Notice {
+    ProgramChanged(Option<Program>),
     LaunchFailed,
     GroupInput,
     Control(crate::transport::control::Request),
@@ -329,6 +332,7 @@ impl Pane {
                                 }
                                 Event::Sessions(list) => cx.emit(Notice::Found(list)),
                                 Event::Exit(msg) => {
+                                    p.vt.programs.clear();
                                     p.transfer = None;
                                     force = true;
                                     p.pty = None;
@@ -344,6 +348,9 @@ impl Pane {
                         }
                         // Input routing must not wait for a paint or synchronized output.
                         // Only the last mode in this ordered batch can see the next key.
+                        if p.vt.programs.take_changed() {
+                            cx.emit(Notice::ProgramChanged(p.vt.programs.get("")));
+                        }
                         if p.ime_enabled() != ime_before {
                             cx.emit(Notice::ImeChanged);
                         }
@@ -540,6 +547,12 @@ impl Pane {
             self.ime_mode.bypass = false;
             cx.emit(Notice::ImeChanged);
         }
+    }
+    pub fn programs(&self) -> &Programs {
+        &self.vt.programs
+    }
+    pub fn paste_events(&self) -> bool {
+        self.vt.mode(5522)
     }
     pub fn kitty_keyboard(&self) -> bool {
         self.vt.kitty_keyboard()

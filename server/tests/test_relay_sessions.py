@@ -115,7 +115,7 @@ class RelayTests(unittest.TestCase):
         self.p.wait(timeout=4)
 
     def test_host_isolation(self):
-        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.9\n')
+        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.10\n')
         help_text=self.command('--help')
         self.assertEqual(help_text.returncode,0)
         for token in (b'list',b'--json',b'stop --all',b'resume',b'jump ID HOST PORT USER'):
@@ -1083,6 +1083,12 @@ os.read(0, 1)
             (b'\x1b[?1049h\x1b[?9h\x1b[?1015h',[1049,9,1015]),
             (b'\x1bc',[]),
         ]
+        status=b'\x1b]7501;state=working:app=editor\x1b\\'
+        stages.extend([
+            (b'\x1b[?5522h'+status+b'\x1b]7501;state=clear:id=q\x07',[5522]),
+            (b'\x1b[?5522l\x1b]7501;state=clear\x07',[]),
+            (status+b'\x1b]133;A\x07',[]),
+        ])
         data=[seq+b'\x1b[?25lSTAGE-'+str(i).encode()+b'!' for i,(seq,_) in enumerate(stages)]
         (self.base/'modes.py').write_text(
             'import os, tty\ntty.setraw(0)\nfor step in '+repr(data)+':\n'
@@ -1112,6 +1118,8 @@ os.read(0, 1)
                 self.assertIn(marker,frame)
                 modes=[int(v) for v in re.findall(rb'\x1b\[\?(\d+)h',frame)]
                 self.assertEqual(modes,expected)
+                self.assertEqual(status in frame, 5522 in expected)
+                self.assertNotIn(b'\x1b]5522;',frame)
                 for control in (b'\x1b[?1016$p',b'\x1b[16t',b'\x1b[6n',b'\x1b]52;',b'cHJpdmF0ZQ=='):
                     self.assertNotIn(control,frame)
                 os.write(term.master,b'n')

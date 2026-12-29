@@ -22,6 +22,14 @@ impl Desktop {
         let subscription = cx.subscribe_in(p, w, |s, p, e, w, cx| {
             let Some(index) = s.find(p) else { return };
             match e {
+                Notice::ProgramChanged(status) => {
+                    if let Some(ext) = &s.extensions
+                        && let Err(e) = ext.changed(p, status.as_ref(), cx)
+                    {
+                        eprintln!("Lua · program_changed · {e:#}");
+                    }
+                    return;
+                }
                 Notice::LaunchFailed => {
                     s.remove(p, w, cx);
                     return;
