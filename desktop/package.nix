@@ -37,9 +37,21 @@ let
       [ "name = \"pico\"\nversion = \"0.0.0\"" ];
   # Cache each registry archive by its Cargo.lock checksum, independently of
   # the dependency graph. Keep the vendor directory stable on release bumps.
-  vendor = rustPlatform.importCargoLock {
-    lockFileContents = normalize (builtins.readFile ./Cargo.lock);
-  };
+  lockFileContents = normalize (builtins.readFile ./Cargo.lock);
+  luaJitSrc = lib.findFirst (pkg: pkg.name == "luajit-src") (throw "Missing luajit-src in Cargo.lock")
+    (builtins.fromTOML lockFileContents).package;
+  vendor = (rustPlatform.importCargoLock { inherit lockFileContents; }).overrideAttrs (old: {
+    # luajit-src copies luajit2 with its read-only Nix modes, then overwrites
+    # .relver from luajit_relver.txt. Omit the placeholder in this crate only.
+    buildCommand = old.buildCommand + ''
+      crate="$out/luajit-src-${luaJitSrc.version}"
+      src=$(readlink "$crate")
+      unlink "$crate"
+      cp -R "$src" "$crate"
+      chmod u+w "$crate/luajit2"
+      unlink "$crate/luajit2/.relver"
+    '';
+  });
   ghostty = fetchurl {
     url = "https://release.files.ghostty.org/libghostty-vt/1.1.0/ghostty-vt-1.1.0.xcframework.zip";
     sha256 = "b5f38b438b152a9814ecb17b97b8303e61a56533613034f4486af4395def236a";
