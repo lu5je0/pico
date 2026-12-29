@@ -1162,6 +1162,7 @@ struct MonochromeSprite {
     tile: AtlasTile,
     transformation: TransformationMatrix,
 }
+var<storage, read> b_grid_blocks: array<vec4<u32>>;
 var<storage, read> b_mono_sprites: array<MonochromeSprite>;
 var<storage, read> b_terminal_ramps: array<vec2<u32>>;
 
@@ -1179,9 +1180,21 @@ struct MonoSpriteVarying {
 @vertex
 fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> MonoSpriteVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let sprite = b_mono_sprites[instance_id];
-
     var out = MonoSpriteVarying();
+    var index = instance_id;
+    var dy = 0.0;
+    if (globals.pad != 0u) {
+        let block = b_grid_blocks[instance_id >> 4u];
+        let lane = instance_id & 15u;
+        if (lane >= block.y) {
+            out.position = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+            return out;
+        }
+        index = block.x + lane;
+        dy = f32(bitcast<i32>(block.z));
+    }
+    var sprite = b_mono_sprites[index];
+    sprite.bounds.origin.y += dy;
     out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
 
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);

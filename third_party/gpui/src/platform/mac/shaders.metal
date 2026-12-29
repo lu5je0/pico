@@ -638,13 +638,28 @@ struct MonochromeSpriteFragmentInput {
 vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
     uint unit_vertex_id [[vertex_id]], uint sprite_id [[instance_id]],
     constant float2 *unit_vertices [[buffer(SpriteInputIndex_Vertices)]],
-    constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    device const MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    device const uint4 *blocks [[buffer(SpriteInputIndex_GridBlocks)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(SpriteInputIndex_ViewportSize)]],
     constant Size_DevicePixels *atlas_size
     [[buffer(SpriteInputIndex_AtlasTextureSize)]]) {
   float2 unit_vertex = unit_vertices[unit_vertex_id];
-  MonochromeSprite sprite = sprites[sprite_id];
+  uint index = sprite_id;
+  float dy = 0;
+  if (blocks[0].w != 0) {
+    uint4 block = blocks[sprite_id >> 4];
+    uint lane = sprite_id & 15u;
+    if (lane >= block.y) {
+      MonochromeSpriteVertexOutput empty = {};
+      empty.position = float4(2, 2, 0, 1);
+      return empty;
+    }
+    index = block.x + lane;
+    dy = float(as_type<int>(block.z));
+  }
+  MonochromeSprite sprite = sprites[index];
+  sprite.bounds.origin.y += dy;
   float4 device_position =
       to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation, viewport_size);
   float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,

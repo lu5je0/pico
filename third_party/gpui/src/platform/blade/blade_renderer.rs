@@ -89,6 +89,7 @@ struct ShaderMonoSpritesData {
     s_sprite: gpu::Sampler,
     b_mono_sprites: gpu::BufferPiece,
     b_terminal_ramps: gpu::BufferPiece,
+    b_grid_blocks: gpu::BufferPiece,
 }
 
 #[derive(blade_macros::ShaderData)]
@@ -333,6 +334,9 @@ pub struct BladeRenderer {
     last_sync_point: Option<gpu::SyncPoint>,
     pipelines: BladePipelines,
     instance_belt: BufferBelt,
+    // draw() waits for the previous submission before returning, so the
+    // other buffer is always available without a new GPU synchronization.
+    grids: [(crate::terminal_grid::Grid, Option<gpu::Buffer>); 2],
     atlas: Arc<BladeAtlas>,
     atlas_sampler: gpu::Sampler,
     #[cfg(target_os = "macos")]
@@ -419,6 +423,7 @@ impl BladeRenderer {
             last_sync_point: None,
             pipelines,
             instance_belt,
+            grids: Default::default(),
             atlas,
             atlas_sampler,
             #[cfg(target_os = "macos")]
@@ -643,6 +648,11 @@ impl BladeRenderer {
         self.atlas.destroy();
         self.gpu.destroy_sampler(self.atlas_sampler);
         self.instance_belt.destroy(&self.gpu);
+        for (_, buffer) in &mut self.grids {
+            if let Some(buffer) = buffer.take() {
+                self.gpu.destroy_buffer(buffer);
+            }
+        }
         self.gpu.destroy_command_encoder(&mut self.command_encoder);
         self.pipelines.destroy(&self.gpu);
         self.gpu.destroy_surface(&mut self.surface);
@@ -658,6 +668,26 @@ impl BladeRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        self.grids.swap(0, 1);
+        let (grid, buffer) = &mut self.grids[0];
+        // SAFETY: the two slots alternate across completed submissions.
+        unsafe {
+            grid.upload(
+                &scene.terminal_rows,
+                buffer,
+                |old, size| {
+                    if let Some(old) = old {
+                        self.gpu.destroy_buffer(old);
+                    }
+                    self.gpu.create_buffer(gpu::BufferDesc {
+                        name: "terminal grid",
+                        size: size as u64,
+                        memory: gpu::Memory::Shared,
+                    })
+                },
+                |b| b.data(),
+            );
+        }
         self.command_encoder.start();
         self.atlas.before_frame(&mut self.command_encoder);
 
@@ -666,7 +696,10 @@ impl BladeRenderer {
             self.surface.acquire_frame()
         };
         self.command_encoder.init_texture(frame.texture());
-        let ramps = unsafe { self.instance_belt.alloc_typed(scene.ramps.data(), &self.gpu) };
+        let ramps = unsafe {
+            self.instance_belt
+                .alloc_typed(scene.ramps.data(), &self.gpu)
+        };
 
         let globals = GlobalParams {
             viewport_size: [
@@ -789,18 +822,35 @@ impl BladeRenderer {
                     );
                     encoder.draw(0, 4, 0, underlines.len() as u32);
                 }
-                PrimitiveBatch::MonochromeSprites {
-                    texture_id,
-                    sprites,
-                } => {
+                PrimitiveBatch::MonochromeSprites { texture_id, .. }
+                | PrimitiveBatch::Terminal { texture_id, .. } => {
                     let tex_info = self.atlas.get_texture_info(texture_id);
-                    let instance_buf =
-                        unsafe { self.instance_belt.alloc_typed(sprites, &self.gpu) };
+                    let (instance_buf, blocks, count, grid_mode) = match batch {
+                        PrimitiveBatch::Terminal { rows, .. } => {
+                            let (grid, buffer) = &self.grids[0];
+                            let blocks = grid.batch(rows);
+                            (
+                                buffer.as_ref().unwrap().at(0),
+                                unsafe { self.instance_belt.alloc_typed(blocks, &self.gpu) },
+                                blocks.len() * crate::terminal_grid::LANES,
+                                1,
+                            )
+                        }
+                        PrimitiveBatch::MonochromeSprites { sprites, .. } => {
+                            let b = unsafe { self.instance_belt.alloc_typed(sprites, &self.gpu) };
+                            (b, b, sprites.len(), 0)
+                        }
+                        _ => unreachable!(),
+                    };
                     let mut encoder = pass.with(&self.pipelines.mono_sprites);
                     encoder.bind(
                         0,
                         &ShaderMonoSpritesData {
-                            globals,
+                            globals: GlobalParams {
+                                pad: grid_mode,
+                                ..globals
+                            },
+                            b_grid_blocks: blocks,
                             gamma_ratios: self.rendering_parameters.gamma_ratios,
                             grayscale_enhanced_contrast: self
                                 .rendering_parameters
@@ -811,7 +861,7 @@ impl BladeRenderer {
                             b_terminal_ramps: ramps,
                         },
                     );
-                    encoder.draw(0, 4, 0, sprites.len() as u32);
+                    encoder.draw(0, 4, 0, count as u32);
                 }
                 PrimitiveBatch::PolychromeSprites {
                     texture_id,

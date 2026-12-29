@@ -1,6 +1,7 @@
 // todo("windows"): remove
 #![cfg_attr(windows, allow(dead_code))]
 
+use crate::terminal_grid::{Row as TerminalRow, slot_bit};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,10 @@ pub(crate) struct Scene {
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
     pub(crate) ramps: crate::terminal_ramps::TerminalRamps,
     glyph_runs: Vec<Range<usize>>,
+    pub(crate) terminal_rows: Vec<TerminalRow>,
+    capturing_row: bool,
+    row_glyphs: Vec<MonochromeSprite>,
+    row_slots: u32,
     replay_boundary: std::cell::Cell<usize>,
     pub(crate) polychrome_sprites: Vec<PolychromeSprite>,
     pub(crate) surfaces: Vec<PaintSurface>,
@@ -49,6 +54,7 @@ impl Scene {
         self.monochrome_sprites.clear();
         self.glyph_runs.clear();
         self.ramps.clear();
+        self.terminal_rows.clear();
         self.replay_boundary.set(0);
         self.polychrome_sprites.clear();
         self.surfaces.clear();
@@ -85,9 +91,54 @@ impl Scene {
             .last()
             .copied()
             .unwrap_or_else(|| self.primitive_bounds.insert(clipped));
+        if self.capturing_row {
+            if self
+                .row_glyphs
+                .last()
+                .is_some_and(|g| g.tile.texture_id != sprite.tile.texture_id)
+            {
+                self.flush_row();
+            }
+            self.row_slots |= slot_bit(sprite.text_background);
+            self.row_glyphs.push(sprite);
+            return;
+        }
         let index = self.monochrome_sprites.len();
         self.monochrome_sprites.push(sprite);
         self.record_glyphs(index);
+    }
+
+    pub fn begin_row(&mut self) {
+        debug_assert!(!self.capturing_row && !self.layer_stack.is_empty());
+        self.capturing_row = true;
+    }
+
+    pub fn end_row(&mut self) {
+        self.flush_row();
+        self.capturing_row = false;
+    }
+
+    fn flush_row(&mut self) {
+        if !self.row_glyphs.is_empty() {
+            let row = TerminalRow::new(
+                std::mem::take(&mut self.row_glyphs),
+                std::mem::take(&mut self.row_slots),
+            );
+            self.record_row(row);
+        }
+    }
+
+    fn record_row(&mut self, mut row: TerminalRow) {
+        row.operation = self.paint_operations.len();
+        self.paint_operations
+            .push(PaintOperation::Terminal(self.terminal_rows.len()));
+        self.terminal_rows.push(row);
+    }
+
+    fn replay_terminal(&mut self, prev: &Scene, index: usize, dy: i32) {
+        let order = *self.layer_stack.last().expect("terminal layer");
+        let row = prev.terminal_rows[index].replay(order, dy, &mut self.ramps, &prev.ramps);
+        self.record_row(row);
     }
 
     fn record_glyphs(&mut self, start: usize) {
@@ -157,17 +208,15 @@ impl Scene {
     pub(crate) fn replay_row(&mut self, range: Range<usize>, prev: &Scene, dy: i32) -> bool {
         if dy == 0 {
             self.replay(range, prev);
-        } else if let [PaintOperation::Glyphs(run)] = &prev.paint_operations[range]
-            && let Some(&order) = self.layer_stack.last()
-        {
-            self.append_glyphs(prev, run.clone(), order, dy);
+        } else if let [PaintOperation::Terminal(index)] = &prev.paint_operations[range] {
+            self.replay_terminal(prev, *index, dy);
         } else {
             return false;
         }
         true
     }
 
-    fn append_glyphs(&mut self, prev: &Scene, run: Range<usize>, order: DrawOrder, dy: i32) {
+    fn append_glyphs(&mut self, prev: &Scene, run: Range<usize>, order: DrawOrder) {
         let start = self.monochrome_sprites.len();
         self.monochrome_sprites
             .extend(
@@ -176,7 +225,7 @@ impl Scene {
                     .cloned()
                     .map(|mut sprite| {
                         sprite.order = order;
-                        sprite.bounds.origin.y.0 += dy as f32;
+
                         #[cfg(not(target_os = "android"))]
                         self.ramps.replay(&prev.ramps, &mut sprite.text_background);
                         sprite
@@ -193,7 +242,7 @@ impl Scene {
                 // run once, preserving boundaries for next frame's replay.
                 PaintOperation::Glyphs(range) if !self.layer_stack.is_empty() => {
                     let order = *self.layer_stack.last().unwrap();
-                    self.append_glyphs(prev_scene, range.clone(), order, 0);
+                    self.append_glyphs(prev_scene, range.clone(), order);
                 }
                 PaintOperation::Glyphs(range) => {
                     for sprite in &prev_scene.monochrome_sprites[range.clone()] {
@@ -204,6 +253,7 @@ impl Scene {
                         self.insert_glyph(sprite);
                     }
                 }
+                PaintOperation::Terminal(i) => self.replay_terminal(prev_scene, *i, 0),
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
@@ -212,6 +262,12 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
+        self.terminal_rows
+            .sort_by_key(|r| (r.order, r.texture.index));
+        // Cached paint ranges reference operations, even after batch sorting.
+        for (i, row) in self.terminal_rows.iter().enumerate() {
+            self.paint_operations[row.operation] = PaintOperation::Terminal(i);
+        }
         self.shadows.sort_by_key(|shadow| shadow.order);
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
@@ -256,6 +312,8 @@ impl Scene {
             underlines_iter: self.underlines.iter().peekable(),
             monochrome_sprites: &self.monochrome_sprites,
             glyph_runs: self.glyph_runs.iter().peekable(),
+            terminal_rows: &self.terminal_rows,
+            terminal_start: 0,
             polychrome_sprites: &self.polychrome_sprites,
             polychrome_sprites_start: 0,
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
@@ -280,6 +338,7 @@ pub(crate) enum PrimitiveKind {
     Quad,
     Path,
     Underline,
+    Terminal,
     MonochromeSprite,
     PolychromeSprite,
     Surface,
@@ -287,6 +346,7 @@ pub(crate) enum PrimitiveKind {
 
 pub(crate) enum PaintOperation {
     Glyphs(Range<usize>),
+    Terminal(usize),
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
@@ -351,6 +411,8 @@ struct BatchIterator<'a> {
     underlines_iter: Peekable<slice::Iter<'a, Underline>>,
     monochrome_sprites: &'a [MonochromeSprite],
     glyph_runs: Peekable<slice::Iter<'a, Range<usize>>>,
+    terminal_rows: &'a [TerminalRow],
+    terminal_start: usize,
     polychrome_sprites: &'a [PolychromeSprite],
     polychrome_sprites_start: usize,
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
@@ -364,6 +426,10 @@ impl<'a> Iterator for BatchIterator<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut orders_and_kinds = [
+            (
+                self.terminal_rows.get(self.terminal_start).map(|r| r.order),
+                PrimitiveKind::Terminal,
+            ),
             (
                 self.shadows_iter.peek().map(|s| s.order),
                 PrimitiveKind::Shadow,
@@ -460,6 +526,24 @@ impl<'a> Iterator for BatchIterator<'a> {
                     &self.underlines[underlines_start..underlines_end],
                 ))
             }
+            PrimitiveKind::Terminal => {
+                let start = self.terminal_start;
+                let texture_id = self.terminal_rows[start].texture;
+                self.terminal_start += 1;
+                while self
+                    .terminal_rows
+                    .get(self.terminal_start)
+                    .is_some_and(|row| {
+                        (row.order, batch_kind) < max_order_and_kind && row.texture == texture_id
+                    })
+                {
+                    self.terminal_start += 1;
+                }
+                Some(PrimitiveBatch::Terminal {
+                    texture_id,
+                    rows: start..self.terminal_start,
+                })
+            }
             PrimitiveKind::MonochromeSprite => {
                 let mut run = self.glyph_runs.next().unwrap().clone();
                 let texture_id = self.monochrome_sprites[run.start].tile.texture_id;
@@ -530,6 +614,10 @@ pub(crate) enum PrimitiveBatch<'a> {
     Quads(&'a [Quad]),
     Paths(&'a [Path<ScaledPixels>]),
     Underlines(&'a [Underline]),
+    Terminal {
+        texture_id: AtlasTextureId,
+        rows: Range<usize>,
+    },
     MonochromeSprites {
         texture_id: AtlasTextureId,
         sprites: &'a [MonochromeSprite],

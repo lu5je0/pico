@@ -3105,7 +3105,9 @@ impl Window {
                 )
         });
         if !reused {
+            self.next_frame.scene.begin_row();
             paint(self);
+            self.next_frame.scene.end_row();
         }
         *cache = Some(CachedGlyphs {
             window,

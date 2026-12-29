@@ -1,8 +1,8 @@
 use super::metal_atlas::MetalAtlas;
 use crate::{
-    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, MonochromeSprite, PaintSurface,
-    Path, Point, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size,
-    Surface, Underline, point, size,
+    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
+    PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, Surface, Underline,
+    point, size,
 };
 use anyhow::Result;
 use block::ConcreteBlock;
@@ -53,7 +53,7 @@ pub unsafe fn new_renderer(
 
 pub(crate) struct InstanceBufferPool {
     buffer_size: usize,
-    buffers: Vec<metal::Buffer>,
+    buffers: Vec<InstanceBuffer>,
 }
 
 impl Default for InstanceBufferPool {
@@ -67,6 +67,8 @@ impl Default for InstanceBufferPool {
 
 pub(crate) struct InstanceBuffer {
     metal_buffer: metal::Buffer,
+    grid: crate::terminal_grid::Grid,
+    terminal: Option<metal::Buffer>,
     size: usize,
 }
 
@@ -77,21 +79,20 @@ impl InstanceBufferPool {
     }
 
     pub(crate) fn acquire(&mut self, device: &metal::Device) -> InstanceBuffer {
-        let buffer = self.buffers.pop().unwrap_or_else(|| {
-            device.new_buffer(
+        self.buffers.pop().unwrap_or_else(|| InstanceBuffer {
+            metal_buffer: device.new_buffer(
                 self.buffer_size as u64,
                 MTLResourceOptions::StorageModeManaged,
-            )
-        });
-        InstanceBuffer {
-            metal_buffer: buffer,
+            ),
             size: self.buffer_size,
-        }
+            grid: Default::default(),
+            terminal: None,
+        })
     }
 
     pub(crate) fn release(&mut self, buffer: InstanceBuffer) {
         if buffer.size == self.buffer_size {
-            self.buffers.push(buffer.metal_buffer)
+            self.buffers.push(buffer)
         }
     }
 }
@@ -438,6 +439,19 @@ impl MetalRenderer {
         if instance_offset > instance_buffer.size {
             anyhow::bail!("terminal ramps exceed instance buffer");
         }
+        // The command completion handler returns the whole slot to the pool.
+        // Shared storage is coherent on Apple silicon.
+        unsafe {
+            instance_buffer.grid.upload(
+                &scene.terminal_rows,
+                &mut instance_buffer.terminal,
+                |_, bytes| {
+                    self.device
+                        .new_buffer(bytes as u64, MTLResourceOptions::StorageModeShared)
+                },
+                |buffer| buffer.contents().cast(),
+            );
+        }
         // All monochrome batches share this prefix, including across render passes.
         unsafe {
             ptr::copy_nonoverlapping(
@@ -512,12 +526,10 @@ impl MetalRenderer {
                     viewport_size,
                     command_encoder,
                 ),
-                PrimitiveBatch::MonochromeSprites {
+                PrimitiveBatch::MonochromeSprites { texture_id, .. }
+                | PrimitiveBatch::Terminal { texture_id, .. } => self.draw_monochrome_sprites(
                     texture_id,
-                    sprites,
-                } => self.draw_monochrome_sprites(
-                    texture_id,
-                    sprites,
+                    batch,
                     instance_buffer,
                     &mut instance_offset,
                     viewport_size,
@@ -930,26 +942,46 @@ impl MetalRenderer {
     fn draw_monochrome_sprites(
         &self,
         texture_id: AtlasTextureId,
-        sprites: &[MonochromeSprite],
+        batch: PrimitiveBatch<'_>,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport_size: Size<DevicePixels>,
         command_encoder: &metal::RenderCommandEncoderRef,
     ) -> bool {
-        if sprites.is_empty() {
+        let (src, bytes, count, grid) = match batch {
+            PrimitiveBatch::Terminal { rows, .. } => {
+                let blocks = instance_buffer.grid.batch(rows);
+                (
+                    blocks.as_ptr().cast::<u8>(),
+                    mem::size_of_val(blocks),
+                    blocks.len() * crate::terminal_grid::LANES,
+                    true,
+                )
+            }
+            PrimitiveBatch::MonochromeSprites { sprites, .. } => (
+                sprites.as_ptr().cast::<u8>(),
+                mem::size_of_val(sprites),
+                sprites.len(),
+                false,
+            ),
+            _ => unreachable!(),
+        };
+        if count == 0 {
             return true;
         }
         align_offset(instance_offset);
-
-        let sprite_bytes_len = mem::size_of_val(sprites);
-        let buffer_contents =
-            unsafe { (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset) };
-
-        let next_offset = *instance_offset + sprite_bytes_len;
+        let next_offset = *instance_offset + bytes;
         if next_offset > instance_buffer.size {
             return false;
         }
-
+        unsafe {
+            let dest = instance_buffer
+                .metal_buffer
+                .contents()
+                .cast::<u8>()
+                .add(*instance_offset);
+            ptr::copy_nonoverlapping(src, dest, bytes);
+        }
         let texture = self.sprite_atlas.metal_texture(texture_id);
         let texture_size = size(
             DevicePixels(texture.width() as i32),
@@ -961,8 +993,24 @@ impl MetalRenderer {
             Some(&self.unit_vertices),
             0,
         );
+        let index = if grid {
+            command_encoder.set_vertex_buffer(
+                SpriteInputIndex::Sprites as u64,
+                instance_buffer.terminal.as_deref(),
+                0,
+            );
+            SpriteInputIndex::GridBlocks
+        } else {
+            let marker = [0u32; 4];
+            command_encoder.set_vertex_bytes(
+                SpriteInputIndex::GridBlocks as u64,
+                mem::size_of_val(&marker) as u64,
+                marker.as_ptr().cast(),
+            );
+            SpriteInputIndex::Sprites
+        };
         command_encoder.set_vertex_buffer(
-            SpriteInputIndex::Sprites as u64,
+            index as u64,
             Some(&instance_buffer.metal_buffer),
             *instance_offset as u64,
         );
@@ -983,19 +1031,11 @@ impl MetalRenderer {
         );
         command_encoder.set_fragment_texture(SpriteInputIndex::AtlasTexture as u64, Some(&texture));
 
-        unsafe {
-            ptr::copy_nonoverlapping(
-                sprites.as_ptr() as *const u8,
-                buffer_contents,
-                sprite_bytes_len,
-            );
-        }
-
         command_encoder.draw_primitives_instanced(
             metal::MTLPrimitiveType::Triangle,
             0,
             6,
-            sprites.len() as u64,
+            count as u64,
         );
         *instance_offset = next_offset;
         true
@@ -1343,6 +1383,7 @@ enum SpriteInputIndex {
     AtlasTextureSize = 3,
     AtlasTexture = 4,
     TerminalRamps = 5,
+    GridBlocks = 6,
 }
 
 #[repr(C)]

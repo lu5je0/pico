@@ -35,6 +35,7 @@ pub mod android;
 pub mod prelude;
 mod scene;
 mod terminal_ramps;
+mod terminal_grid;
 mod shared_string;
 mod shared_uri;
 mod style;
