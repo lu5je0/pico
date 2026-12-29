@@ -132,6 +132,18 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
         float left,top,cw,ch,font;
         boolean composing;
         final ArrayList<KittyGraphics.Placement> images=new ArrayList<>();
+
+        void releaseImages(){
+            for(KittyGraphics.Placement p:images)p.image.readers.decrementAndGet();
+            images.clear();
+        }
+        void setImages(KittyGraphics source){
+            releaseImages();
+            for(KittyGraphics.Placement p:source.visible){
+                p.image.readers.incrementAndGet();
+                images.add(p);
+            }
+        }
     }
     private final Object lock=new Object();
     private Frame pending=new Frame(),current=new Frame();
@@ -140,7 +152,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
     private final Runnable onFailure;
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG);
     private final LongSparseArray<Long> glyphs=new LongSparseArray<>();
-    private final IdentityHashMap<Bitmap,Integer> textures=new IdentityHashMap<>();
+    private final IdentityHashMap<KittyGraphics.Image,Integer> textures=new IdentityHashMap<>();
     private final int[] names=new int[1];
     private final char[] text=new char[4];
     private int width,height,program,instances,atlas,extent,tileW,tileH,pad,baseline;
@@ -170,6 +182,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
         // GLSurfaceView joins the GL thread here. A hidden tab keeps its VT,
         // but no longer needs a second copy of its grid or image references.
         super.onDetachedFromWindow();
+        current.releaseImages(); pending.releaseImages();
         current=new Frame(); pending=new Frame(); changed=false;
         cached=false;
         textures.clear(); glyphs.clear();
@@ -189,7 +202,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
             if(f.composing)overlay(f.cells,cols,rows,composing);
             f.cols=cols; f.rows=rows; f.left=left; f.top=top; f.cw=cw; f.ch=ch;
             f.font=font; f.stroke=stroke; f.beam=beam; f.extras=extras;
-            f.images.clear(); f.images.addAll(images.visible);
+            f.setImages(images);
             changed=true;
         }
         requestRender();
@@ -357,12 +370,12 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
         glUniform1i(imageMode,1);
         for(KittyGraphics.Placement p:f.images){
             if(p.layer!=layer)continue;
-            Bitmap b=p.bitmap;
-            Integer id=textures.get(b);
+            Bitmap b=p.image.bitmap;
+            Integer id=textures.get(p.image);
             if(id==null){
                 id=texture(GL_LINEAR);
                 GLUtils.texImage2D(GL_TEXTURE_2D,0,b,0);
-                textures.put(b,id);
+                textures.put(p.image,id);
             }else glBindTexture(GL_TEXTURE_2D,id);
             RectF c=p.cells;
             Rect r=p.source;
@@ -419,8 +432,23 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
     }
 
     private void render(Frame f) {
+        // A new browser frame usually replaces exactly one same-size texture.
+        // Keep its allocation; an unchanged generation never needs an upload.
+        if(textures.size()==1 && f.images.size()==1){
+            KittyGraphics.Image image=f.images.get(0).image;
+            if(!textures.containsKey(image)){
+                KittyGraphics.Image old=textures.keySet().iterator().next();
+                Bitmap b=image.bitmap;
+                if(old.fits(b.getWidth(),b.getHeight())){
+                    int id=textures.remove(old);
+                    glBindTexture(GL_TEXTURE_2D,id);
+                    GLUtils.texSubImage2D(GL_TEXTURE_2D,0,0,0,b);
+                    textures.put(image,id);
+                }
+            }
+        }
         if(!textures.isEmpty())textures.entrySet().removeIf(entry->{
-            for(KittyGraphics.Placement p:f.images)if(p.bitmap==entry.getKey())return false;
+            for(KittyGraphics.Placement p:f.images)if(p.image==entry.getKey())return false;
             names[0]=entry.getValue();glDeleteTextures(1,names,0);return true;
         });
         int extraCount=f.extras==null?0:f.extras.length/4;
@@ -517,7 +545,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
             if(changed){
                 damage(pending,current);
                 Frame tmp=current;current=pending;pending=tmp;
-                pending.images.clear();
+                pending.releaseImages();
                 changed=false;
             }else{
                 firstRow=0;endRow=cached?0:current.rows;

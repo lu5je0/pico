@@ -83,7 +83,6 @@ public final class MainActivity extends Ui {
     private Runnable arrangeTabs;
     private KeyboardView keyboard;
     private Tab systemInput;
-    private View returnKeyboard;
     private boolean imeShown;
     private LinearLayout zoomBox;
     private ScrollView list;
@@ -1687,9 +1686,6 @@ public final class MainActivity extends Ui {
             });
             applyKeyboardSpacing();
             keyboard.setIme(selected.ime);add(p,keyboard,-1,-2);
-            returnKeyboard=link("返回内置键盘",this::leaveSystemInput);
-            returnKeyboard.setVisibility(View.GONE);
-            add(p,returnKeyboard,-1,38);
             if(selected.ime)selected.changed();
         } else add(p,link("显示键盘",()->{currentTab.hidden=false;terminal();}),-1,42);
         selected.display.requestFocus();
@@ -1704,7 +1700,6 @@ public final class MainActivity extends Ui {
         systemInput=tab;
         imeShown=false;
         keyboard.setVisibility(View.GONE);
-        returnKeyboard.setVisibility(View.VISIBLE);
         TerminalView view=tab.display;
         view.preedit("");
         view.requestFocus();
@@ -1720,7 +1715,6 @@ public final class MainActivity extends Ui {
         imeShown=false;
         tab.display.useSystemIme(false);
         hideIme();
-        returnKeyboard.setVisibility(View.GONE);
         keyboard.setVisibility(View.VISIBLE);
         if(tab==currentTab&&tab.ime&&!tab.closed)tab.changed();
     }

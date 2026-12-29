@@ -825,6 +825,17 @@ pub struct CachedGlyphs {
     range: std::ops::Range<usize>,
 }
 
+// A canvas contributes scene commands and optionally cursor requests. Its
+// hitboxes, listeners, layout, focus and input handler belong to a full frame.
+struct DynamicCanvas {
+    signal: EntityId,
+    scene: Range<usize>,
+    cursors: Range<usize>,
+    mask: ContentMask<Pixels>,
+    opacity: f32,
+    paint: Box<dyn Fn(&mut Window, &mut App)>,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -835,6 +846,8 @@ pub struct Window {
     sprite_atlas: Arc<dyn PlatformAtlas>,
     // Glyph tiles live for the lifetime of this atlas. Never cache removable images.
     paint_generation: u64,
+    canvases: Vec<DynamicCanvas>,
+    repainted: bool,
     mask_tiles: Vec<Option<(u64, crate::AtlasTile)>>,
     glyph_tiles: Vec<Option<(RenderGlyphParams, Point<ScaledPixels>, crate::AtlasTile)>>,
     text_system: Arc<WindowTextSystem>,
@@ -1229,6 +1242,8 @@ impl Window {
             display_id,
             sprite_atlas,
             paint_generation: 0,
+            canvases: Vec::new(),
+            repainted: false,
             mask_tiles: vec![None; 1024],
             glyph_tiles: vec![None; 1024],
             text_system,
@@ -1975,6 +1990,17 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        self.next_frame
+            .scene
+            .ramps
+            .align(&self.rendered_frame.scene.ramps);
+        if self.only_canvas_changes(cx) {
+            self.repaint_canvases(cx);
+            return ArenaClearNeeded;
+        }
+        self.canvases.clear();
+        // Cached view ranges after a canvas may have moved during repaint.
+        self.refreshing |= mem::take(&mut self.repainted);
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -2057,6 +2083,101 @@ impl Window {
         );
         let mut entities_ref = cx.entities.accessed_entities.borrow_mut();
         mem::swap(&mut entities, entities_ref.deref_mut());
+    }
+
+    /// Record a paint-only canvas. Notify the dedicated signal only when
+    /// geometry and interaction are unchanged. Other notifications continue
+    /// to run a full draw. The callback may draw and request a cursor, but
+    /// must not register listeners, lay out elements or nest other canvases.
+    pub fn paint_dynamic_canvas(
+        &mut self,
+        signal: &Entity<()>,
+        cx: &mut App,
+        paint: impl Fn(&mut Window, &mut App) + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        signal.read(cx);
+        let start = self.next_frame.scene.len();
+        let cursor = self.next_frame.cursor_styles.len();
+        paint(self, cx);
+        self.canvases.push(DynamicCanvas {
+            signal: signal.entity_id(),
+            scene: start..self.next_frame.scene.len(),
+            cursors: cursor..self.next_frame.cursor_styles.len(),
+            mask: self.content_mask(),
+            opacity: self.element_opacity(),
+            paint: Box::new(paint),
+        });
+    }
+
+    fn only_canvas_changes(&self, cx: &App) -> bool {
+        if self.refreshing
+            || self.canvases.is_empty()
+            || self.prompt.is_some()
+            || cx.active_drag.is_some()
+            || self.focus != self.rendered_frame.focus
+            || self.active.get() != self.rendered_frame.window_active
+        {
+            return false;
+        }
+        let invalid = self.invalidator.inner.borrow();
+        !invalid.dirty_views.is_empty()
+            && invalid
+                .dirty_views
+                .iter()
+                .all(|id| self.canvases.iter().any(|c| c.signal == *id))
+    }
+
+    fn repaint_canvases(&mut self, cx: &mut App) {
+        // Keep the dispatch tree, entity subscriptions and native IME handler.
+        // Only the scene and the canvases' cursor requests are replaced.
+        {
+            let mut invalid = self.invalidator.inner.borrow_mut();
+            invalid.dirty_views.clear();
+            invalid.dirty = false;
+            invalid.draw_phase = DrawPhase::Paint;
+        }
+        let mut canvases = mem::take(&mut self.canvases);
+        let mut previous = 0;
+        let mut cursor_shift = 0isize;
+        for canvas in &mut canvases {
+            self.next_frame
+                .scene
+                .replay(previous..canvas.scene.start, &self.rendered_frame.scene);
+            previous = canvas.scene.end;
+            let start = self.next_frame.scene.len();
+            self.with_content_mask(Some(canvas.mask.clone()), |w| {
+                w.with_element_opacity(Some(canvas.opacity), |w| (canvas.paint)(w, cx))
+            });
+            canvas.scene = start..self.next_frame.scene.len();
+            let old = canvas.cursors.len();
+            let first = canvas
+                .cursors
+                .start
+                .checked_add_signed(cursor_shift)
+                .unwrap();
+            let count = self.next_frame.cursor_styles.len();
+            if old + count > 0 {
+                self.rendered_frame
+                    .cursor_styles
+                    .splice(first..first + old, self.next_frame.cursor_styles.drain(..));
+            }
+            canvas.cursors = first..first + count;
+            cursor_shift += count as isize - old as isize;
+        }
+        self.canvases = canvases;
+        self.next_frame.scene.replay(
+            previous..self.rendered_frame.scene.len(),
+            &self.rendered_frame.scene,
+        );
+        self.next_frame.scene.finish();
+        mem::swap(&mut self.rendered_frame.scene, &mut self.next_frame.scene);
+        self.next_frame.scene.clear();
+        self.paint_generation = self.paint_generation.wrapping_add(1);
+        self.repainted = true;
+        self.reset_cursor_style(cx);
+        self.invalidator.set_phase(DrawPhase::None);
+        self.needs_present.set(true);
     }
 
     fn invalidate_entities(&mut self) {

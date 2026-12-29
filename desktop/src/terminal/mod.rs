@@ -98,6 +98,8 @@ pub struct Pane {
     textures: render::Textures,
     glyphs: render::GlyphCache,
     repaint: Repaint,
+    pixels: Entity<()>,
+    drawn_mouse_mode: bool,
     transfer: Option<transfer::TransferCard>,
     last_title: String,
     vt: Terminal,
@@ -154,6 +156,8 @@ impl Pane {
             textures: render::Textures::default(),
             glyphs: Default::default(),
             repaint: Repaint::default(),
+            pixels: cx.new(|_| ()),
+            drawn_mouse_mode: false,
             transfer: None,
             last_title: String::new(),
             target,
@@ -371,15 +375,20 @@ impl Pane {
         // Snapshot lazily, once at the next actual paint. A subsequent PTY
         // update can replace this frame without another GPUI notification.
         self.frame = None;
+        let mut layout = self.exit.is_some() || self.tracks_mouse() != self.drawn_mouse_mode;
         if self.is_local() {
             let title = self.vt.title();
             if title != self.last_title {
                 self.last_title = title;
+                layout = true;
                 cx.emit(Notice::Changed);
             }
         }
-        if self.repaint.request() {
+        let first = self.repaint.request();
+        if layout {
             cx.notify();
+        } else if first {
+            App::notify(cx, self.pixels.entity_id());
         }
     }
 

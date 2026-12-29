@@ -376,6 +376,9 @@ impl Pane {
             let cols = frame.cols as usize;
             w.paint_layer(area, |w| {
                 for (row, cells) in frame.cells.chunks(cols).enumerate() {
+                    if sel.is_none() && frame.background_rows[row / 64] & (1 << (row % 64)) == 0 {
+                        continue;
+                    }
                     let mut x = 0;
                     while x < cols {
                         let chosen = |idx: usize| {
@@ -596,6 +599,8 @@ impl Pane {
 impl Render for Pane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        let pixels = self.pixels.clone();
+        self.drawn_mouse_mode = self.tracks_mouse();
         let focus = self.focus.clone();
         div()
             .id("pty")
@@ -603,7 +608,7 @@ impl Render for Pane {
             .size_full()
             .overflow_hidden()
             .track_focus(&focus)
-            .when(!self.tracks_mouse(), |el| el.cursor_text())
+            .when(!self.drawn_mouse_mode, |el| el.cursor_text())
             .p(px(self.padding))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::down))
@@ -632,12 +637,14 @@ impl Render for Pane {
                             );
                         }
                         w.with_content_mask(Some(ContentMask { bounds }), |w| {
-                            entity.update(cx, |p, cx| {
-                                p.paint(bounds, w, cx);
-                                p.link_hover = p.link_at(w.mouse_position()).is_some();
-                                if p.link_hover {
-                                    w.set_cursor_style(CursorStyle::PointingHand, &hitbox);
-                                }
+                            w.paint_dynamic_canvas(&pixels, cx, move |w, cx| {
+                                entity.update(cx, |p, cx| {
+                                    p.paint(bounds, w, cx);
+                                    p.link_hover = p.link_at(w.mouse_position()).is_some();
+                                    if p.link_hover {
+                                        w.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+                                    }
+                                })
                             })
                         });
                     },

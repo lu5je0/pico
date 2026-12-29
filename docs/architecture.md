@@ -8,7 +8,8 @@
 | --- | --- | --- |
 | 桌面窗口、标签、分屏、设置 | [desktop/src/app](../desktop/src/app/) | 桌面测试与实际窗口 |
 | 三端终端字形、基线和缓存 | [pico-raster](../shared/pico-raster/) 和 [内置字体](../shared/assets/) | 在 desktop 目录执行 `cargo test --locked -p pico-raster` |
-| 网格绘制、鼠标、输入法、VT | [desktop/src/terminal](../desktop/src/terminal/) 和 [C 桥](../desktop/native/vt.c) | 字符、图片和坐标单测 |
+| 三端 Kitty 图片定位、裁剪、转色 | [图片读取](../shared/kitty_image.h) 和 [像素转换](../shared/image_pixels.h) | [跨架构像素测试](../desktop/tests/image_pixels.c) |
+| 桌面网格绘制、鼠标、输入法、VT | [desktop/src/terminal](../desktop/src/terminal/) 和 [C 桥](../desktop/native/vt.c) | 字符、图片和坐标单测 |
 | Linux PTY、OpenSSH、密钥环和发现 | [desktop/src/transport](../desktop/src/transport/) | 传输单测、回环 SSH |
 | 手机界面、连接、中文输入、文件传输 | [Android 源码](../android/src/main/java/io/pico/android/) | [Android 主机测试](../android/README.md#主机测试) 与模拟器 |
 | Android 终端绘制 | [GPUI 场景桥接](../android/gpui/src/lib.rs)、[OpenGL ES 后端](../android/src/main/java/io/pico/android/GpuiGrid.java) | [重建与像素检查](../android/README.md#终端绘制) |
@@ -21,6 +22,12 @@
 | 跨端字体及其许可 | [shared/assets](../shared/assets/) | 成品资源校验 |
 
 ## 客户端边界
+
+三端共用终端渲染逻辑，具体约定见 [AGENTS.md](../AGENTS.md)。以 Kitty 图片为例，libghostty 解析协议，`pico_next_image` 计算可见位置，`pico_read_image` 校验源数据，`pico_copy_pixels` 按目标格式和行跨度转换像素。桌面端向 GPUI 提交 BGRA，Android 为 OpenGL ES 上传预乘透明度的 RGBA。两种输出格式都由同一模块生成，ARM64 使用 NEON，支持 AVX2 的 x86-64 处理器使用 AVX2。新增指令集实现时，运行同一组裁剪、透明度和行跨度测试。
+
+文字网格由三端共用的 [terminal_cells.h](../shared/terminal_cells.h) 从 libghostty 的脏行读取。每个终端只缓存原始单元格自身能确定的字段。样式编号只在当前行内复用，换行后重新解析颜色。组合字符的附加码点也必须从当前单元格读取。桌面端以解析后的内容逐行比对滚动，只有文字、颜色、宽度和修饰完全相同时才搬移旧行。未绘制的中间快照不能充当上一帧的 GPU 缓存。
+
+桌面端用独立的通知标记终端画面变化。如果一帧只有画面变化，GPUI 重放窗口静态部分的绘制指令，在原有裁剪范围内重绘终端，保留命中区域、焦点和输入法处理器。需要变更元素树、命中区域或事件监听器时必须通知视图本身。例如标题、鼠标上报模式和退出状态发生变化时需要完整布局。颜色表尽量保持相同的槽位，避免滚屏时仅因颜色出现的顺序改变就要重新上传整行字形。
 
 桌面程序的 [main.rs](../desktop/src/main.rs) 负责命令行参数、密码助手和 GPUI 引导。窗口拥有标签和分屏树，每个终端面板独立拥有一个 VT、一条 PTY 连接和一份可绘制画面。窗口只处理菜单和会话动作。网络、凭据请求和子进程读写在后台执行，终端按收到的顺序消费事件。扩展到其他平台时，优先替换 [Unix 进程管理](../desktop/src/transport/linux.rs)、凭据后端和原生库构建目标，复用键位、分屏与终端几何计算。
 

@@ -131,6 +131,9 @@ stdenv.mkDerivation (
           ../shared/pico-raster/Cargo.toml
           ../shared/pico-raster/src
           ../shared/clipboard.h
+          ../shared/kitty_image.h
+          ../shared/image_pixels.h
+          ../shared/terminal_cells.h
           ../shared/multiple_cursors.h
           ../shared/assets
           ../server/assets/relay

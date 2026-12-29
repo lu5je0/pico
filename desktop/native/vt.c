@@ -6,12 +6,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__aarch64__) && defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
+#include "../../shared/kitty_image.h"
 
-enum { BOLD=1, ITALIC=2, UNDERLINE=4, STRIKE=8, SPACER=16, WIDE=32, WRAP=64, MAX_REPLY=1024*1024 };
-enum { MAX_IMAGE_BYTES=24*1024*1024, MAX_IMAGE_SIDE=8192, MAX_PLACEMENTS=2048 };
+#include "../../shared/terminal_cells.h"
+enum { MAX_REPLY=1024*1024 };
 
 #include "../../shared/multiple_cursors.h"
 
@@ -29,17 +27,10 @@ typedef struct {
     uint8_t shape;
     bool pending_wrap;
     // dimensions() caps the grid at 1024 rows.
-    uint64_t dirty[16], image_generation;
+    uint64_t dirty[16], from_below[16], image_generation;
     const PicoExtra *extras;
     size_t extra_count;
 } FrameInfo;
-
-typedef struct {
-    uint64_t generation;
-    uint32_t id;
-    int32_t x, y, z;
-    uint32_t width, height, sx, sy, sw, sh;
-} ImageInfo;
 
 typedef struct {
     GhosttyAllocator allocator;
@@ -47,6 +38,7 @@ typedef struct {
     GhosttyTerminal terminal;
     const PicoClipboard *clipboard;
     PicoMulti multi;
+    PicoCells decoded;
     GhosttyRenderState render;
     GhosttyRenderStateRowIterator row;
     GhosttyRenderStateRowCells cells;
@@ -153,20 +145,11 @@ static GhosttyColorRgb rgb(uint32_t c) {
     return (GhosttyColorRgb){ (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c };
 }
 
-static uint32_t pack(GhosttyColorRgb c) {
-    return ((uint32_t)c.r << 16) | ((uint32_t)c.g << 8) | c.b;
-}
-
 extern bool paw_decode_png(const uint8_t *data, size_t len, uint8_t *rgba,
                            uint32_t width, uint32_t height);
 
 static uint32_t png_dimension(const uint8_t *p) {
     return ((uint32_t)p[0]<<24) | ((uint32_t)p[1]<<16) | ((uint32_t)p[2]<<8) | p[3];
-}
-
-static bool valid_image(uint32_t width, uint32_t height) {
-    return width && height && width <= MAX_IMAGE_SIDE && height <= MAX_IMAGE_SIDE &&
-           (uint64_t)width * height * 4 <= MAX_IMAGE_BYTES;
 }
 
 static bool decode_png(void *userdata, const GhosttyAllocator *alloc,
@@ -320,9 +303,6 @@ static bool copy_text(GhosttyRenderStateRowCells cells, RenderCell *out) {
         buf.cap = buf.len;
         rc = ghostty_render_state_row_cells_get(
             cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &buf);
-    } else if (out->extra) {
-        free(out->extra);
-        out->extra = NULL;
     }
     if (rc != GHOSTTY_SUCCESS || buf.len > buf.cap) return false;
     out->len = (uint16_t)buf.len;
@@ -334,43 +314,31 @@ static bool render_row(PawVt *v, RenderCell *out, const GhosttyRenderStateColors
     bool wrapped;
     if (ghostty_render_state_row_get(v->row, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &row) != GHOSTTY_SUCCESS ||
         ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, &wrapped) != GHOSTTY_SUCCESS) return false;
-    GhosttyRenderStateRowCells cells = v->cells;
-    if (ghostty_render_state_row_get(v->row, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells) != GHOSTTY_SUCCESS)
-        return false;
+    PicoRow line;
+    if (!pico_row_begin(&line, &v->decoded, v->row, v->cells, colors, v->size.columns)) return false;
     for (uint16_t x = 0; x < v->size.columns; x++, out++) {
-        GhosttyCell raw;
-        GhosttyCellWide wide;
-        GhosttyStyle style;
-        if (!ghostty_render_state_row_cells_next(cells) ||
-            ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw) != GHOSTTY_SUCCESS ||
-            ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &wide) != GHOSTTY_SUCCESS ||
-            ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style) != GHOSTTY_SUCCESS)
-            return false;
-        GhosttyColorRgb fg, bg;
-        if (ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fg) != GHOSTTY_SUCCESS)
-            fg = colors->foreground;
-        if (ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg) != GHOSTTY_SUCCESS)
-            bg = colors->background;
-        GhosttyStyleFlags f = style.flags;
-        if (f & GHOSTTY_STYLE_FLAG_INVERSE) {
-            GhosttyColorRgb saved = fg;
-            fg = bg;
-            bg = saved;
-        }
-        if (f & GHOSTTY_STYLE_FLAG_FAINT)
-            fg = (GhosttyColorRgb){(fg.r+bg.r)/2, (fg.g+bg.g)/2, (fg.b+bg.b)/2};
-        bool spacer = wide == GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GHOSTTY_CELL_WIDE_SPACER_HEAD;
-        out->flags = ((f & GHOSTTY_STYLE_FLAG_BOLD) ? BOLD : 0) |
-                     ((f & GHOSTTY_STYLE_FLAG_ITALIC) ? ITALIC : 0) |
-                     (GHOSTTY_STYLE_UNDERLINE(style) ? UNDERLINE : 0) |
-                     ((f & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) ? STRIKE : 0) |
-                     (spacer ? SPACER : 0) |
-                     (wide == GHOSTTY_CELL_WIDE_WIDE ? WIDE : 0) |
+        const PicoCell *cell = pico_row_cell(&line, x);
+        if (!cell) return false;
+        out->flags = line.paint.flags | cell->flags |
                      (wrapped && x + 1 == v->size.columns ? WRAP : 0);
-        out->bg = pack(bg);
-        out->fg = (f & GHOSTTY_STYLE_FLAG_INVISIBLE) ? out->bg : pack(fg);
-        if (spacer || (f & GHOSTTY_STYLE_FLAG_INVISIBLE)) out->len = 0;
-        else if (!copy_text(cells, out)) return false;
+        out->bg = line.paint.bg;
+        out->fg = line.paint.fg;
+        // Canonicalize unused inline bytes for the exact row comparison.
+        memset(out->text, 0, sizeof(out->text));
+        if (line.paint.hidden || (cell->flags & SPACER)) {
+            out->len = 0;
+        } else if (pico_cluster(cell) || cell->codepoint >= 128) {
+            if (!pico_cluster(cell) && ghostty_render_state_row_cells_select(line.cells,x) != GHOSTTY_SUCCESS)
+                return false;
+            if (!copy_text(line.cells, out)) return false;
+        } else {
+            out->len = cell->codepoint != 0;
+            out->text[0] = (uint8_t)cell->codepoint;
+        }
+        if (out->extra && out->len <= sizeof(out->text)) {
+            free(out->extra);
+            out->extra = NULL;
+        }
     }
     return true;
 }
@@ -427,8 +395,17 @@ const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
     }
     uint16_t y, rendered = 0;
     while (ghostty_render_state_row_iterator_next_dirty(v->row, &y)) {
-        if (y >= rows || !render_row(v, v->cache + (size_t)y * cols, &colors))
-            return NULL;
+        if (y >= rows) return NULL;
+        RenderCell *row = v->cache + (size_t)y * cols;
+        if (!render_row(v, row, &colors)) return NULL;
+        // Compare resolved cells, not page-local style IDs. The next row
+        // must still be the previous snapshot. Non-null overflow pointers
+        // are unique to each cell, so such rows cannot match by accident.
+        size_t below = y + 1;
+        if (!redraw && below < rows &&
+            !(info->dirty[below / 64] & (UINT64_C(1) << (below % 64))) &&
+            memcmp(row, row + cols, cols * sizeof(*row)) == 0)
+            info->from_below[y / 64] |= UINT64_C(1) << (y % 64);
         info->dirty[y / 64] |= UINT64_C(1) << (y % 64);
         rendered++;
     }
@@ -452,80 +429,16 @@ bool paw_vt_images(PawVt *v) {
                                     &v->images) == GHOSTTY_SUCCESS;
 }
 
-#define IDATA(key) GHOSTTY_RENDER_STATE_IMAGE_DATA_##key
-#define GDATA(key) GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_##key
 bool paw_vt_next_image(PawVt *v, ImageInfo *i) {
-    static const GhosttyRenderStateImageData keys[] = {
-        IDATA(PROTOCOL), IDATA(IMAGE_ID), IDATA(IMAGE_GENERATION), IDATA(Z),
-        IDATA(VIEWPORT_COL), IDATA(VIEWPORT_ROW), IDATA(CELL_OFFSET_X), IDATA(CELL_OFFSET_Y),
-        IDATA(PIXEL_WIDTH), IDATA(PIXEL_HEIGHT), IDATA(SOURCE_X), IDATA(SOURCE_Y),
-        IDATA(SOURCE_WIDTH), IDATA(SOURCE_HEIGHT)
-    };
-    while (v->images_left && ghostty_render_state_image_iterator_next(v->images)) {
-        v->images_left--;
-        GhosttyImageProtocol protocol;
-        int32_t col, row;
-        uint32_t dx, dy;
-        void *values[] = {&protocol, &i->id, &i->generation, &i->z, &col, &row, &dx, &dy,
-                          &i->width, &i->height, &i->sx, &i->sy, &i->sw, &i->sh};
-        if (ghostty_render_state_image_get_multi(v->images, sizeof(keys)/sizeof(keys[0]),
-                keys, values, NULL) != GHOSTTY_SUCCESS || protocol != GHOSTTY_IMAGE_PROTOCOL_KITTY)
-            continue;
-        int64_t x = (int64_t)col * v->size.cell_width + dx;
-        int64_t y = (int64_t)row * v->size.cell_height + dy;
-        if (!i->width || !i->height || !valid_image(i->sw, i->sh) ||
-            i->width > 32768 || i->height > 32768 ||
-            x >= (int64_t)v->size.columns * v->size.cell_width ||
-            y >= (int64_t)v->size.rows * v->size.cell_height ||
-            x + i->width <= 0 || y + i->height <= 0) continue;
-        i->x = (int32_t)x;
-        i->y = (int32_t)y;
-        return true;
-    }
-    return false;
+    GhosttyImageLayer layer;
+    return pico_next_image(v->images, &v->images_left, v->size, i, &layer);
 }
 
-// Convert only visible pixels. Each row has its own tail because the source
-// stride may include transparent pixels on either side of the crop.
 static bool copy_bgra_crop(const uint8_t *pixels, uint32_t width, size_t channels,
                            const ImageInfo *i, uint8_t *restrict dst) {
-    uint8_t alpha = 255;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-    uint8x16_t alphas = vdupq_n_u8(255);
-#endif
-    for (uint32_t row = 0; row < i->sh; row++) {
-        const uint8_t *src = pixels + ((size_t)(i->sy + row) * width + i->sx) * channels;
-        uint32_t x = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-        for (; x + 16 <= i->sw; x += 16, dst += 64, src += 16 * channels) {
-            uint8x16x4_t bgra;
-            if (channels == 4) {
-                uint8x16x4_t rgba = vld4q_u8(src);
-                bgra = (uint8x16x4_t){{rgba.val[2], rgba.val[1], rgba.val[0], rgba.val[3]}};
-                alphas = vandq_u8(alphas, rgba.val[3]);
-            } else {
-                uint8x16x3_t rgb = vld3q_u8(src);
-                bgra = (uint8x16x4_t){{rgb.val[2], rgb.val[1], rgb.val[0], vdupq_n_u8(255)}};
-            }
-            vst4q_u8(dst, bgra);
-        }
-#endif
-        // Constant strides also let compilers vectorize non-NEON targets.
-        if (channels == 4) {
-            for (; x < i->sw; x++, dst += 4, src += 4) {
-                dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = src[3];
-                alpha &= src[3];
-            }
-        } else {
-            for (; x < i->sw; x++, dst += 4, src += 3) {
-                dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = 255;
-            }
-        }
-    }
-#if defined(__aarch64__) && defined(__ARM_NEON)
-    alpha &= vminvq_u8(alphas);
-#endif
-    return alpha == 255;
+    const uint8_t *src = pixels + ((size_t)i->sy * width + i->sx) * channels;
+    return pico_copy_pixels(src, (size_t)width * channels, channels, i->sw, i->sh,
+                            dst, (size_t)i->sw * 4, PICO_BGRA);
 }
 
 // Called only on a texture cache miss. Validate the entire transfer before
@@ -535,21 +448,10 @@ bool paw_vt_copy_bgra(PawVt *v, const ImageInfo *i, uint8_t *restrict dst,
     GhosttyKittyGraphics graphics = NULL;
     if (ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics) != GHOSTTY_SUCCESS ||
         !graphics || !valid_image(i->sw, i->sh) || len != (size_t)i->sw*i->sh*4) return false;
-    GhosttyKittyGraphicsImage image = ghostty_kitty_graphics_image(graphics, i->id);
-    GhosttyKittyImageFormat format;
-    GhosttyString data = {0};
-    uint32_t width, height;
-    if (!image ||
-        ghostty_kitty_graphics_image_get(image, GDATA(WIDTH), &width) != GHOSTTY_SUCCESS ||
-        ghostty_kitty_graphics_image_get(image, GDATA(HEIGHT), &height) != GHOSTTY_SUCCESS ||
-        ghostty_kitty_graphics_image_get(image, GDATA(FORMAT), &format) != GHOSTTY_SUCCESS ||
-        ghostty_kitty_graphics_image_get(image, GDATA(PIXELS), &data) != GHOSTTY_SUCCESS ||
-        !valid_image(width, height) ||
-        (uint64_t)i->sx + i->sw > width || (uint64_t)i->sy + i->sh > height) return false;
-    size_t channels = format == GHOSTTY_KITTY_IMAGE_FORMAT_RGBA ? 4 :
-                      format == GHOSTTY_KITTY_IMAGE_FORMAT_RGB ? 3 : 0;
-    if (!channels || !data.ptr || (size_t)width * height * channels != data.len) return false;
-    *opaque = copy_bgra_crop(data.ptr, width, channels, i, dst);
+    PicoImagePixels pixels;
+    if (!pico_read_image(graphics, i->id, &pixels) ||
+        !pico_image_fits(i, pixels.width, pixels.height)) return false;
+    *opaque = copy_bgra_crop(pixels.data, pixels.width, pixels.channels, i, dst);
     return true;
 }
 

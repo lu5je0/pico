@@ -64,6 +64,7 @@ pub struct Frame {
     pub rows: u16,
     /// Exactly rows * cols cells, in row-major order.
     pub cells: Arc<[Cell]>,
+    pub background_rows: [u64; 16],
     /// Glyph-leading viewport coordinates and shape (block = 0, beam = 1, underline = 2).
     pub cursor: Option<(u16, u16, u8)>,
     pub pending_wrap: bool,
@@ -160,6 +161,7 @@ struct FrameInfo {
     shape: u8,
     pending_wrap: bool,
     dirty: [u64; 16],
+    from_below: [u64; 16],
     image_generation: u64,
     extras: *const ExtraCursor,
     extra_count: usize,
@@ -297,6 +299,7 @@ pub struct Terminal {
     pending_paint: [u64; 16],
     from_below: [u64; 16],
     cells: Arc<[Cell]>,
+    background_rows: [u64; 16],
     images: Arc<[Placement]>,
     image_generation: Option<u64>,
     image_cache: ImageCache,
@@ -341,6 +344,7 @@ impl Terminal {
             pending_paint: [u64::MAX; 16],
             from_below: [0; 16],
             cells: Arc::default(),
+            background_rows: [0; 16],
             images: Arc::default(),
             image_generation: None,
             image_cache: ImageCache::new(),
@@ -552,6 +556,7 @@ impl Terminal {
     unsafe fn update_cells(&mut self, raw: &[RenderCell], info: &FrameInfo) {
         if self.cells.len() != raw.len() {
             self.cells = vec![Cell::default(); raw.len()].into();
+            self.background_rows.fill(0);
         } else if info.dirty.iter().all(|bits| *bits == 0) {
             return;
         }
@@ -564,25 +569,33 @@ impl Terminal {
                 continue;
             }
             let start = y * cols;
-            // Process top to bottom: the next row still holds the last
-            // snapshot. Only borrow its paint cache if it has not changed
-            // between paints and will itself be redrawn this frame.
+            // Track non-default backgrounds while the cell data is hot.
+            // Cursor-only frames should never scan the full text buffer.
+            let row_bit = 1 << (y % 64);
+            self.background_rows[y / 64] &= !row_bit;
+            // Move the strings with their row. Only displace a destination
+            // that is going to be rewritten later in this same snapshot.
             let below = y + 1;
             let bit = 1 << (below % 64);
-            if below < usize::from(info.rows)
+            if info.from_below[y / 64] & (1 << (y % 64)) != 0
+                && below < usize::from(info.rows)
                 && info.dirty[below / 64] & bit != 0
-                && self.pending_paint[below / 64] & bit == 0
-                && row.iter().zip(&cells[start + cols..]).all(|(new, old)| {
-                    new.fg == old.fg
-                        && new.bg == old.bg
-                        && new.flags == old.flags
-                        && new.len <= 1
-                        && new.text[..usize::from(new.len)] == *old.text.as_bytes()
-                })
             {
-                self.from_below[y / 64] |= 1 << (y % 64);
+                let (above, rest) = cells.split_at_mut(start + cols);
+                above[start..].swap_with_slice(&mut rest[..cols]);
+                if self.background_rows[below / 64] & bit != 0 {
+                    self.background_rows[y / 64] |= row_bit;
+                }
+                // A snapshot read between paints can make the glyph cache
+                // older than the strings just moved.
+                if self.pending_paint[below / 64] & bit == 0 {
+                    self.from_below[y / 64] |= 1 << (y % 64);
+                }
+                continue;
             }
+            let mut background = false;
             for (dst, src) in cells[start..start + cols].iter_mut().zip(row) {
+                background |= src.bg != super::PAPER;
                 dst.fg = src.fg;
                 dst.bg = src.bg;
                 dst.flags = src.flags;
@@ -606,6 +619,9 @@ impl Terminal {
                         dst.text.push_str(&String::from_utf8_lossy(bytes));
                     }
                 }
+            }
+            if background {
+                self.background_rows[y / 64] |= row_bit;
             }
         }
     }
@@ -632,6 +648,7 @@ impl Terminal {
                 cols: info.cols,
                 rows: info.rows,
                 cells: vec![Cell::default(); count].into(),
+                background_rows: [0; 16],
                 cursor: None,
                 pending_wrap: false,
                 extras: Arc::default(),
@@ -648,6 +665,7 @@ impl Terminal {
             cols: info.cols,
             rows: info.rows,
             cells: self.cells.clone(),
+            background_rows: self.background_rows,
             cursor: (info.x < info.cols && info.y < info.rows)
                 .then_some((info.x, info.y, info.shape)),
             pending_wrap: info.pending_wrap,
@@ -939,6 +957,49 @@ mod tests {
         vt.write(b"\r\neight");
         vt.frame();
         assert_eq!(vt.take_dirty_rows().1, [0; 16], "intermediate snapshot");
+    }
+
+    #[test]
+    fn decoded_cells_do_not_freeze_colors_or_graphemes() {
+        let mut vt = Terminal::new(16, 3);
+        vt.write("\x1b[31me\u{301}e\u{308}中\x1b[0m".as_bytes());
+        let first = vt.frame();
+        assert_eq!(first.cells[0].text, "e\u{301}");
+        assert_eq!(first.cells[1].text, "e\u{308}");
+        assert_eq!(first.cells[2].glyph_width(), 2);
+        assert_eq!(first.cells[3].flags & 16, 16);
+        vt.write("\x1b]4;1;rgb:12/34/56\x07\r\x1b[31me\u{308}e\u{301}中".as_bytes());
+        vt.write(b"\x1b[0;48;2;1;2;3m\x1b[3X\x1b[3C\x1b[48;2;4;5;6m\x1b[2X");
+        let second = vt.frame();
+        assert_eq!(second.cells[0].text, "e\u{308}");
+        assert_eq!(second.cells[1].text, "e\u{301}");
+        assert_eq!(second.cells[0].fg, 0x123456);
+        assert_eq!(first.cells[0].fg, 0xd73925);
+        for cell in &second.cells[4..9] {
+            assert!(cell.text.is_empty());
+        }
+        assert_eq!(second.cells[6].bg, 0x010203);
+        assert_eq!(second.cells[7].bg, 0x040506);
+        assert_eq!(second.background_rows[0], 1);
+    }
+
+    #[test]
+    fn scrolling_preserves_unicode_and_long_clusters_across_snapshots() {
+        let mut vt = Terminal::new(16, 5);
+        vt.write(
+            "top\r\n\x1b[34;41m中ab\x1b[0m\r\ne\u{301}\r\ne\u{301}\u{308}\u{302}\r\nend".as_bytes(),
+        );
+        let old = vt.frame();
+        vt.take_dirty_rows();
+        vt.write(b"\r\nnext");
+        let new = vt.frame();
+        assert_eq!(new.cells[..64], old.cells[16..]);
+        assert_eq!(old.background_rows[0], 2);
+        assert_eq!(new.background_rows[0], 1);
+        assert_eq!(new.cells[64].text, "n");
+        assert_eq!(old.cells[0].text, "t");
+        vt.write(b"\r\nmore");
+        assert_eq!(vt.frame().cells[..64], new.cells[16..]);
     }
 
     #[test]

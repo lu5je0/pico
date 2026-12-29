@@ -16,7 +16,7 @@ pub(crate) struct TerminalRamps {
     candidates: [u64; 32],
     remapped: [u32; CAPACITY],
     last: Option<(Pair, u32)>,
-    used: usize,
+    used: u16,
     built: usize,
 }
 
@@ -29,8 +29,17 @@ impl TerminalRamps {
         self.remapped.fill(0);
     }
 
-    // Slots are local to this scene. Keep active rows contiguous so each
-    // submission only copies the palette actually used by visible text.
+    // Preserve slot numbers when the first visible color changes (e.g. a
+    // scroll). The GPU can then reuse entire rows without rewriting sprites.
+    // Scenes alternate, so reconcile only when the palette actually changed.
+    pub fn align(&mut self, prev: &Self) {
+        debug_assert_eq!(self.used, 0);
+        if self.keys != prev.keys && prev.used != 0 {
+            self.keys.clone_from(&prev.keys);
+            self.rows.clone_from(&prev.rows);
+        }
+    }
+
     pub fn slot(&mut self, ink: u32, paper: u32) -> u32 {
         let key = (ink & 0xffffff, paper & 0xffffff);
         if let Some((prev, slot)) = self.last
@@ -38,18 +47,10 @@ impl TerminalRamps {
         {
             return slot;
         }
-        let n = self.used;
         let slot = if let Some(index) = self.keys.iter().position(|&k| k == key) {
-            if index < n {
-                index
-            } else {
-                self.keys.swap(n, index);
-                self.rows.swap(n, index);
-                self.used += 1;
-                n
-            }
+            index
         } else {
-            if n == CAPACITY || self.built == NEW_PER_FRAME {
+            if self.used == u16::MAX || self.built == NEW_PER_FRAME {
                 return DIRECT | key.1;
             }
             // A single-use gradient must never generate one table per glyph.
@@ -59,20 +60,18 @@ impl TerminalRamps {
             if std::mem::replace(&mut self.candidates[index], tag) != tag {
                 return DIRECT | key.1;
             }
-            if self.keys.len() < CAPACITY {
+            let n = self.used.trailing_ones() as usize;
+            if n == self.keys.len() {
                 self.keys.push(key);
                 self.rows.push(build(key));
-                let end = self.keys.len() - 1;
-                self.keys.swap(n, end);
-                self.rows.swap(n, end);
             } else {
                 self.keys[n] = key;
                 self.rows[n] = build(key);
             }
-            self.used += 1;
             self.built += 1;
             n
         };
+        self.used |= 1 << slot;
         let id = slot as u32 + 1;
         self.last = Some((key, id));
         id
@@ -104,7 +103,7 @@ impl TerminalRamps {
         if self.used == 0 {
             return &[[0; 4]];
         }
-        self.rows[..self.used].as_flattened()
+        self.rows[..CAPACITY - self.used.leading_zeros() as usize].as_flattened()
     }
 }
 
@@ -189,8 +188,13 @@ mod tests {
         assert_eq!(next.data(), &prev.data()[256..]);
         prev.clear();
         assert_eq!(prev.data().len(), 1);
-        assert_eq!(prev.slot(0, 0xffffff), 1);
-        assert_eq!(prev.data(), next.data());
+        assert_eq!(prev.slot(0, 0xffffff), 2);
+        assert_eq!(&prev.data()[256..], next.data());
+        next.clear();
+        next.align(&prev);
+        assert_eq!(next.slot(0, 0xffffff), 2);
+        assert_eq!(next.remap(&prev, 1), 1);
+        assert_eq!(next.data(), prev.data());
     }
 
     #[test]

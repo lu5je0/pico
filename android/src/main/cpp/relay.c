@@ -9,16 +9,17 @@
 
 enum {
     HEADER = 4, STRIDE = 5,
-    BOLD = 1, ITALIC = 2, UNDERLINE = 4, STRIKE = 8, SPACER = 16, WIDE = 32,
     MAX_SIDE = 1024, MAX_CELLS = 524288, MAX_REPLY = 1024 * 1024
 };
 
+#include "../../../../shared/terminal_cells.h"
 #include "../../../../shared/multiple_cursors.h"
 
 typedef struct Vt {
     GhosttyTerminal terminal;
     const PicoClipboard *clipboard;
     PicoMulti multi;
+    PicoCells decoded;
     GhosttyRenderState render;
     GhosttyRenderStateRowIterator row;
     GhosttyRenderStateRowCells cell;
@@ -108,10 +109,6 @@ static GhosttyColorRgb rgb(uint32_t color) {
     return (GhosttyColorRgb){ (uint8_t)(color >> 16), (uint8_t)(color >> 8), (uint8_t)color };
 }
 
-static jint argb(GhosttyColorRgb c) {
-    return (jint)(0xff000000u | ((uint32_t)c.r << 16) | ((uint32_t)c.g << 8) | c.b);
-}
-
 #include "graphics.inc"
 
 static bool configure(Vt *v) {
@@ -125,7 +122,7 @@ static bool configure(Vt *v) {
     for (int i = 0; i < 16; ++i) palette[i] = rgb(theme[i]);
 
     const size_t scrollback = 4 * 1024 * 1024;
-    const uint64_t image_bytes = MAX_GRAPHIC_BYTES;
+    const uint64_t image_bytes = MAX_IMAGE_BYTES;
     GhosttyTerminal t = v->terminal;
     if (ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &image_bytes) != GHOSTTY_SUCCESS)
         return false;
@@ -269,51 +266,24 @@ JNIEXPORT jint JNICALL Java_io_pico_android_Vt_mode(JNIEnv *env, jclass cls, jlo
 }
 
 static bool render_row(Vt *v, jint *dst, const GhosttyRenderStateColors *colors) {
-    GhosttyRenderStateRowCells cells = v->cell;
-    if (ghostty_render_state_row_get(v->row, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells) != GHOSTTY_SUCCESS)
-        return false;
-    for (int x = 0; x < v->size.columns; ++x, dst += STRIDE) {
-        if (!ghostty_render_state_row_cells_next(cells)) return false;
-        GhosttyCell raw;
-        GhosttyCellWide wide;
-        GhosttyStyle style;
-        if (ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw) != GHOSTTY_SUCCESS ||
-            ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &wide) != GHOSTTY_SUCCESS ||
-            ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style) != GHOSTTY_SUCCESS)
-            return false;
+    PicoRow line;
+    if (!pico_row_begin(&line, &v->decoded, v->row, v->cell, colors, v->size.columns)) return false;
+    for (uint16_t x = 0; x < v->size.columns; x++, dst += STRIDE) {
+        const PicoCell *cell = pico_row_cell(&line, x);
+        if (!cell) return false;
         uint32_t cp[2] = {0};
-        GhosttyCodepointBuffer grapheme = {.ptr = cp, .cap = 2};
-        GhosttyResult rc = ghostty_render_state_row_cells_get(cells,
-            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &grapheme);
-        if (rc != GHOSTTY_SUCCESS && rc != GHOSTTY_OUT_OF_SPACE) return false;
-
-        GhosttyColorRgb fg, bg;
-        if (ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fg) != GHOSTTY_SUCCESS)
-            fg = colors->foreground;
-        if (ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg) != GHOSTTY_SUCCESS)
-            bg = colors->background;
-        GhosttyStyleFlags f = style.flags;
-        if (f & GHOSTTY_STYLE_FLAG_INVERSE) {
-            GhosttyColorRgb tmp = fg;
-            fg = bg;
-            bg = tmp;
-        }
-        if (f & GHOSTTY_STYLE_FLAG_FAINT) {
-            fg = (GhosttyColorRgb){(fg.r + bg.r) / 2, (fg.g + bg.g) / 2, (fg.b + bg.b) / 2};
-        }
-        if (f & GHOSTTY_STYLE_FLAG_INVISIBLE) {
-            fg = bg;
-            cp[0] = cp[1] = 0;
+        if (!line.paint.hidden && !(cell->flags & SPACER)) {
+            if (pico_cluster(cell)) {
+                GhosttyCodepointBuffer buf = {.ptr = cp, .cap = 2};
+                GhosttyResult rc = ghostty_render_state_row_cells_get(line.cells,
+                    GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &buf);
+                if (rc != GHOSTTY_SUCCESS && rc != GHOSTTY_OUT_OF_SPACE) return false;
+            } else cp[0] = cell->codepoint;
         }
         dst[0] = (jint)cp[0];
-        dst[1] = argb(fg);
-        dst[2] = argb(bg);
-        dst[3] = ((f & GHOSTTY_STYLE_FLAG_BOLD) ? BOLD : 0) |
-                 ((f & GHOSTTY_STYLE_FLAG_ITALIC) ? ITALIC : 0) |
-                 (GHOSTTY_STYLE_UNDERLINE(style) ? UNDERLINE : 0) |
-                 ((f & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) ? STRIKE : 0) |
-                 (wide == GHOSTTY_CELL_WIDE_WIDE ? WIDE : 0) |
-                 ((wide == GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GHOSTTY_CELL_WIDE_SPACER_HEAD) ? SPACER : 0);
+        dst[1] = (jint)(0xff000000u | line.paint.fg);
+        dst[2] = (jint)(0xff000000u | line.paint.bg);
+        dst[3] = line.paint.flags | cell->flags;
         dst[4] = (jint)cp[1];
     }
     return true;

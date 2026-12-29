@@ -31,8 +31,51 @@ static void test_crop(unsigned width, unsigned channels, unsigned left, int tran
     free(expected); free(out); free(src);
 }
 
+// Both texture formats use the same source bytes, including padded, unaligned
+// rows and alpha values that cross a vector boundary.
+static void test_texture(unsigned width, unsigned channels, PicoPixelFormat format) {
+    const size_t pitch = width * channels + 3, stride = width * 4 + 7;
+    const unsigned rows = 5;
+    uint8_t *src = malloc(pitch * rows), *buf = malloc(stride * rows);
+    uint8_t *ref = malloc(stride * rows);
+    assert(src && buf && ref);
+    memset(buf, 0xba, stride * rows);
+    memset(ref, 0xba, stride * rows);
+    for (size_t i = 0; i < pitch * rows; i++) src[i] = i * 53 + 47;
+    bool opaque = true;
+    for (size_t y = 0; y < rows; y++)
+        opaque &= pico_pixel_tail(src + pitch*y + 3, ref + stride*y + 7, width, channels, format);
+    assert(opaque == pico_copy_pixels(src+3, pitch, channels, width, rows, buf+7, stride, format));
+    assert(!memcmp(ref, buf, stride * rows));
+    free(src); free(buf); free(ref);
+}
+
+static void test_alpha(void) {
+    uint8_t src[256*4], out[256*4];
+    for (unsigned a = 0; a < 256; a++) {
+        for (unsigned v = 0; v < 256; v++) {
+            src[v*4] = v; src[v*4+1] = 255-v; src[v*4+2] = 127; src[v*4+3] = a;
+        }
+        assert(pico_copy_pixels(src, sizeof(src), 4, 256, 1, out, sizeof(out),
+                                PICO_PREMULTIPLIED_RGBA) == (a == 255));
+        for (unsigned v = 0; v < 256; v++) {
+            for (unsigned k = 0; k < 3; k++)
+                assert(out[v*4+k] == (src[v*4+k] * a + 127) / 255);
+            assert(out[v*4+3] == a);
+        }
+    }
+}
+
 int main(void) {
+    test_alpha();
+    ImageInfo bad = {.sx=UINT32_MAX, .sw=1, .sh=1};
+    assert(!pico_image_fits(&bad, 80, 40));
+    assert(!valid_image(8192,8192));
     for (unsigned w = 1; w <= 65; w++) {
+        for (unsigned ch = 1; ch <= 4; ch++) {
+            test_texture(w, ch, PICO_BGRA);
+            test_texture(w, ch, PICO_PREMULTIPLIED_RGBA);
+        }
         for (unsigned left = 0; left < 4; left++) {
             test_crop(w, 3, left, -1);
             test_crop(w, 4, left, -1);
@@ -41,5 +84,5 @@ int main(void) {
             if (w >= 16) test_crop(w, 4, left, w + 15);
         }
     }
-    puts("RGB and RGBA crop tests passed");
+    puts("Kitty crop, pitch, channel and premultiplied alpha tests passed");
 }
