@@ -73,6 +73,7 @@ impl Desktop {
             view.update(cx, |p, cx| {
                 p.pt = self.pt;
                 p.padding = self.settings.padding;
+                p.fallback_font.clone_from(&self.settings.fallback_font);
                 cx.notify()
             });
         }

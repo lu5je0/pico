@@ -25,6 +25,7 @@ impl AssetSource for Icons {
             "server.svg" => {
                 "M4 3h16a1 1 0 0 1 1 1v6H3V4a1 1 0 0 1 1-1Z M3 14h18v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z M7 6.5h1 M7 17.5h1"
             }
+            "split.svg" => "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Z M12 4v16",
             "shell.svg" => "M4 5l7 7-7 7 M13 19h7",
             "right.svg" => "M9 5l7 7-7 7",
             "back.svg" => "M14 5l-7 7 7 7",

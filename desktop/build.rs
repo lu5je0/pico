@@ -36,6 +36,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/local_server.c");
     println!("cargo:rerun-if-changed=../server/src");
     println!("cargo:rerun-if-changed=../shared/clipboard.h");
+    println!("cargo:rerun-if-changed=../shared/multiple_cursors.h");
     println!("cargo:rerun-if-changed=native/vt.c");
     println!("cargo:rerun-if-changed=native/browser.inc");
     println!("cargo:rerun-if-changed={}", include.display());

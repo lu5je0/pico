@@ -605,10 +605,22 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
   }
 }
 
+static float3 terminal_linear(float3 v) {
+  return select(pow((v + 0.055f) / 1.055f, float3(2.4f)), v / 12.92f, v <= 0.04045f);
+}
+
+static float3 terminal_srgb(float3 v) {
+  return select(1.055f * pow(v, float3(1.0f / 2.4f)) - 0.055f, 12.92f * v, v <= 0.0031308f);
+}
+
 struct MonochromeSpriteVertexOutput {
   float4 position [[position]];
   float2 tile_position;
   float4 color [[flat]];
+  uint ramp [[flat]];
+  float3 paper [[flat]];
+  float4 linear_ink [[flat]];
+  float3 linear_paper [[flat]];
   float4 clip_distance;
 };
 
@@ -616,6 +628,10 @@ struct MonochromeSpriteFragmentInput {
   float4 position [[position]];
   float2 tile_position;
   float4 color [[flat]];
+  uint ramp [[flat]];
+  float3 paper [[flat]];
+  float4 linear_ink [[flat]];
+  float3 linear_paper [[flat]];
   float4 clip_distance;
 };
 
@@ -634,17 +650,30 @@ vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
   float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
                                                  sprite.content_mask.bounds, sprite.transformation);
   float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
-  float4 color = hsla_to_rgba(sprite.color);
+  uint c = sprite.text_background;
+  float4 color = float4(0, 0, 0, sprite.color.a);
+  float3 paper = float3(0);
+  float4 ink = float4(0);
+  float3 bg = float3(0);
+  if (c == 0 || c >= 0xff000000u) {
+    color = hsla_to_rgba(sprite.color);
+  }
+  if (c >= 0xff000000u) {
+    paper = float3((c >> 16) & 255, (c >> 8) & 255, c & 255) / 255.0;
+    bg = terminal_linear(paper);
+    ink.rgb = terminal_linear(color.rgb);
+    ink.a = 0.5 * (1.0 + dot(bg - ink.rgb, float3(0.2126, 0.7152, 0.0722)));
+  }
   return MonochromeSpriteVertexOutput{
       device_position,
       tile_position,
-      color,
+      color, c, paper, ink, bg,
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
 }
 
 fragment float4 monochrome_sprite_fragment(
     MonochromeSpriteFragmentInput input [[stage_in]],
-    constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    device const ushort4 *ramps [[buffer(SpriteInputIndex_TerminalRamps)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   if (any(input.clip_distance < float4(0.0))) {
     return float4(0.0);
@@ -655,6 +684,17 @@ fragment float4 monochrome_sprite_fragment(
   float4 sample =
       atlas_texture.sample(atlas_texture_sampler, input.tile_position);
   float4 color = input.color;
+  if (input.ramp >= 0xff000000u && sample.a > 0 && sample.a < 1) {
+    float a = min(1.0f, 1.3f * mix(sample.a, pow(sample.a, 1.0f / 1.7f), input.linear_ink.a));
+    float3 value = terminal_srgb(mix(input.linear_paper, input.linear_ink.rgb, a));
+    float3 rise = (value - input.paper) / max(1.0f - input.paper, float3(1e-5f));
+    float opacity = saturate(max(a, max(rise.r, max(rise.g, rise.b))));
+    return float4(input.paper + (value - input.paper) / opacity, color.a * opacity);
+  }
+  if (input.ramp != 0 && input.ramp < 0xff000000u) {
+    uint idx = (input.ramp - 1) * 256 + uint(sample.a * 255.0f + 0.5f);
+    return float4(ramps[idx]) * (1.0f / 65535.0f) * float4(1,1,1,color.a);
+  }
   color.a *= sample.a;
   return color;
 }

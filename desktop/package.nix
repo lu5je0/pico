@@ -52,9 +52,8 @@ let
       pkg-config
     ]
     ++ lib.optionals mac [ rustPlatform.bindgenHook ];
-    buildInputs = lib.optionals linux [
+    buildInputs = [ freetype ] ++ lib.optionals linux [
       fontconfig
-      freetype
       libxcb
       libxkbcommon
       vulkan-loader
@@ -88,7 +87,9 @@ let
       dontFixup = true;
       buildPhase = ''
         ${setup}
-        mkdir -p desktop/src shared/pico-core/src
+        mkdir -p desktop/src shared/pico-core/src shared/pico-raster/src
+        cp ${../shared/pico-raster/Cargo.toml} shared/pico-raster/Cargo.toml
+        touch shared/pico-raster/src/lib.rs
         cp ${../shared/pico-core/Cargo.toml} shared/pico-core/Cargo.toml
         cp ${writeTextDir "Cargo.toml" (normalize manifest)}/Cargo.toml desktop/Cargo.toml
         cp ${vendor}/Cargo.lock desktop/Cargo.lock
@@ -96,7 +97,7 @@ let
         echo 'fn main() {}' > desktop/build.rs
         touch shared/pico-core/src/lib.rs
         cargo build --manifest-path desktop/Cargo.toml --release --frozen
-        cargo clean --manifest-path desktop/Cargo.toml --release --frozen -p pico -p pico-core
+        cargo clean --manifest-path desktop/Cargo.toml --release --frozen -p pico -p pico-core -p pico-raster
       '';
       installPhase = "mv target $out";
       passthru = { inherit vendor; };
@@ -127,7 +128,10 @@ stdenv.mkDerivation (
           ./packaging
           ../shared/pico-core/Cargo.toml
           ../shared/pico-core/src
+          ../shared/pico-raster/Cargo.toml
+          ../shared/pico-raster/src
           ../shared/clipboard.h
+          ../shared/multiple_cursors.h
           ../shared/assets
           ../server/assets/relay
           ../server/src

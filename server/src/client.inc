@@ -74,12 +74,14 @@ static int client(char op,const char *id,const struct destination *to) {
     // talking to a 1.3.0 daemon while an in-place upgrade is pending.
     const char *preview=getenv("PAWSSH_VIEWPORT");
     if (terminal && preview && !strcmp(preview,"1")) {
+        const char *group=getenv("PICO_GROUP_RESIZE");
+        int feature=group && !strcmp(group,"1") && !client('G',NULL,NULL) ? 4 : 0;
         const char *label=getenv("PICO_ORIGIN");
         if (op!='R' && label && valid_origin(label,strlen(label)) && !client('O',NULL,NULL)) {
-            command[len++]=2;
+            command[len++]=2+feature;
             memcpy(command+len,label,strlen(label));
             len+=strlen(label);
-        } else if (!client('Y',NULL,NULL)) command[len++]=1;
+        } else if (!client('Y',NULL,NULL)) command[len++]=1+feature;
     }
     // Require the complete sharing protocol, not an older experimental
     // daemon which can list sessions but cannot prepare a jump password.

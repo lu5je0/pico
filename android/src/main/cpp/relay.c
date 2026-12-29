@@ -9,13 +9,16 @@
 
 enum {
     HEADER = 4, STRIDE = 5,
-    BOLD = 1, ITALIC = 2, UNDERLINE = 4, STRIKE = 8, SPACER = 16,
+    BOLD = 1, ITALIC = 2, UNDERLINE = 4, STRIKE = 8, SPACER = 16, WIDE = 32,
     MAX_SIDE = 1024, MAX_CELLS = 524288, MAX_REPLY = 1024 * 1024
 };
+
+#include "../../../../shared/multiple_cursors.h"
 
 typedef struct Vt {
     GhosttyTerminal terminal;
     const PicoClipboard *clipboard;
+    PicoMulti multi;
     GhosttyRenderState render;
     GhosttyRenderStateRowIterator row;
     GhosttyRenderStateRowCells cell;
@@ -59,6 +62,7 @@ static void destroy(Vt *v) {
     if (v->render) ghostty_render_state_free(v->render);
     if (v->terminal) ghostty_terminal_free(v->terminal);
     free(v->frame);
+    mc_clear(&v->multi);
     free(v->reply);
     pthread_mutex_destroy(&v->lock);
     free(v);
@@ -201,7 +205,7 @@ JNIEXPORT jbyteArray JNICALL Java_io_pico_android_Vt_feed(
         if (n > (jsize)sizeof(buf)) n = (jsize)sizeof(buf);
         (*env)->GetByteArrayRegion(env, input, pos, n, buf);
         if ((*env)->ExceptionCheck(env)) break;
-        ghostty_terminal_vt_write(v->terminal, (const uint8_t *)buf, (size_t)n);
+        mc_write(&v->multi, v->terminal, v->size, write_pty, v, (const uint8_t *)buf, (size_t)n);
         if ((*env)->ExceptionCheck(env)) break;
         pos += n;
     }
@@ -234,6 +238,7 @@ JNIEXPORT void JNICALL Java_io_pico_android_Vt_resize(
     v->size = (GhosttySizeReportSize){.columns = cols, .rows = rows, .cell_width = cw, .cell_height = ch};
     if (ghostty_terminal_resize(v->terminal, cols, rows, cw, ch) != GHOSTTY_SUCCESS)
         v->size = old;
+    mc_resize(&v->multi, old, v->size);
     v->redraw = true;
     release(v);
 }
@@ -307,10 +312,16 @@ static bool render_row(Vt *v, jint *dst, const GhosttyRenderStateColors *colors)
                  ((f & GHOSTTY_STYLE_FLAG_ITALIC) ? ITALIC : 0) |
                  (GHOSTTY_STYLE_UNDERLINE(style) ? UNDERLINE : 0) |
                  ((f & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) ? STRIKE : 0) |
+                 (wide == GHOSTTY_CELL_WIDE_WIDE ? WIDE : 0) |
                  ((wide == GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GHOSTTY_CELL_WIDE_SPACER_HEAD) ? SPACER : 0);
         dst[4] = (jint)cp[1];
     }
     return true;
+}
+
+static PicoSample mc_sample(const void *cells, size_t i) {
+    const jint *cell = (const jint *)cells + HEADER + i * STRIDE;
+    return (PicoSample){cell[3], cell[1], cell[2]};
 }
 
 static bool render_frame(Vt *v, size_t count) {
@@ -355,6 +366,9 @@ static bool render_frame(Vt *v, size_t count) {
     }
     if (v->redraw && rendered != rows) return false;
     if (ghostty_render_state_clean(v->render) != GHOSTTY_SUCCESS) return false;
+    if (!mc_prepare(&v->multi, v->terminal, v->size, v->frame[0], v->frame[1],
+                    v->frame[2], v->frame, mc_sample)) return false;
+    if (v->multi.used) v->frame[2] |= 4;
     v->redraw = false;
     return true;
 }
@@ -374,4 +388,17 @@ JNIEXPORT jint JNICALL Java_io_pico_android_Vt_snapshot(JNIEnv *env, jclass cls,
     }
     release(v);
     return delay;
+}
+
+// Called under Vt's snapshot lock only when bit 2 of the cursor shape is set.
+JNIEXPORT jintArray JNICALL Java_io_pico_android_Vt_cursors(JNIEnv *env, jclass cls, jlong id) {
+    (void)cls;
+    Vt *v = acquire(id);
+    if (!v) return NULL;
+    _Static_assert(sizeof(PicoExtra) == 4 * sizeof(jint), "cursor layout");
+    jsize n = (jsize)(v->multi.used * 4);
+    jintArray result = (*env)->NewIntArray(env, n);
+    if (result && n) (*env)->SetIntArrayRegion(env, result, 0, n, (const jint *)v->multi.view);
+    release(v);
+    return result;
 }

@@ -25,6 +25,9 @@ struct BladeAtlasState {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
     initializations: Vec<AtlasTextureId>,
     uploads: Vec<PendingUpload>,
+    // A streamed image retires just before its replacement is painted.
+    // Hold at most one tile, only until this frame is submitted.
+    retired: Option<AtlasTile>,
 }
 
 #[cfg(gles)]
@@ -54,6 +57,7 @@ impl BladeAtlas {
             tiles_by_key: Default::default(),
             initializations: Vec::new(),
             uploads: Vec::new(),
+            retired: None,
         }))
     }
 
@@ -64,6 +68,9 @@ impl BladeAtlas {
     pub fn before_frame(&self, gpu_encoder: &mut gpu::CommandEncoder) {
         let mut lock = self.0.lock();
         lock.flush(gpu_encoder);
+        if let Some(tile) = lock.retired.take() {
+            lock.release_texture(tile.texture_id);
+        }
     }
 
     pub fn after_frame(&self, sync_point: &gpu::SyncPoint) {
@@ -104,30 +111,52 @@ impl PlatformAtlas for BladeAtlas {
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
 
-        let Some(id) = lock.tiles_by_key.remove(key).map(|tile| tile.texture_id) else {
+        let Some(tile) = lock.tiles_by_key.remove(key) else {
             return;
         };
+        let id = tile.texture_id;
+        if id.kind == AtlasTextureKind::Polychrome
+            && tile.bounds.size.width.0 >= 512
+            && tile.bounds.size.height.0 >= 256
+            && lock.retired.is_none()
+            && !lock.uploads.iter().any(|upload| upload.id == id)
+        {
+            lock.retired = Some(tile);
+        } else {
+            lock.release_texture(id);
+        }
+    }
+}
 
-        let Some(texture_slot) = lock.storage[id.kind].textures.get_mut(id.index as usize) else {
+impl BladeAtlasState {
+    fn release_texture(&mut self, id: AtlasTextureId) {
+        let Some(texture_slot) = self.storage[id.kind].textures.get_mut(id.index as usize) else {
             return;
         };
 
         if let Some(mut texture) = texture_slot.take() {
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
-                lock.storage[id.kind]
+                self.storage[id.kind]
                     .free_list
                     .push(texture.id.index as usize);
-                texture.destroy(&lock.gpu);
+                texture.destroy(&self.gpu);
             } else {
                 *texture_slot = Some(texture);
             }
         }
     }
-}
 
-impl BladeAtlasState {
     fn allocate(&mut self, size: Size<DevicePixels>, texture_kind: AtlasTextureKind) -> AtlasTile {
+        if self
+            .retired
+            .as_ref()
+            .is_some_and(|tile| tile.texture_id.kind == texture_kind && tile.bounds.size == size)
+        {
+            // Transfer the existing texture reference to the new key. The
+            // upload replaces the whole tile before any sprites are drawn.
+            return self.retired.take().unwrap();
+        }
         {
             let textures = &mut self.storage[texture_kind];
 

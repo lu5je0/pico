@@ -815,6 +815,16 @@ impl Frame {
     }
 }
 
+/// A terminal foreground run in the preceding scene. Only stores indices,
+/// never pixel buffers or references to removable atlas images.
+pub struct CachedGlyphs {
+    window: WindowId,
+    frame: u64,
+    clip: ContentMask<Pixels>,
+    opacity: f32,
+    range: std::ops::Range<usize>,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -824,6 +834,8 @@ pub struct Window {
     display_id: Option<DisplayId>,
     sprite_atlas: Arc<dyn PlatformAtlas>,
     // Glyph tiles live for the lifetime of this atlas. Never cache removable images.
+    paint_generation: u64,
+    mask_tiles: Vec<Option<(u64, crate::AtlasTile)>>,
     glyph_tiles: Vec<Option<(RenderGlyphParams, Point<ScaledPixels>, crate::AtlasTile)>>,
     text_system: Arc<WindowTextSystem>,
     rem_size: Pixels,
@@ -1216,6 +1228,8 @@ impl Window {
             platform_window,
             display_id,
             sprite_atlas,
+            paint_generation: 0,
+            mask_tiles: vec![None; 1024],
             glyph_tiles: vec![None; 1024],
             text_system,
             rem_size: px(16.),
@@ -1989,6 +2003,7 @@ impl Window {
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+        self.paint_generation = self.paint_generation.wrapping_add(1);
         self.next_frame.clear();
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
@@ -3054,10 +3069,101 @@ impl Window {
         let content_mask = self.content_mask().scale(scale_factor);
         self.next_frame.scene.insert_glyph(MonochromeSprite {
             order: 0,
-            pad: 0,
+            text_background: 0,
             bounds,
             content_mask,
             color: color.opacity(element_opacity),
+            tile,
+            transformation: TransformationMatrix::unit(),
+        });
+        Ok(())
+    }
+
+    /// Reuse only glyphs and decorations, in the current layer. The caller
+    /// invalidates the run when text, layout, scale or colors change. Images,
+    /// event handlers and other view state must stay outside this closure.
+    pub fn paint_cached_glyphs(
+        &mut self,
+        cache: &mut Option<CachedGlyphs>,
+        device_dy: i32,
+        paint: impl FnOnce(&mut Self),
+    ) {
+        self.invalidator.debug_assert_paint();
+        let start = self.next_frame.scene.len();
+        let window = self.handle.window_id();
+        let clip = self.content_mask();
+        let opacity = self.element_opacity();
+        let reused = cache.take().is_some_and(|old| {
+            old.window == window
+                && old.frame == self.paint_generation
+                && old.clip == clip
+                && old.opacity == opacity
+                && self.next_frame.scene.replay_row(
+                    old.range,
+                    &self.rendered_frame.scene,
+                    device_dy,
+                )
+        });
+        if !reused {
+            paint(self);
+        }
+        *cache = Some(CachedGlyphs {
+            window,
+            frame: self.paint_generation.wrapping_add(1),
+            clip,
+            opacity,
+            range: start..self.next_frame.scene.len(),
+        });
+    }
+
+    /// Paint an application-rasterized A8 glyph at integer device coordinates.
+    /// The caller supplies a stable atlas key identifying the complete mask,
+    /// independent of its placement or tint.
+    pub fn paint_glyph_mask(
+        &mut self,
+        origin: Point<Pixels>,
+        offset: Point<DevicePixels>,
+        key: u64,
+        extent: Size<DevicePixels>,
+        alpha: &[u8],
+        foreground: u32,
+        background: u32,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+        if extent.width.0 <= 0
+            || extent.height.0 <= 0
+            || (extent.width.0 as usize).checked_mul(extent.height.0 as usize) != Some(alpha.len())
+        {
+            return Err(anyhow!("invalid A8 mask dimensions"));
+        }
+        // Mix the high bits too: different weights of 'i' must not evict each other.
+        let index = (key.wrapping_mul(0x9e3779b97f4a7c15) >> 54) as usize;
+        let tile = match &self.mask_tiles[index] {
+            Some((id, tile)) if *id == key => tile.clone(),
+            _ => {
+                let tile = self
+                    .sprite_atlas
+                    .get_or_insert_with(&crate::AtlasKey::Mask(key), &mut || {
+                        Ok(Some((extent, Cow::Borrowed(alpha))))
+                    })?
+                    .expect("mask builder always returns a tile");
+                self.mask_tiles[index] = Some((key, tile.clone()));
+                tile
+            }
+        };
+        let scale = self.scale_factor();
+        let bounds = Bounds {
+            origin: origin.scale(scale).map(|n| n.round()) + offset.map(ScaledPixels::from),
+            size: extent.map(ScaledPixels::from),
+        };
+        let slot = self.next_frame.scene.ramps.slot(foreground, background);
+        self.next_frame.scene.insert_glyph(MonochromeSprite {
+            order: 0,
+            text_background: slot,
+            bounds,
+            content_mask: self.content_mask().scale(scale),
+            // Keep the ink for replays whose palette differs from ours.
+            color: Hsla::from(crate::rgb(foreground)).opacity(self.element_opacity()),
             tile,
             transformation: TransformationMatrix::unit(),
         });
@@ -3174,7 +3280,7 @@ impl Window {
 
         self.next_frame.scene.insert_primitive(MonochromeSprite {
             order: 0,
-            pad: 0,
+            text_background: 0,
             bounds: svg_bounds
                 .map_origin(|origin| origin.round())
                 .map_size(|size| size.ceil()),
@@ -3224,13 +3330,21 @@ impl Window {
         let corner_radii = corner_radii.scale(scale_factor);
         let opacity = self.element_opacity();
 
+        // A physical pixel divided by the fractional display scale and
+        // multiplied back may be just above an integer. Ceil would stretch
+        // the entire source by a pixel, interpolating every column or row.
+        let bounds = if (bounds.size.width.0 - tile.bounds.size.width.0 as f32).abs() < 0.001
+            && (bounds.size.height.0 - tile.bounds.size.height.0 as f32).abs() < 0.001
+        {
+            bounds.map_origin(|p| p.round()).map_size(|s| s.round())
+        } else {
+            bounds.map_origin(|p| p.floor()).map_size(|s| s.ceil())
+        };
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
             pad: 0,
             grayscale,
-            bounds: bounds
-                .map_origin(|origin| origin.floor())
-                .map_size(|size| size.ceil()),
+            bounds,
             content_mask,
             corner_radii,
             tile,

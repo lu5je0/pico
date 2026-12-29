@@ -12,6 +12,7 @@ import java.util.Locale;
 final class RelaySessions {
     static { System.loadLibrary("picocore"); }
 
+    static native String splitPlan(String paths);
     private static native String parseListing(String json);
     private static native boolean matchesTarget(String row, boolean via, String host, String user, int port);
     private static native boolean sameJump(String selected, String fresh);
@@ -61,7 +62,8 @@ final class RelaySessions {
     }
 
     static final class Entry {
-        final String id,host,user,creator;
+        final String id,host,user,creator,group,path;
+        final boolean focus;
         final int pid,port,clients,rows,cols;
         final long activity;
         private final String wire;
@@ -70,6 +72,10 @@ final class RelaySessions {
         // The immutable wire row is rechecked by the native matcher on resume.
         Entry(JSONObject item) throws Exception {
             wire=item.toString();
+            JSONObject layout=item.optJSONObject("layout");
+            group=layout==null?"":layout.getString("group");
+            path=layout==null?"":layout.getString("path");
+            focus=layout!=null&&layout.getBoolean("focus");
             id=item.getString("id");
             creator=creator(item.optString("origin_hex"));
             host=item.getString("host");
@@ -91,6 +97,11 @@ final class RelaySessions {
                     target.optString("host"),target.optString("user"),target.optInt("port"));
         }
 
+        String position(){
+            StringBuilder s=new StringBuilder();
+            for(int i=0;i<path.length();i+=4)s.append("左右上下".charAt("LRUD".indexOf(path.charAt(i))));
+            return s.toString();
+        }
         String destination(){
             String address=host.indexOf(':')<0?host:"["+host+"]";
             return user+"@"+address+(port==22?"":":"+port);
@@ -131,6 +142,9 @@ final class RelaySessions {
         JSONArray list=new JSONArray(canonical);
         for(int i=0;i<list.length();i++)items.add(new Entry(list.getJSONObject(i)));
         items.sort((a,b)->Long.compare(b.activity,a.activity));
+    }
+    static RelaySessions groups(Ssh.Remote remote) throws Exception{
+        return new RelaySessions(remote.exec(Ssh.GROUP_LIST,new byte[0]));
     }
     static RelaySessions read(Ssh.Remote remote) throws Exception {
         return new RelaySessions(remote.exec(Ssh.LIST_RELAY,new byte[0]));

@@ -43,8 +43,7 @@ class TransferTest(unittest.TestCase):
         self.files = {self.gram: raw, "NOTICE-1.txt": b"Notice", "model.json": encoded(info)}
         for name, data in self.files.items():
             (self.model / name).write_bytes(data)
-        self.files.update({"latest.json": encoded(old), old["filename"]: fixture.data})
-        self.enterContext(patch.object(transfer, "EXPORT_MANIFEST_SHA256", sha256(self.files["latest.json"]).hexdigest()))
+        self.files.update({"pico.json": encoded(old), old["filename"]: fixture.data})
         self.previous = self.files.copy()
         self.updates = []
         self.reads = []
@@ -98,13 +97,13 @@ class TransferTest(unittest.TestCase):
             if self.break_upload and len(self.updates) == 1:
                 self.files[self.gram] = b"broken"
                 if self.concurrent:
-                    self.files["latest.json"] = b'{"new":true}'
+                    self.files["pico.json"] = b'{"new":true}'
             return subprocess.CompletedProcess(args, 0, stdout=b"")
         if "--print-certs" in args:
             digest = b"a" if self.bad_cert and args[-1].name.endswith("0.1.1.apk") else b"b"
             return subprocess.CompletedProcess(args, 0, stdout=b"Signer #1 certificate SHA-256 digest: " + digest * 64)
         if args[1:3] == ["dump", "badging"]:
-            previous = json.loads(self.files.get("pico.json", self.files["latest.json"]))
+            previous = json.loads(self.files["pico.json"])
             code = 5 if self.bad_version else previous["version_code"]
             text = f"package: name='io.pico.android' versionCode='{code}' versionName='{previous['version_name']}'"
             return subprocess.CompletedProcess(args, 0, stdout=text)
@@ -128,15 +127,36 @@ class TransferTest(unittest.TestCase):
     def test_default_is_transfer_only_exact_and_idempotent(self):
         self.publish()
         self.assertEqual(len(self.updates), 1)
-        self.assertEqual(set(self.files), {"latest.json", "pico-0.1.1.apk", "pico.json", "pico-0.1.2.apk",
+        self.assertEqual(set(self.files), {"pico.json", "pico-0.1.2.apk",
                                            "model.json", self.gram, "NOTICE-1.txt"})
-        for name in self.previous:
+        for name in (self.gram, "model.json", "NOTICE-1.txt"):
             self.assertEqual(self.files[name], self.previous[name])
         self.assertFalse(self.fixture.git.actions)
         self.assertEqual(set(self.reads), set(self.files))
         self.reads.clear()
         self.publish()
         self.assertEqual(len(self.updates), 1)
+
+    def legacy(self):
+        export = dict(self.fixture.release, version_code=1, version_name="0.1.0", filename="pico-0.1.0.apk")
+        self.files.update({"latest.json": encoded(export), export["filename"]: self.fixture.data})
+        self.enterContext(patch.object(transfer, "EXPORT_MANIFEST_SHA256", sha256(encoded(export)).hexdigest()))
+
+    def test_retires_only_pinned_export_even_if_current_apk_unchanged(self):
+        self.publish()
+        current = self.files.copy()
+        self.legacy()
+        self.publish()
+        self.assertEqual(self.files, current)
+        self.assertEqual(len(self.updates), 2)
+
+    def test_legacy_snapshot_includes_both_apks_until_verified(self):
+        self.legacy()
+        old = self.files.copy()
+        self.break_upload = True
+        self.rejected()
+        self.assertEqual(self.files, old)
+        self.assertEqual(len(self.updates), 2)
 
     def test_reject_changed_pico_manifest_and_unknown_files_after_migration(self):
         self.publish()
@@ -171,7 +191,7 @@ class TransferTest(unittest.TestCase):
     def test_reject_unknown_files_downgrades_corruption_unsigned_or_wrong_signer(self):
         for changes in ({"extra": b"unexpected"}, {self.gram: b"changed"}, {"model.json": b"{}"},
                         {"NOTICE-1.txt": b"other"}, {"pico-0.1.1.apk": b"bad"},
-                        {"latest.json": encoded(dict(self.fixture.release, version_code=4))}):
+                        {"pico.json": encoded(dict(self.fixture.release, version_code=4))}):
             self.files = dict(self.previous, **changes)
             self.rejected()
         self.files = self.previous.copy()
@@ -206,7 +226,7 @@ class TransferTest(unittest.TestCase):
         self.concurrent = self.break_upload = True
         self.rejected()
         self.assertEqual(len(self.updates), 1)
-        self.assertEqual(self.files["latest.json"], b'{"new":true}')
+        self.assertEqual(self.files["pico.json"], b'{"new":true}')
 
     def test_apk_update_cannot_replace_model_manifest(self):
         self.files["model.json"] += b"\n"

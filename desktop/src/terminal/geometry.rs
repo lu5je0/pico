@@ -13,18 +13,18 @@ pub(super) fn cursor_stroke(points: f32, scale: f32) -> f32 {
 
 fn cell_for(pt: f32, scale: f32, mac: bool) -> (f32, f32, f32) {
     // AppKit uses points directly, Linux uses 96 logical pixels per inch.
-    let fs = if mac { pt } else { pt * 96. / 72. };
-    let snap = |v: f32| {
-        let physical = v * scale;
-        (if mac {
-            physical.ceil()
-        } else {
-            physical.round()
-        })
-        .max(1.)
-            / scale
-    };
-    (fs, snap(fs * 0.6), snap(fs * if mac { 1.32 } else { 1.34 }))
+    if mac {
+        // Retina Kitty rounds the two vertical metrics separately. Keep
+        // JetBrains Mono's 600/1000 advance as a ratio: 25 * 0.6f32
+        // can land just above 15 and ceil to a spurious 16th pixel.
+        let em = pt * scale;
+        let width = (em * 600. / 1000.).ceil();
+        let height = (em * 1020. / 1000.).round() + (em * 300. / 1000.).round();
+        return (pt, width.max(1.) / scale, height.max(1.) / scale);
+    }
+    let fs = pt * 96. / 72.;
+    let snap = |v: f32| (v * scale).round().max(1.) / scale;
+    (fs, snap(fs * 0.6), snap(fs * 1.34))
 }
 
 // The drawable and glyph masks both occupy whole physical pixels. With
@@ -39,6 +39,12 @@ pub(super) fn centered_origin(start: f32, available: f32, used: f32, scale: f32)
     let unused = (available - used).max(0.);
     // Kitty puts the odd spare pixel on the trailing side.
     ((start * scale).round() + ((unused * scale).round() / 2.).floor()) / scale
+}
+
+// Center the advance, not the ink. This keeps punctuation and combining
+// marks in their designed positions. Never shift a wider glyph left of its cell.
+pub(super) fn wide_inset(cell: f32, advance: f32, scale: f32) -> f32 {
+    ((cell - advance * 0.5).max(0.) * scale).round() / scale
 }
 
 pub(super) fn mouse_coord(offset: f32, cell: f32, count: u16, units: u16) -> u32 {
@@ -76,8 +82,35 @@ mod viewport_tests {
     }
     #[test]
     fn mac_grid_at_retina_scale() {
-        assert_eq!(super::cell_for(14.5, 2., true), (14.5, 9., 19.5));
+        // Physical cell extents measured on Retina at the same font sizes.
+        for (pt, width, height) in [
+            (11., 14., 29.),
+            (12., 15., 31.),
+            (12.5, 15., 34.),
+            (13., 16., 35.),
+            (13.5, 17., 36.),
+            (14., 17., 37.),
+            (14.5, 18., 39.),
+            (15., 18., 40.),
+            (16., 20., 43.),
+        ] {
+            assert_eq!(super::cell_for(pt, 2., true), (pt, width / 2., height / 2.));
+        }
         assert_eq!(super::centered_origin(28., 816., 799.5, 2.), 36.);
+    }
+    #[test]
+    fn wide_text_is_centered_to_the_nearest_device_pixel() {
+        for (pt, scale, mac) in [(12.5, 5. / 3., false), (14., 2., true), (11., 1., false)] {
+            let (fs, cw, _) = super::cell_for(pt, scale, mac);
+            for fit in [1., 0.68] {
+                let left = super::wide_inset(cw * fit, fs * fit, scale) * scale;
+                let right = (2. * cw - fs) * fit * scale - left;
+                assert_eq!(left, left.round());
+                assert!((left - right).abs() <= 1.001);
+            }
+        }
+        assert_eq!(super::wide_inset(10., 20., 2.), 0.);
+        assert_eq!(super::wide_inset(10., 21., 2.), 0.);
     }
     #[test]
     fn centers_each_split_independently() {

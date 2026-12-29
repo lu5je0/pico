@@ -1,16 +1,15 @@
 [package]
 name = "pico"
-version = "0.1.15"
+version = "0.1.16"
 edition = "2024"
 publish = false
 
 [dependencies]
+pico-raster = { path = "../shared/pico-raster" }
 pico-core = { path = "../shared/pico-core" }
 image = { version = "0.25", default-features = false }
 png = "0.18.1"
-flate2 = "1"
 tempfile = "3"
-md-5 = "0.10"
 gpui = { path = "../third_party/gpui", version = "=0.2.2", features = ["runtime_shaders"] }
 anyhow = "1"
 async-channel = "2"

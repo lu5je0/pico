@@ -40,3 +40,11 @@ Java_io_pico_android_RelayViewport_next(JNIEnv *env, jclass cls, jbyteArray inpu
     }
     return status;
 }
+
+extern uint32_t pico_group_size(int32_t flags, int32_t width, int32_t height);
+JNIEXPORT jint JNICALL
+Java_io_pico_android_RelayViewport_groupSize(JNIEnv *env, jclass cls, jint flags, jint width, jint height) {
+    (void)env;
+    (void)cls;
+    return (jint)pico_group_size(flags,width,height);
+}

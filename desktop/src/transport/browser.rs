@@ -82,10 +82,16 @@ fn parse(apc: &[u8], tmp: &Path) -> Option<Request> {
     };
     let path = String::from_utf8(STANDARD.decode(encoded).ok()?).ok()?;
     let name = Path::new(&path).file_name()?.to_str()?;
-    let (pid, slot) = name
+    let (pid, ring) = name
         .strip_prefix("terminal-browser-")?
         .strip_suffix(".rgba")?
-        .split_once("-0-0-")?;
+        .split_once("-0-")?;
+    // A resized viewport creates another numbered ring for the same daemon.
+    // Only the original capability probe can establish a grant.
+    let (generation, slot) = ring.split_once('-')?;
+    if generation != "0" && (size.is_none() || decimal(generation).is_none()) {
+        return None;
+    }
     let daemon = i32::try_from(decimal(pid)?).ok()?;
     let [digit @ b'0'..=b'8'] = slot.as_bytes() else {
         return None;
@@ -128,15 +134,28 @@ fn installed() -> Option<PathBuf> {
     Some(store.join("lib/terminal-browser/electron/pixel"))
 }
 
-fn process(pid: i32, executable: &Path, script: &str, suffix: &str) -> Option<()> {
+// Electron rewrites the daemon's argv to a single process title. The
+// foreground CLI keeps its original NUL-separated arguments.
+fn launcher_prefix(executable: &Path, daemon: bool) -> Option<String> {
+    let base = executable.parent()?.parent()?;
+    let exe = executable.display();
+    Some(if daemon {
+        let main = base.join("browser/dist/main.js");
+        format!("{exe} --daemon {}\0", main.display())
+    } else {
+        let main = base.join("cli/dist/main.js");
+        format!("{exe}\0{}\0", main.display())
+    })
+}
+
+fn process(pid: i32, executable: &Path, daemon: bool) -> Option<()> {
     let proc = PathBuf::from(format!("/proc/{pid}"));
     if fs::read_link(proc.join("exe")).ok()? != executable
         || proc.metadata().ok()?.uid() != unsafe { libc::geteuid() }
     {
         return None;
     }
-    let main = executable.parent()?.parent()?.join(script);
-    let expected = format!("{}\0{}\0{suffix}", executable.display(), main.display());
+    let expected = launcher_prefix(executable, daemon)?;
     // Only inspect the fixed launcher prefix, never the URL or environment.
     let mut bytes = vec![0; expected.len()];
     File::open(proc.join("cmdline"))
@@ -272,13 +291,8 @@ impl Grant {
         let processes = [pidfd(cli)?, pidfd(req.daemon)?];
         let executable = installed()?;
         // The foreground CLI accepts both "open URL" and a bare URL.
-        process(cli, &executable, "cli/dist/main.js", "")?;
-        process(
-            req.daemon,
-            &executable,
-            "browser/dist/main.js",
-            "--daemon\0",
-        )?;
+        process(cli, &executable, false)?;
+        process(req.daemon, &executable, true)?;
         let slave = slave(master)?;
         let daemon_tty = fs::read_dir(format!("/proc/{}/fd", req.daemon))
             .ok()?
@@ -453,6 +467,19 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    #[test]
+    fn launcher_matches_electron_process_title_and_cli_argv() {
+        let exe = Path::new("/tb/electron/pixel");
+        assert_eq!(
+            launcher_prefix(exe, true).unwrap(),
+            "/tb/electron/pixel --daemon /tb/browser/dist/main.js\0"
+        );
+        assert_eq!(
+            launcher_prefix(exe, false).unwrap(),
+            "/tb/electron/pixel\0/tb/cli/dist/main.js\0"
+        );
+    }
+
     fn packet(prefix: &[u8], path: &Path) -> Vec<u8> {
         let encoded = STANDARD.encode(path.as_os_str().as_encoded_bytes());
         [prefix, encoded.as_bytes(), b"\x1b\\"].concat()
@@ -470,6 +497,8 @@ mod tests {
             parse(&packet(IMAGE, &frame), tmp).unwrap().size,
             Some((1110, 836))
         );
+        let resized = tmp.join("terminal-browser-1234-0-83-7.rgba");
+        assert_eq!(parse(&packet(IMAGE, &resized), tmp).unwrap().slot, 7);
         assert!(parse(&packet(PROBE, &frame), tmp).is_none());
         assert!(parse(&packet(IMAGE, &probe), tmp).is_none());
         for p in [
@@ -480,6 +509,9 @@ mod tests {
             "/tmp/terminal-browser-1234-0-0-9.rgba",
             "/tmp/terminal-browser-1234-0-0-7.rgba.extra",
             "/tmp/other/terminal-browser-1234-0-0-7.rgba",
+            "/tmp/terminal-browser-1234-0-083-7.rgba",
+            "/tmp/terminal-browser-1234-0-a-7.rgba",
+            "/tmp/terminal-browser-1234-0-1-2-7.rgba",
             "/tmp/other.rgba",
         ] {
             assert!(parse(&packet(IMAGE, Path::new(p)), tmp).is_none());

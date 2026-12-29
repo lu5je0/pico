@@ -49,7 +49,7 @@ final class SessionDirectory implements AutoCloseable {
             state=installer.probe(remote);
         }
         return switch(state){
-            case READY,SHARED -> new Listing(RelaySessions.read(remote),null);
+            case READY,SHARED -> new Listing(RelaySessions.groups(remote),null);
             case LEGACY,DIRECT_ONLY -> new Listing(null,"请更新服务以跨设备恢复");
             // The probe deliberately treats unknown binaries as unavailable.
             // An older phone may simply not know the desktop's newer release.

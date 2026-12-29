@@ -78,6 +78,8 @@ enum Op {
     Vsync,
     LocalPersistence,
     Resume(SessionSource, String),
+    ResumeGroup(Vec<groups::Member>),
+    Expand(String),
     Stop(SessionSource, String),
     ForgetHandle(String, String),
     End,
@@ -94,6 +96,9 @@ struct Item {
     detail: String,
     op: Op,
     extra: Option<Op>,
+    member: Option<groups::Member>,
+    nested: bool,
+    action: Option<&'static str>,
 }
 impl Item {
     fn new(icon: &'static str, name: impl Into<String>, detail: impl Into<String>, op: Op) -> Self {
@@ -103,6 +108,9 @@ impl Item {
             detail: detail.into(),
             op,
             extra: None,
+            member: None,
+            nested: false,
+            action: None,
         }
     }
     fn extra(mut self, op: Op) -> Self {
@@ -193,6 +201,13 @@ impl Desktop {
         match k.key.as_str() {
             "down" | "tab" => self.selected = (self.selected + 1) % n,
             "up" => self.selected = (self.selected + n - 1) % n,
+            "right" | "left" if self.overlay == Layer::Sessions => {
+                if let Some(Op::Expand(key)) =
+                    rows.get(self.selected).and_then(|r| r.extra.as_ref())
+                {
+                    self.expanded_group = (k.key == "right").then(|| key.clone());
+                }
+            }
             "enter" => {
                 if let Some(r) = rows.get(self.selected) {
                     self.perform(r.op.clone(), w, cx)

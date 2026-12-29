@@ -212,7 +212,7 @@ impl Settings {
         atomic(&servers_path(), &serde_json::to_vec_pretty(&self.servers)?)
     }
     pub fn save_preferences(&mut self) -> Result<()> {
-        self.layout = self.layout.save(&directory(), self.builtin, self.prefs)?;
+        self.layout = self.layout.save(&directory(), self.builtin, &self.prefs)?;
         Ok(())
     }
     pub fn select_display(&mut self, w: &gpui::Window) -> bool {
@@ -221,10 +221,9 @@ impl Settings {
         } else {
             None
         };
-        let old = self.prefs;
         self.builtin = builtin;
-        self.prefs = self.layout.resolve(builtin);
-        old != self.prefs
+        let next = self.layout.resolve(builtin);
+        std::mem::replace(&mut self.prefs, next) != self.prefs
     }
     pub fn target(&self, p: &Profile, policy: Relay) -> Result<Target> {
         let jump = match p.jump.as_ref() {

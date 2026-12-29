@@ -79,13 +79,11 @@ fn main() {
     #[cfg(target_os = "macos")]
     app::mac::prepare();
     Application::new().with_assets(Icons).run(move |cx| {
-        if let Err(e) = cx
-            .text_system()
-            .add_fonts(vec![Cow::Borrowed(include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../shared/assets/JetBrainsMonoNLNerdFontMono-Regular.ttf"
-            )))])
-        {
+        if let Err(e) = cx.text_system().add_fonts(
+            (0..pico_raster::STYLES)
+                .map(|i| Cow::Borrowed(pico_raster::bundled(i)))
+                .collect(),
+        ) {
             eprintln!("无法加载内置字体 · {e}");
         }
         terminal::OpenSessions::init(cx);

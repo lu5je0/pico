@@ -7,4 +7,4 @@
 
 #include "core_sessions.inc"
 #include "core_viewport.inc"
-#include "core_trzsz.inc"
+#include "core_zmodem.inc"

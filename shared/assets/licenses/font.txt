@@ -1,4 +1,4 @@
-JetBrainsMonoNL Nerd Font Mono • Regular
+JetBrainsMonoNL Nerd Font Mono • Regular, SemiBold, Italic, SemiBoldItalic
 Copyright 2020 The JetBrains Mono NL Project Authors (https://github.com/JetBrains/JetBrainsMonoNL)
 Nerd Fonts v3.5.0 · https://github.com/ryanoasis/nerd-fonts
 JetBrains Mono NL 2.304 · SIL Open Font License 1.1

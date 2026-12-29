@@ -20,6 +20,9 @@ impl Pane {
         let selected = self.selection.take().is_some();
         self.echo.arm(Instant::now());
         self.raw(data);
+        if self.grouped {
+            cx.emit(Notice::GroupInput);
+        }
         if scrolled || selected {
             cx.notify()
         }

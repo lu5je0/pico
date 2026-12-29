@@ -47,7 +47,16 @@ static void peer_event(int p,short events) {
         } else if (b[0]=='W' && n==1+sizeof(struct winsize)) {
             memcpy(&c->size,b+1,sizeof(c->size));
             if (!c->size.ws_row || !c->size.ws_col) { detach(p); return; }
-            if (s->owner==p && memcmp(&s->size,&c->size,sizeof(c->size))) {
+            // Negotiated window-change control. Never inject input into
+            // sibling PTYs. Strip both tag bits before touching the child.
+            bool take=c->group_resize && (c->size.ws_xpixel&0x8000) && (c->size.ws_ypixel&0x8000);
+            if (take) {
+                c->size.ws_xpixel&=0x7fff;
+                c->size.ws_ypixel&=0x7fff;
+                s->owner=p;
+                c->focus=++focus;
+            }
+            if (take || (s->owner==p && memcmp(&s->size,&c->size,sizeof(c->size)))) {
                 resize_session(s,&c->size,false);
                 update_views(s);
                 s->activity=time(NULL);

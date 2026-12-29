@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pico_core::trzsz::{MARK, MAX_MARK, REMOTE_END, marker};
+use pico_core::zmodem::{MARK, MAX_MARK, REMOTE_END, marker};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Scope {
@@ -25,11 +25,8 @@ pub(super) struct Filter {
     owner: bool,
     armed: Option<Instant>,
     active: Option<Session>,
-    last_id: Option<String>,
     probe: Vec<u8>,
     shown: usize,
-    discard_line: bool,
-    draining: Option<Instant>,
     events: Vec<Event>,
 }
 impl Filter {
@@ -39,11 +36,8 @@ impl Filter {
             owner: scope != Scope::Viewport,
             armed: None,
             active: None,
-            last_id: None,
             probe: Vec::new(),
             shown: 0,
-            discard_line: false,
-            draining: None,
             events: Vec::new(),
         }
     }
@@ -52,8 +46,6 @@ impl Filter {
     }
     fn stop(&mut self, error: &str, notify: bool, out: &mut VecDeque<u8>) {
         if let Some(session) = self.active.take() {
-            self.discard_line = session.partial();
-            self.draining = Some(Instant::now());
             session.finish(
                 Some(error),
                 notify,
@@ -102,27 +94,22 @@ impl Filter {
         out.extend(data);
     }
     pub fn tick(&mut self, out: &mut VecDeque<u8>) {
-        if self
-            .draining
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
-        {
-            self.draining = None;
-            self.discard_line = false;
-        }
         if self.active.as_ref().is_some_and(Session::expired) {
             self.stop("文件传输超时", true, out);
         }
     }
     pub fn eof(&mut self, out: &mut VecDeque<u8>) {
         self.stop("连接已关闭", false, out);
-        if self.shown < self.probe.len() {
+        self.probe.drain(..std::mem::take(&mut self.shown));
+        if !self.probe.is_empty() {
             self.events
-                .push(Event::Data(self.probe[self.shown..].to_vec()));
+                .push(Event::Data(std::mem::take(&mut self.probe)));
         }
     }
 
     pub fn event(&mut self, event: Event, out: &mut VecDeque<u8>) {
         match event {
+            Event::Data(bytes) if bytes.is_empty() => {}
             Event::Viewport { owner, .. } => {
                 self.owner = owner;
                 if !owner {
@@ -146,12 +133,7 @@ impl Filter {
             {
                 // No extra allocation or copy on ordinary terminal output or
                 // the large base64 Kitty graphics packets.
-                if self.probe.is_empty()
-                    && self.active.is_none()
-                    && self.draining.is_none()
-                    && !self.discard_line
-                    && !bytes.contains(&b':')
-                {
+                if self.probe.is_empty() && self.active.is_none() && !bytes.contains(&b'*') {
                     self.events.push(Event::Data(bytes));
                 } else {
                     self.feed(bytes, out);
@@ -162,122 +144,70 @@ impl Filter {
     }
 
     fn feed(&mut self, mut bytes: Vec<u8>, out: &mut VecDeque<u8>) {
-        let mut pos = 0;
         if !self.probe.is_empty() {
-            let mut joined = std::mem::take(&mut self.probe);
-            joined.extend_from_slice(&bytes);
-            bytes = joined;
-            pos = std::mem::take(&mut self.shown);
+            self.probe.append(&mut bytes);
+            bytes = std::mem::take(&mut self.probe);
         }
-        let mut scan = 0;
-        while pos < bytes.len() {
-            if self.discard_line {
-                let Some(n) = bytes[pos..].iter().position(|b| *b == b'\n') else {
-                    return;
-                };
-                pos += n + 1;
-                scan = pos;
-                self.discard_line = false;
-                continue;
-            }
-            if self.draining.is_some() {
-                // The next response may have been in flight at cancellation.
-                const TAGS: &[&[u8]] = &[b"#DATA:", b"#SUCC:", b"#FAIL:", b"#fail:", b"#EXIT:"];
+        let shown = std::mem::take(&mut self.shown);
+        if self.active.is_none() {
+            let mut offset = 0;
+            while let Some(i) = bytes[offset..].iter().position(|b| *b == b'*') {
+                let pos = offset + i;
                 let tail = &bytes[pos..];
-                if TAGS.iter().any(|tag| tail.starts_with(tag)) {
-                    self.discard_line = true;
-                    continue;
-                }
-                if TAGS.iter().any(|tag| tag.starts_with(tail)) {
-                    self.probe.extend_from_slice(tail);
-                    return;
-                }
-                self.draining = None;
-            }
-            if let Some(s) = &mut self.active {
-                let tail = &bytes[pos..];
-                let n = tail.iter().position(|b| *b == b'\n').unwrap_or(tail.len());
-                let complete = n < tail.len();
-                pos += n + usize::from(complete);
-                scan = pos;
-                let mut wire = Wire {
-                    pending: out,
-                    events: &mut self.events,
-                };
-                match s.push(&tail[..n], complete, &mut wire) {
-                    Ok(false) => {}
-                    Ok(true) => self.active.take().unwrap().finish(None, true, &mut wire),
-                    Err(error) => {
-                        self.stop(error, error != REMOTE_END, out);
-                        self.discard_line = !complete;
+                offset = pos + 1;
+                if tail.len() < MAX_MARK {
+                    if MARK.starts_with(tail)
+                        || tail.starts_with(MARK)
+                            && tail[MARK.len()..].iter().all(u8::is_ascii_hexdigit)
+                    {
+                        self.probe.extend_from_slice(tail);
+                        // Keep a copy for fragmented markers without delaying typed stars.
+                        self.shown = tail.len().min(2);
+                        bytes.truncate(pos + self.shown);
+                        break;
                     }
+                } else if let Some(mode) = marker(&tail[..MAX_MARK]) {
+                    if pos > shown {
+                        self.events.push(Event::Data(bytes[shown..pos].to_vec()));
+                    }
+                    let mut s = Session::new(mode);
+                    let mut wire = Wire {
+                        pending: out,
+                        events: &mut self.events,
+                    };
+                    self.armed = None;
+                    if let Err(err) = s.start(&mut wire) {
+                        s.finish(Some(err), true, &mut wire);
+                        return;
+                    }
+                    self.active = Some(s);
+                    bytes.drain(..pos + MAX_MARK);
+                    break;
                 }
-                continue;
-            }
-            let Some(n) = bytes[scan..].iter().position(|b| *b == b':') else {
-                break;
-            };
-            let at = scan + n;
-            scan = at + 1;
-            let tail = &bytes[at..];
-            if !tail.starts_with(MARK) && !MARK.starts_with(tail) {
-                continue;
-            }
-            let candidate = &tail[..tail.len().min(MAX_MARK)];
-            let Some(end) = candidate.iter().position(|b| *b == b'\n') else {
-                if tail.len() >= MAX_MARK
-                    || (tail.len() > MARK.len()
-                        && tail[MARK.len()..].iter().enumerate().any(|(i, b)| {
-                            !(b.is_ascii_digit()
-                                || matches!(b, b'.' | b':' | b'\r')
-                                || (i == 0 && b"SRDF".contains(b)))
-                        }))
-                {
-                    continue;
-                }
-                // Show punctuation immediately, keeping it only as detector state.
-                self.shown = if tail.len() <= 2 {
-                    tail.len()
-                } else {
-                    pos.saturating_sub(at)
-                };
-                self.probe.extend_from_slice(tail);
-                bytes.truncate(at + self.shown);
-                break;
-            };
-            let Some(trigger) = marker(&candidate[..end]) else {
-                continue;
-            };
-            if at > pos {
-                self.events.push(Event::Data(bytes[pos..at].to_vec()));
-            }
-            pos = at + end + 1;
-            scan = pos;
-            if trigger.id.is_some() && self.last_id == trigger.id {
-                continue;
-            }
-            self.last_id = trigger.id;
-            self.armed = None;
-            let mut session = Session::new(trigger.mode, trigger.windows);
-            let mut wire = Wire {
-                pending: out,
-                events: &mut self.events,
-            };
-            match session.start(&mut wire) {
-                Ok(()) => self.active = Some(session),
-                Err(err) => session.finish(Some(err), true, &mut wire),
             }
         }
-        if pos == 0 && !bytes.is_empty() {
-            self.events.push(Event::Data(bytes));
-        } else if pos < bytes.len() {
-            self.events.push(Event::Data(bytes[pos..].to_vec()));
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(s) = self.active.as_mut() else {
+            if bytes.len() > shown {
+                bytes.drain(..shown);
+                self.events.push(Event::Data(bytes));
+            }
+            return;
+        };
+        let mut wire = Wire {
+            pending: out,
+            events: &mut self.events,
+        };
+        match s.push(&bytes, &mut wire) {
+            Ok(false) => {}
+            Ok(true) => self.active.take().unwrap().finish(None, true, &mut wire),
+            Err(err) => self.stop(err, err != REMOTE_END, out),
         }
     }
 }
-
-#[cfg(test)]
-mod tests;
-
 #[cfg(test)]
 mod local_loopback;
+#[cfg(test)]
+mod tests;

@@ -433,7 +433,19 @@ impl MetalRenderer {
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue.new_command_buffer();
         let alpha = if self.layer.is_opaque() { 1. } else { 0. };
-        let mut instance_offset = 0;
+        let ramps = scene.ramps.data();
+        let mut instance_offset = mem::size_of_val(ramps);
+        if instance_offset > instance_buffer.size {
+            anyhow::bail!("terminal ramps exceed instance buffer");
+        }
+        // All monochrome batches share this prefix, including across render passes.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                ramps.as_ptr().cast::<u8>(),
+                instance_buffer.metal_buffer.contents().cast::<u8>(),
+                instance_offset,
+            );
+        }
 
         let mut command_encoder = new_command_encoder(
             command_buffer,
@@ -965,9 +977,9 @@ impl MetalRenderer {
             &texture_size as *const Size<DevicePixels> as *const _,
         );
         command_encoder.set_fragment_buffer(
-            SpriteInputIndex::Sprites as u64,
+            SpriteInputIndex::TerminalRamps as u64,
             Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
+            0,
         );
         command_encoder.set_fragment_texture(SpriteInputIndex::AtlasTexture as u64, Some(&texture));
 
@@ -1330,6 +1342,7 @@ enum SpriteInputIndex {
     ViewportSize = 2,
     AtlasTextureSize = 3,
     AtlasTexture = 4,
+    TerminalRamps = 5,
 }
 
 #[repr(C)]

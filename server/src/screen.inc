@@ -313,7 +313,7 @@ static void viewport(const struct session *s,int p) {
     if (!peers[p].viewport) return;
     char message[VIEW_NOTICE];
     int n=snprintf(message,sizeof(message),"\033]777;PawSSH;size;%u;%u;%d\007",
-                   (unsigned)s->size.ws_col,(unsigned)s->size.ws_row,s->owner==p);
+                   (unsigned)s->size.ws_col,(unsigned)s->size.ws_row,(peers[p].group_resize?4:0)+(s->owner==p));
     if (n>0 && (size_t)n<sizeof(message)) queue_bytes(p,(const unsigned char*)message,(unsigned)n);
 }
 

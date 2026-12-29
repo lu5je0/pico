@@ -30,7 +30,8 @@ pub(crate) struct Scene {
     pub(crate) paths: Vec<Path<ScaledPixels>>,
     pub(crate) underlines: Vec<Underline>,
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
-    sorted_glyphs: Vec<MonochromeSprite>,
+    pub(crate) ramps: crate::terminal_ramps::TerminalRamps,
+    glyph_runs: Vec<Range<usize>>,
     replay_boundary: std::cell::Cell<usize>,
     pub(crate) polychrome_sprites: Vec<PolychromeSprite>,
     pub(crate) surfaces: Vec<PaintSurface>,
@@ -46,7 +47,8 @@ impl Scene {
         self.quads.clear();
         self.underlines.clear();
         self.monochrome_sprites.clear();
-        self.sorted_glyphs.clear();
+        self.glyph_runs.clear();
+        self.ramps.clear();
         self.replay_boundary.set(0);
         self.polychrome_sprites.clear();
         self.surfaces.clear();
@@ -84,15 +86,20 @@ impl Scene {
             .copied()
             .unwrap_or_else(|| self.primitive_bounds.insert(clipped));
         let index = self.monochrome_sprites.len();
+        self.monochrome_sprites.push(sprite);
+        self.record_glyphs(index);
+    }
+
+    fn record_glyphs(&mut self, start: usize) {
+        let end = self.monochrome_sprites.len();
         if self.paint_operations.len() > self.replay_boundary.get()
             && let Some(PaintOperation::Glyphs(run)) = self.paint_operations.last_mut()
         {
-            run.end = index + 1;
+            run.end = end;
         } else {
             self.paint_operations
-                .push(PaintOperation::Glyphs(index..index + 1));
+                .push(PaintOperation::Glyphs(start..end));
         }
-        self.monochrome_sprites.push(sprite);
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
@@ -145,12 +152,56 @@ impl Scene {
             .push(PaintOperation::Primitive(primitive));
     }
 
+    // Scrolling is safe only for pure glyph runs inside a paint layer.
+    // Decorations, paths and other drawing commands need new coordinates.
+    pub(crate) fn replay_row(&mut self, range: Range<usize>, prev: &Scene, dy: i32) -> bool {
+        if dy == 0 {
+            self.replay(range, prev);
+        } else if let [PaintOperation::Glyphs(run)] = &prev.paint_operations[range]
+            && let Some(&order) = self.layer_stack.last()
+        {
+            self.append_glyphs(prev, run.clone(), order, dy);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn append_glyphs(&mut self, prev: &Scene, run: Range<usize>, order: DrawOrder, dy: i32) {
+        let start = self.monochrome_sprites.len();
+        self.monochrome_sprites
+            .extend(
+                prev.monochrome_sprites[run]
+                    .iter()
+                    .cloned()
+                    .map(|mut sprite| {
+                        sprite.order = order;
+                        sprite.bounds.origin.y.0 += dy as f32;
+                        #[cfg(not(target_os = "android"))]
+                        self.ramps.replay(&prev.ramps, &mut sprite.text_background);
+                        sprite
+                    }),
+            );
+        self.record_glyphs(start);
+    }
+
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
+                // Within a layer all cached glyphs share a draw order. Their
+                // clip and visibility were checked on insertion. Append the
+                // run once, preserving boundaries for next frame's replay.
+                PaintOperation::Glyphs(range) if !self.layer_stack.is_empty() => {
+                    let order = *self.layer_stack.last().unwrap();
+                    self.append_glyphs(prev_scene, range.clone(), order, 0);
+                }
                 PaintOperation::Glyphs(range) => {
                     for sprite in &prev_scene.monochrome_sprites[range.clone()] {
-                        self.insert_glyph(sprite.clone());
+                        let mut sprite = sprite.clone();
+                        #[cfg(not(target_os = "android"))]
+                        self.ramps
+                            .replay(&prev_scene.ramps, &mut sprite.text_background);
+                        self.insert_glyph(sprite);
                     }
                 }
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
@@ -165,13 +216,18 @@ impl Scene {
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
         self.underlines.sort_by_key(|underline| underline.order);
-        // Batches bind a texture, not an individual glyph tile. A grid is
-        // normally already in draw order and uses just one texture.
+        // The title bar may precede a terminal layer with a lower draw
+        // order. Sort ranges, keeping the grid in place for GPU submission
+        // and preserving paint indices for next frame's row cache.
         let key = |s: &MonochromeSprite| (s.order, s.tile.texture_id.index);
-        if !self.monochrome_sprites.is_sorted_by_key(key) {
-            self.sorted_glyphs.clone_from(&self.monochrome_sprites);
-            self.sorted_glyphs.sort_by_key(key);
+        self.glyph_runs.clear();
+        let mut start = 0;
+        for run in self.monochrome_sprites.chunk_by(|a, b| key(a) == key(b)) {
+            self.glyph_runs.push(start..start + run.len());
+            start += run.len();
         }
+        self.glyph_runs
+            .sort_by_key(|run| key(&self.monochrome_sprites[run.start]));
         self.polychrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.surfaces.sort_by_key(|surface| surface.order);
@@ -185,11 +241,6 @@ impl Scene {
         allow(dead_code)
     )]
     pub(crate) fn batches(&self) -> impl Iterator<Item = PrimitiveBatch<'_>> {
-        let glyphs = if self.sorted_glyphs.is_empty() {
-            &self.monochrome_sprites
-        } else {
-            &self.sorted_glyphs
-        };
         BatchIterator {
             shadows: &self.shadows,
             shadows_start: 0,
@@ -203,9 +254,8 @@ impl Scene {
             underlines: &self.underlines,
             underlines_start: 0,
             underlines_iter: self.underlines.iter().peekable(),
-            monochrome_sprites: glyphs,
-            monochrome_sprites_start: 0,
-            monochrome_sprites_iter: glyphs.iter().peekable(),
+            monochrome_sprites: &self.monochrome_sprites,
+            glyph_runs: self.glyph_runs.iter().peekable(),
             polychrome_sprites: &self.polychrome_sprites,
             polychrome_sprites_start: 0,
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
@@ -300,8 +350,7 @@ struct BatchIterator<'a> {
     underlines_start: usize,
     underlines_iter: Peekable<slice::Iter<'a, Underline>>,
     monochrome_sprites: &'a [MonochromeSprite],
-    monochrome_sprites_start: usize,
-    monochrome_sprites_iter: Peekable<slice::Iter<'a, MonochromeSprite>>,
+    glyph_runs: Peekable<slice::Iter<'a, Range<usize>>>,
     polychrome_sprites: &'a [PolychromeSprite],
     polychrome_sprites_start: usize,
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
@@ -326,7 +375,9 @@ impl<'a> Iterator for BatchIterator<'a> {
                 PrimitiveKind::Underline,
             ),
             (
-                self.monochrome_sprites_iter.peek().map(|s| s.order),
+                self.glyph_runs
+                    .peek()
+                    .map(|r| self.monochrome_sprites[r.start].order),
                 PrimitiveKind::MonochromeSprite,
             ),
             (
@@ -410,24 +461,19 @@ impl<'a> Iterator for BatchIterator<'a> {
                 ))
             }
             PrimitiveKind::MonochromeSprite => {
-                let texture_id = self.monochrome_sprites_iter.peek().unwrap().tile.texture_id;
-                let sprites_start = self.monochrome_sprites_start;
-                let mut sprites_end = sprites_start + 1;
-                self.monochrome_sprites_iter.next();
-                while self
-                    .monochrome_sprites_iter
-                    .next_if(|sprite| {
-                        (sprite.order, batch_kind) < max_order_and_kind
-                            && sprite.tile.texture_id == texture_id
-                    })
-                    .is_some()
-                {
-                    sprites_end += 1;
+                let mut run = self.glyph_runs.next().unwrap().clone();
+                let texture_id = self.monochrome_sprites[run.start].tile.texture_id;
+                while let Some(next) = self.glyph_runs.next_if(|next| {
+                    let glyph = &self.monochrome_sprites[next.start];
+                    next.start == run.end
+                        && glyph.tile.texture_id == texture_id
+                        && (glyph.order, batch_kind) < max_order_and_kind
+                }) {
+                    run.end = next.end;
                 }
-                self.monochrome_sprites_start = sprites_end;
                 Some(PrimitiveBatch::MonochromeSprites {
                     texture_id,
-                    sprites: &self.monochrome_sprites[sprites_start..sprites_end],
+                    sprites: &self.monochrome_sprites[run],
                 })
             }
             PrimitiveKind::PolychromeSprite => {
@@ -667,7 +713,9 @@ impl Default for TransformationMatrix {
 #[repr(C)]
 pub(crate) struct MonochromeSprite {
     pub order: DrawOrder,
-    pub pad: u32, // align to 8 bytes
+    // Zero for UI, one-based slot for cached desktop colors,
+    // opaque 0xffRRGGBB for direct composition (including Android).
+    pub text_background: u32,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,

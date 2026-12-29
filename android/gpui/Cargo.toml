@@ -8,6 +8,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+pico-raster = { path = "../../shared/pico-raster" }
 gpui = { path = "../../third_party/gpui", default-features = false }
 jni-sys = "0.4.1"
 

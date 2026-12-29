@@ -179,6 +179,9 @@ fn paint_perimeter(
 
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !matches!(self.drag, Some(Drag::Divider { .. })) {
+            self.store_groups(cx);
+        }
         let viewport = w.viewport_size();
         let tiled = sizing::tiled(w);
         let floating = !cfg!(target_os = "macos") && !tiled && self.settings.border;
@@ -224,7 +227,10 @@ impl Render for Desktop {
             return div().id("desktop");
         }
         let title = self.active().read(cx).title();
-        w.set_window_title(&format!("{title} — pico"));
+        if self.window_title.as_ref() != Some(&title) {
+            w.set_window_title(&format!("{title} — pico"));
+            self.window_title = Some(title);
+        }
         let bar = self
             .bar(width, w, cx)
             .rounded_t(px((radius - 1.0_f32).max(0.)));

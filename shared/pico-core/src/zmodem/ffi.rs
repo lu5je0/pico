@@ -37,7 +37,7 @@ impl Adapter {
     }
 }
 
-// Event codes mirror Trzsz.Session.onEvent. Only a read callback can write.
+// Event codes mirror Zmodem.Session.onEvent. Only a read callback can write.
 impl Host for Adapter {
     fn read(&mut self, dst: &mut [u8]) -> Result<usize> {
         // SAFETY: the callback is passed the exact size of this writable slice.
@@ -78,38 +78,35 @@ impl Host for Adapter {
 }
 
 #[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn pico_trzsz_marker(
+pub(super) unsafe extern "C" fn pico_zmodem_marker(
     input: *const u8,
     len: usize,
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    if input.is_null() || out.is_null() || len >= MAX_MARK {
+    if input.is_null() || out.is_null() || len > MAX_MARK {
         return 0;
     }
     // SAFETY: JNI passes a checked slice and independent stack output buffer.
     let Some(trigger) = marker(unsafe { slice::from_raw_parts(input, len) }) else {
         return 0;
     };
-    let id = trigger.id.as_deref().unwrap_or("").as_bytes();
-    if cap < 2 + id.len() {
+    if cap < 1 {
         return 0;
     }
     unsafe {
-        *out = trigger.mode;
-        *out.add(1) = u8::from(trigger.windows);
-        ptr::copy_nonoverlapping(id.as_ptr(), out.add(2), id.len());
+        *out = trigger;
     }
-    2 + id.len()
+    1
 }
 
 #[unsafe(no_mangle)]
-pub(super) extern "C" fn pico_trzsz_new(mode: u8, windows: bool) -> *mut Protocol {
-    Box::into_raw(Box::new(Protocol::new(mode, windows)))
+pub(super) extern "C" fn pico_zmodem_new(mode: u8) -> *mut Protocol {
+    Box::into_raw(Box::new(Protocol::new(mode)))
 }
 
 #[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn pico_trzsz_free(handle: *mut Protocol) {
+pub(super) unsafe extern "C" fn pico_zmodem_free(handle: *mut Protocol) {
     if !handle.is_null() {
         // SAFETY: Java frees the handle exactly once after its final step.
         drop(unsafe { Box::from_raw(handle) });
@@ -119,7 +116,7 @@ pub(super) unsafe extern "C" fn pico_trzsz_free(handle: *mut Protocol) {
 /// Returns 0 while active, 1 on success, -2 on peer termination, -1 on error.
 /// SAFETY: Java serializes calls and does not re-enter the protocol from a callback.
 #[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn pico_trzsz_step(
+pub(super) unsafe extern "C" fn pico_zmodem_step(
     handle: *mut Protocol,
     action: i32,
     input: *const u8,
@@ -128,7 +125,7 @@ pub(super) unsafe extern "C" fn pico_trzsz_step(
     context: *mut c_void,
     callback: Callback,
 ) -> i32 {
-    if handle.is_null() || (len != 0 && input.is_null()) || len > ENCODED {
+    if handle.is_null() || (len != 0 && input.is_null()) || len > 1024 * 1024 {
         return -1;
     }
     let protocol = unsafe { &mut *handle };
@@ -144,7 +141,7 @@ pub(super) unsafe extern "C" fn pico_trzsz_step(
             .map_err(|_| BAD)
             .and_then(|name| protocol.selected(name, total, &mut host))
             .map(|_| false),
-        2 | 3 => protocol.push(bytes, action == 3, &mut host),
+        2 => protocol.push(bytes, &mut host),
         4 | 5 => protocol.finish(action == 4, &mut host).map(|_| false),
         _ => Err(BAD),
     };

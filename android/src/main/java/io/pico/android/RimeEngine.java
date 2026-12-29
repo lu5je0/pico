@@ -130,13 +130,14 @@ final class RimeEngine {
     private volatile int epoch;
     private long session;   // native state belongs only to WORKER
     private String[] last;
-    private String preedit = "";
+    private String preedit = "", rawKeys = "";
     private String[] words = new String[0];
 
     RimeEngine(Context context, Events events) {
         this.context = context.getApplicationContext();
         this.events = events;
     }
+    String rawKeys() { return rawKeys; }
     String preedit() { return preedit; }
     boolean composing() { return !preedit.isEmpty(); }
     String[] candidates() { return words; }
@@ -147,7 +148,7 @@ final class RimeEngine {
 
     void stop() {
         epoch++;
-        preedit = "";
+        preedit = rawKeys = "";
         words = new String[0];
         WORKER.execute(() -> {
             if (session != 0) closeNative(session);
@@ -218,13 +219,16 @@ final class RimeEngine {
                         }
                     }
                 }
-                String shown=last[1].isEmpty()?last[2]:last[1];
+                // Only the candidate strip displays Rime's syllable separators.
+                String raw=last[2];
+                String shown=last[1].isEmpty()?raw:last[1];
                 String[] next=Arrays.copyOfRange(last,4,last.length);
                 reloadIfIdle();
                 String result=committed;
                 boolean passthrough=direct;
                 MAIN.post(() -> {
                     if (epoch!=ticket) return;
+                    rawKeys=raw;
                     preedit=shown;
                     words=next;
                     events.changed();

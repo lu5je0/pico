@@ -33,7 +33,7 @@ impl GatewaySession {
         format!("{}@{host}{port}", r.user)
     }
 
-    fn target(&self, settings: &Settings, token: &str) -> Result<Target> {
+    pub(super) fn target(&self, settings: &Settings, token: &str) -> Result<Target> {
         anyhow::ensure!(
             token == self.row.id
                 && self.row.port != 0
@@ -66,7 +66,7 @@ pub(super) enum SessionSource {
 }
 
 impl SessionSource {
-    fn gateway_id(&self, settings: &Settings) -> Result<String> {
+    pub(super) fn gateway_id(&self, settings: &Settings) -> Result<String> {
         match self {
             Self::Ssh(id) => settings
                 .profile(id)
@@ -116,7 +116,7 @@ impl LocalSessions {
         self.revision += 1;
     }
 
-    fn check(&self, id: &str) -> Result<()> {
+    pub(super) fn check(&self, id: &str) -> Result<()> {
         anyhow::ensure!(
             self.rows.iter().any(|row| row.id == id) && pico_core::sessions::valid_id(id),
             "本地会话已不存在，请刷新"
@@ -491,6 +491,7 @@ mod tests {
             port: 22,
             last_activity: 10,
             origin_hex: String::new(),
+            layout: None,
         };
         let session = super::GatewaySession::new(&settings.servers[0], &row);
         let target = session.target(&settings, &row.id).unwrap();
@@ -543,6 +544,7 @@ mod tests {
             port: 0,
             last_activity: 1,
             origin_hex: String::new(),
+            layout: None,
         }]);
         let revision = local.revision;
         assert!(local.check(&id).is_ok());

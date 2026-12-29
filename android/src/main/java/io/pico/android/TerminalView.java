@@ -6,6 +6,7 @@ import android.content.ClipboardManager;
 import android.graphics.*;
 import android.text.*;
 import android.view.*;
+import android.view.inputmethod.*;
 import android.widget.FrameLayout;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -24,6 +25,7 @@ final class TerminalView extends FrameLayout {
     static final int DEFAULT_VERTICAL_DP=6, MAX_VERTICAL_DP=48;
     private static final int MAX_ROWS=RelayViewport.MAX_ROWS;
     interface Callbacks {
+        void userInput();
         void send(byte[] bytes);
         void typed(String name,boolean ctrl,boolean alt,boolean shift);
         void size(int cols,int rows,int width,int height);
@@ -35,7 +37,6 @@ final class TerminalView extends FrameLayout {
     private final Vt vt=new Vt();
     private final KittyGraphics images=new KittyGraphics();
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG);
-    private float preeditSize;
     private final Typeface mono;
     private final ScaleGestureDetector scale;
     private final GestureDetector swipe;
@@ -179,7 +180,6 @@ final class TerminalView extends FrameLayout {
     private void metrics(){
         ink.setTypeface(mono);ink.setFakeBoldText(false);ink.setFontFeatureSettings("'liga' 0, 'calt' 0");
         ink.setTextSize(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP,font,getResources().getDisplayMetrics()));
-        preeditSize=ink.getTextSize()*Math.min(1f,Math.max(.87f,7f/font));
         advance=Math.max(1f,ink.measureText("M"));
         Paint.FontMetricsInt fm=ink.getFontMetricsInt();
         minRowHeight=Math.max(1,Math.max(fm.descent-fm.ascent,Math.round(ink.getTextSize()*1.39f)));
@@ -316,16 +316,17 @@ final class TerminalView extends FrameLayout {
         queued.set(false);
         if(!attached||stopped||getWidth()==0||getHeight()==0)return;
         if(gpu==null)return;
+        int[] extras;
         synchronized(vt){
             updateGrid();
             if(!vt.frame(cells,images))return;
+            extras=vt.extraCursors();
         }
         removeCallbacks(animation);
         if(images.delay>0)postDelayed(animation,images.delay);
-        int stroke=cells[2]==1&&composing.isEmpty()?beamWidth():Math.max(1,Math.round(dp(2)*viewScale));
+        int stroke=Math.max(1,Math.round(dp(2)*viewScale));
         gpu.submit(cells,cols,rows,viewLeft,rowY[0],cellWidth*viewScale,cellHeight*viewScale,
-            ink.getTextSize()*viewScale,stroke,composing,
-            preeditSize*viewScale,images);
+            ink.getTextSize()*viewScale,stroke,beamWidth(),composing,images,extras);
     }
     private int beamWidth(){
         // A 3 px beam in the desktop's 18 px cell. Scale down for narrow
@@ -349,6 +350,7 @@ final class TerminalView extends FrameLayout {
             history=false;
             requestFrame();
         }
+        if(!str.isEmpty())out.userInput();
         out.send(str.getBytes(StandardCharsets.UTF_8));
     }
     void paste(String value){
@@ -414,7 +416,20 @@ final class TerminalView extends FrameLayout {
         scale.onTouchEvent(e);swipe.onTouchEvent(e);return true;
     }
     @Override public boolean performClick(){super.performClick();return true;}
-    @Override public boolean onCheckIsTextEditor(){return false;}
+    private boolean systemIme;
+    private TerminalInput input;
+    void useSystemIme(boolean enable){
+        systemIme=enable;
+        if(input!=null){input.detach();input=null;}
+        if(isAttachedToWindow())getContext().getSystemService(InputMethodManager.class).restartInput(this);
+    }
+    @Override public boolean onCheckIsTextEditor(){return systemIme;}
+    @Override public InputConnection onCreateInputConnection(EditorInfo info){
+        if(!systemIme||stopped)return null;
+        if(input!=null)input.detach();
+        input=new TerminalInput(this,info);
+        return input;
+    }
     void preedit(String value){if(!composing.equals(value)){composing=value;requestFrame();}}
     void commit(String text){send(text);}
     @Override public boolean onKeyDown(int code,KeyEvent e){

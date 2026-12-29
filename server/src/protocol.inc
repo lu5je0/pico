@@ -106,7 +106,7 @@ static void stop_session(int p,const char *prefix,size_t len) {
 static void request(int p,const char *buf,ssize_t n) {
 #ifndef PICO_LOCAL
     if (buf[0]=='U') { askpass_request(p,buf+1,n-1); return; }
-    if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V' || buf[0]=='Y' || buf[0]=='M' || buf[0]=='F' || buf[0]=='H' || buf[0]=='O')) {
+    if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V' || buf[0]=='Y' || buf[0]=='M' || buf[0]=='F' || buf[0]=='H' || buf[0]=='O' || buf[0]=='G')) {
         reply(p,'K'); return;
     }
 #endif
@@ -144,12 +144,15 @@ static void request(int p,const char *buf,ssize_t n) {
     bool end=buf[0]=='E',resume=buf[0]=='R',jump=buf[0]=='J';
     struct destination to;
     size_t expected=1+IDLEN+(end ? 0 : sizeof(struct winsize))+(jump ? sizeof(to) : 0);
+    // The client requests this extension only after the G capability probe.
+    peers[p].group_resize=!end && (size_t)n>expected && (buf[expected]==5 || buf[expected]==6);
+    int kind=(size_t)n>expected ? buf[expected]-(peers[p].group_resize?4:0) : 0;
     size_t origin=0;
-    if ((buf[0]=='A' || jump) && (size_t)n>expected+1 && buf[expected]==2) {
+    if ((buf[0]=='A' || jump) && (size_t)n>expected+1 && kind==2) {
         origin=(size_t)n-expected-1;
         if (!valid_origin(buf+expected+1,origin)) { reply(p,'E'); return; }
     }
-    bool notify=origin || (!end && (size_t)n==expected+1 && buf[expected]==1);
+    bool notify=origin || (!end && (size_t)n==expected+1 && kind==1);
     if ((!end && !resume && !jump && buf[0]!='A') || (size_t)n!=expected+notify+origin ||
         !valid_prefix(buf+1,IDLEN)) { reply(p,'E'); return; }
 #endif

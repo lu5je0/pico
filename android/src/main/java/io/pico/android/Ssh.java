@@ -50,6 +50,7 @@ public final class Ssh implements AutoCloseable {
     }
     interface PinCheck { boolean matches(String host,int port,byte[] key); }
     interface Inspection<T> { T read(Remote remote) throws Exception; }
+    static final String GROUP_LIST="PICO_ORIGINS=1 \"$HOME/.local/bin/pico-server\" list --json && { f=\"${XDG_STATE_HOME:-$HOME/.local/state}/pico/layouts-v1\"; if [ -f \"$f\" ]; then printf '\\nPICO-LAYOUTS-1\\n'; head -c 32769 \"$f\"; fi; }";
     static final String LIST_RELAY="PICO_ORIGINS=1 exec \"$HOME/.local/bin/pico-server\" list --json";
     public interface Listener {
         default String deviceName(){return "";}
@@ -282,7 +283,7 @@ public final class Ssh implements AutoCloseable {
                 exec.setPty(true);
                 exec.setPtyType("xterm-256color", initial[0], initial[1], initial[2], initial[3]);
                 exec.setEnv("COLORTERM", "truecolor");
-                String prefix=listener.viewport()?"PAWSSH_VIEWPORT=1 ":"";
+                String prefix=listener.viewport()?"PAWSSH_VIEWPORT=1 PICO_GROUP_RESIZE=1 ":"";
                 if(listener.viewport()&&!listener.resuming()){
                     String label=RelaySessions.deviceHex(listener.deviceName());
                     if(!label.isEmpty())prefix+="PICO_ORIGIN="+label+" ";
@@ -391,7 +392,7 @@ public final class Ssh implements AutoCloseable {
             exec.connect(10000);
             ByteArrayOutputStream out=new ByteArrayOutputStream();
             byte[] block=new byte[1024];
-            int limit=LIST_RELAY.equals(command)?65536:8192;
+            int limit=(LIST_RELAY.equals(command)||GROUP_LIST.equals(command))?65536:8192;
             int total=0;
             try{
                 for(int n;(n=stream.read(block))!=-1;){
@@ -474,6 +475,15 @@ public final class Ssh implements AutoCloseable {
         if (output != null) enqueue(this::resizeRemote);
     }
 
+    void followInput(int flags){
+        int[] grid=size;
+        int pixels=RelayViewport.groupSize(flags,grid[2],grid[3]);
+        if(pixels!=0)enqueue(()->{
+            if(shell instanceof ChannelExec relay && grid==size)
+                relay.setPtySize(grid[0],grid[1],pixels>>>16,pixels&65535);
+        });
+    }
+    void clearGroupTag(){enqueue(this::resizeRemote);}
     private void resizeRemote() {
         int[] current = size;
         if (shell instanceof ChannelShell normal) normal.setPtySize(current[0],current[1],current[2],current[3]);

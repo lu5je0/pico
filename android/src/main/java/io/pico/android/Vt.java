@@ -9,6 +9,10 @@ final class Vt implements AutoCloseable {
     private static native void resize(long ptr,int cols,int rows,int width,int height);
     private static native void scroll(long ptr,int delta);
     private static native int mode(long ptr,int mode);
+    private static native int[] cursors(long ptr);
+    // Immutable draw list for the latest snapshot. No extra JNI call for a normal terminal.
+    private int[] extras;
+    int[] extraCursors(){return extras;}
     private static native int snapshot(long ptr,int[] cells);
 
     private long ptr=create(80,24);
@@ -22,6 +26,8 @@ final class Vt implements AutoCloseable {
     synchronized boolean frame(int[] cells,KittyGraphics images){
         if(ptr==0)return false;
         int delay=snapshot(ptr,cells);
+        extras=(cells[2]&4)!=0?cursors(ptr):null;
+        cells[2]&=3;
         if(images!=null)images.update(ptr,cells[3],delay);
         return true;
     }

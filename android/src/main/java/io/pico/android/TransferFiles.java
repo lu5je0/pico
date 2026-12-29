@@ -42,12 +42,12 @@ final class TransferFiles {
         owner=null;dialog=null;bar=null;position=null;
     }
 
-    final class Port implements Trzsz.Listener {
+    final class Port implements Zmodem.Listener {
         private final String server;
         private final TerminalView terminal;
         private final Ssh ssh;
         private final BooleanSupplier foreground;
-        private final Trzsz protocol=new Trzsz(this);
+        private final Zmodem protocol=new Zmodem(this);
         private volatile boolean closed;
         private volatile File staged;
         private volatile Uri target;
@@ -106,11 +106,11 @@ final class TransferFiles {
             if(dest==null||closed)return null;
             if(bytes>ui.getCacheDir().getUsableSpace()-1024*1024)throw new IOException("剩余空间不足");
             target=dest;
-            staged=File.createTempFile("trzsz-", ".part",ui.getCacheDir());
+            staged=File.createTempFile("zmodem-", ".part",ui.getCacheDir());
             return new BufferedOutputStream(new FileOutputStream(staged),65536);
         }
 
-        public Trzsz.Upload upload() throws IOException {
+        public Zmodem.Upload upload() throws IOException {
             Uri src=pick(null,0);
             if(src==null||closed)return null;
             ContentResolver resolver=ui.getContentResolver();
@@ -127,13 +127,13 @@ final class TransferFiles {
             if(in==null)throw new IOException("无法读取文件");
             if(size<0){
                 try(InputStream stream=in){
-                    staged=File.createTempFile("trzsz-", ".part",ui.getCacheDir());
+                    staged=File.createTempFile("zmodem-", ".part",ui.getCacheDir());
                     try(OutputStream out=new FileOutputStream(staged)){copy(stream,out);}
                 }
                 size=staged.length();
                 in=new FileInputStream(staged);
             }
-            return new Trzsz.Upload(name,size,new BufferedInputStream(in,65536));
+            return new Zmodem.Upload(name,size,new BufferedInputStream(in,65536));
         }
         private void copy(InputStream from, OutputStream to) throws IOException {
             byte[] buffer=new byte[65536];

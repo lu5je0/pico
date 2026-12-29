@@ -10,6 +10,8 @@
 enum { BOLD=1, ITALIC=2, UNDERLINE=4, STRIKE=8, SPACER=16, WIDE=32, WRAP=64, MAX_REPLY=1024*1024 };
 enum { MAX_IMAGE_BYTES=24*1024*1024, MAX_IMAGE_SIDE=8192, MAX_PLACEMENTS=2048 };
 
+#include "../../shared/multiple_cursors.h"
+
 // Shared layout with src/terminal/vt.rs. Most graphemes fit inline. Longer UTF-8
 // sequences are owned by the cell and replaced when its row changes.
 typedef struct {
@@ -25,6 +27,8 @@ typedef struct {
     bool pending_wrap;
     // dimensions() caps the grid at 1024 rows.
     uint64_t dirty[16], image_generation;
+    const PicoExtra *extras;
+    size_t extra_count;
 } FrameInfo;
 
 typedef struct {
@@ -39,6 +43,7 @@ typedef struct {
     size_t allocated;
     GhosttyTerminal terminal;
     const PicoClipboard *clipboard;
+    PicoMulti multi;
     GhosttyRenderState render;
     GhosttyRenderStateRowIterator row;
     GhosttyRenderStateRowCells cells;
@@ -95,6 +100,7 @@ void paw_vt_free(PawVt *v) {
     if (v->render) ghostty_render_state_free(v->render);
     if (v->terminal) ghostty_terminal_free(v->terminal);
     free_cache(v);
+    mc_clear(&v->multi);
     free(v->reply);
     free(v);
 }
@@ -240,7 +246,7 @@ PawVt *paw_vt_new(uint16_t cols, uint16_t rows) {
 const uint8_t *paw_vt_write(PawVt *v, const uint8_t *bytes, size_t n, size_t *len,
                             const PicoClipboard *clipboard) {
     v->clipboard = clipboard;
-    if (n) ghostty_terminal_vt_write(v->terminal, bytes, n);
+    if (n) mc_write(&v->multi, v->terminal, v->size, write_pty, v, bytes, n);
     v->clipboard = NULL;
     *len = v->reply_len;
     v->reply_len = 0;
@@ -281,6 +287,7 @@ bool paw_vt_resize(PawVt *v, uint16_t cols, uint16_t rows, uint16_t width, uint1
         v->reply_len = pending;
         return false;
     }
+    mc_resize(&v->multi, old, v->size);
     v->redraw = true;
     return true;
 }
@@ -365,6 +372,11 @@ static bool render_row(PawVt *v, RenderCell *out, const GhosttyRenderStateColors
     return true;
 }
 
+static PicoSample mc_sample(const void *cells, size_t i) {
+    const RenderCell *cell = (const RenderCell *)cells + i;
+    return (PicoSample){cell->flags, cell->fg, cell->bg};
+}
+
 const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
     uint16_t cols = v->size.columns, rows = v->size.rows;
     *info = (FrameInfo){.cols=cols, .rows=rows, .x=UINT16_MAX};
@@ -402,9 +414,9 @@ const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
         // drawing coordinate, preserving the PTY's reported cursor position.
         info->x = cursor.viewport_x - (cursor.wide_tail && cursor.viewport_x > 0);
         info->y = cursor.viewport_y;
-        info->shape = cursor.visual_style == GHOSTTY_CURSOR_STYLE_BAR ? 1 :
-                      cursor.visual_style == GHOSTTY_CURSOR_STYLE_UNDERLINE ? 2 : 0;
     }
+    info->shape = cursor.visual_style == GHOSTTY_CURSOR_STYLE_BAR ? 1 :
+                      cursor.visual_style == GHOSTTY_CURSOR_STYLE_UNDERLINE ? 2 : 0;
     if (redraw) {
         GhosttyRenderStateDirty all = GHOSTTY_RENDER_STATE_DIRTY_FULL;
         if (ghostty_render_state_set(v->render, GHOSTTY_RENDER_STATE_OPT_DIRTY, &all) != GHOSTTY_SUCCESS)
@@ -419,6 +431,10 @@ const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
     }
     if ((redraw && rendered != rows) || ghostty_render_state_clean(v->render) != GHOSTTY_SUCCESS)
         return NULL;
+    if (!mc_prepare(&v->multi, v->terminal, v->size, info->x, info->y,
+                    info->shape, v->cache, mc_sample)) return NULL;
+    info->extras = v->multi.view;
+    info->extra_count = v->multi.used;
     v->redraw = false;
     return v->cache;
 }

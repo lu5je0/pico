@@ -78,7 +78,7 @@ struct peer {
     struct winsize size;
     uint64_t focus;
     unsigned head, queued;
-    bool behind, viewport;
+    bool behind, viewport, group_resize;
     bool skip_tail, pending_view;
 #ifdef PICO_LOCAL
     /* Stream requests can span multiple poll cycles. */

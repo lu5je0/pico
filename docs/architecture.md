@@ -7,6 +7,7 @@
 | 需求 | 负责的目录 | 验证入口 |
 | --- | --- | --- |
 | 桌面窗口、标签、分屏、设置 | [desktop/src/app](../desktop/src/app/) | 桌面测试与实际窗口 |
+| 三端终端字形、基线和缓存 | [pico-raster](../shared/pico-raster/) 和 [内置字体](../shared/assets/) | 在 desktop 目录执行 `cargo test --locked -p pico-raster` |
 | 网格绘制、鼠标、输入法、VT | [desktop/src/terminal](../desktop/src/terminal/) 和 [C 桥](../desktop/native/vt.c) | 字符、图片和坐标单测 |
 | Linux PTY、OpenSSH、密钥环和发现 | [desktop/src/transport](../desktop/src/transport/) | 传输单测、回环 SSH |
 | 手机界面、连接、中文输入、文件传输 | [Android 源码](../android/src/main/java/io/pico/android/) | [Android 主机测试](../android/README.md#主机测试) 与模拟器 |
@@ -16,14 +17,16 @@
 | 常驻进程、快照、共享输入、认证 | [server/src](../server/src/) | [server/tests](../server/tests/) |
 | 安装模板、能力探测、部署单元 | [server/assets/relay](../server/assets/relay/) | 安装测试与客户端兼容性 |
 | 版本说明、下载位置 | [releases/android](../releases/android/) | 发布脚本单测 |
-| 会话发现与恢复校验、视口、trzsz 协议 | [shared/pico-core](../shared/pico-core/) | Rust 单测、JNI 回环与双端联调 |
+| 会话发现与恢复校验、视口、ZMODEM 协议 | [shared/pico-core](../shared/pico-core/) | Rust 单测、JNI 回环与双端联调 |
 | 跨端字体及其许可 | [shared/assets](../shared/assets/) | 成品资源校验 |
 
 ## 客户端边界
 
 桌面程序的 [main.rs](../desktop/src/main.rs) 负责命令行参数、密码助手和 GPUI 引导。窗口拥有标签和分屏树，每个终端面板独立拥有一个 VT、一条 PTY 连接和一份可绘制画面。窗口只处理菜单和会话动作。网络、凭据请求和子进程读写在后台执行，终端按收到的顺序消费事件。扩展到其他平台时，优先替换 [Unix 进程管理](../desktop/src/transport/linux.rs)、凭据后端和原生库构建目标，复用键位、分屏与终端几何计算。
 
-Android 是独立的 Gradle `:android` 模块。运行代码位于 `src/main`，主机回归测试位于 `android/tests`。Java 与 JNI、Rime 的边界及各自构建步骤见 [模块说明](../android/README.md)。桌面直接依赖 [pico-core](../shared/pico-core/)，Android 通过 [C 适配层](../android/src/main/cpp/pico_core.c) 调用同一份 Rust 实现。共享代码解析持久化目录和视口消息、计算预览比例、处理 trzsz 协议。设备端负责连接、文件选择、窗口和输入。两端配置、密钥和会话引用各自独立保存。
+Android 是独立的 Gradle `:android` 模块。运行代码位于 `src/main`，主机回归测试位于 `android/tests`。Java 与 JNI、Rime 的边界及各自构建步骤见 [模块说明](../android/README.md)。桌面直接依赖 [pico-core](../shared/pico-core/)，Android 通过 [C 适配层](../android/src/main/cpp/pico_core.c) 调用同一份 Rust 实现。共享代码解析持久化目录和视口消息、计算预览比例、处理 ZMODEM 协议。设备端负责连接、文件选择、窗口和输入。两端配置、密钥和会话引用各自独立保存。
+
+分屏布局由桌面端记录。本地记录位于本机服务运行目录下的 `layouts-v1`，SSH 记录位于首跳账号的 `${XDG_STATE_HOME:-$HOME/.local/state}/pico/layouts-v1`。每条记录仅含会话 ID、分组 ID、焦点标记、分屏路径及比例。客户端只将有效记录关联到同一账号的实时会话列表，恢复前仍校验目标与会话身份。
 
 ## 尺寸、输入和重连
 
@@ -51,7 +54,7 @@ bash tools/check-ssh-deps.sh
 cargo test --manifest-path shared/pico-core/Cargo.toml --locked --features ffi -j 2
 python3 -B tools/test-ssh.py
 python3 -B tools/test-recovery.py
-bash tools/trzsz-test.sh
+bash tools/zmodem-test.sh
 bash tools/build-server.sh --check
 python3 -B tools/check-artifacts.py
 ```
@@ -68,4 +71,6 @@ macOS 上用单独的测试窗口运行原始模式 PTY，收到空格后立即�
 
 Linux 可在隔离的 Wayland 会话中用虚拟键盘输入，记录 PTY 收到按键和合成器首次输出对应色块的时间。分别测试 60 Hz 和 120 Hz，固定终端行列、内容、按键序列和窗口状态。合并显示的连续按键需另行统计。AMD GPU 上按进程读取 DRM fdinfo 的 `drm-engine-gfx` 累计时间，以同一轮按键前后的差值比较客户端绘制成本。该值不包含合成器开销。
 
-终端前景网格共用一个绘制层。面板缓存字体编号、字形编号与基线，窗口按字体、字号、子像素位置和缩放缓存字形纹理坐标。颜色、选区和光标每帧重新计算。组合字与彩色 Emoji 沿用 GPUI 完整排版。高吞吐量测试还应覆盖 PTY 输出队列已满时的输入与缩放，避免读写相互阻塞。
+Linux、macOS 和 Android 使用 `shared/pico-raster` 绘制 JetBrains Mono NL 覆盖的单码点终端字符。四个字形文件依次对应常规、半粗、斜体和半粗斜体。FreeType 关闭 hinting，保留字形轮廓，将轮廓字号和基线对齐到最近的物理像素，保留原有终端网格尺寸。缓存原始 8 位灰度蒙版，同一字形在不同配色下共用图集条目。字形缓存由渲染线程独占，字号或行高变化时失效。桌面端将蒙版交给 GPUI 单色图集，Android 将蒙版上传到 OpenGL ES 图集。普通文字、选区和块状光标都向着色器传递当前前景色与背景色。Metal、WGSL 与 OpenGL ES 使用相同的合成规则。在顶点阶段将 sRGB 转为线性颜色，以线性亮度差计算混合权重。在片元阶段用该权重混合原始覆盖率与其 1/1.7 次幂，乘 1.3 后限幅，在线性空间合成再转回 sRGB。仅内置字形使用此路径。字体未覆盖的文字、组合字符和彩色 Emoji 保持平台排版，FreeType 错误单独报告。
+
+修改 Rust 代码后需要重新构建两种 Android ABI 的 `libpico_gpui.so`。回归测试可在相同物理字号下分别输出普通体和半粗体的 `vim/init.lua`，对比点的位置和字脚，再核对中文、组合字符、斜体和装饰线。高吞吐量测试还应覆盖 PTY 输出队列已满时的输入与缩放，避免读写相互阻塞。

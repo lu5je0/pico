@@ -30,7 +30,7 @@ nix develop ./tools/android -c python3 -B tools/publish.py
 
 在 `$XDG_STATE_HOME/pico/publish/`（默认 `~/.local/state/pico/publish/`）放置仅本人可读写的 `transfer-url.txt`，其中只写一行固定目录的 HTTPS 地址。在同级 `model/` 目录放与线上完全一致的已签名 `model.json`、对应的模型和署名文件。地址、认证信息和模型均保留在仓库外。
 
-发布脚本使用本机已配置的 `transfer` 命令。它校验并保留 0.1.29 的导出 APK 和旧版专用的 `latest.json`，新包使用独立的 `pico.json`。由于 transfer 按目录更新，脚本会校验原有文件和证书，原样保留模型、模型清单和说明，更新后逐一回读比对。失败时先检查目录现状，再用同一份构建重试。
+发布脚本使用本机已配置的 `transfer` 命令。固定目录只保留最新签名 APK、`pico.json` 和模型相关文件。首次迁移时校验并移除旧包名的 0.1.29 导出包和 `latest.json`，回读成功前保留完整的本地快照。由于 transfer 按目录更新，脚本会校验原有文件和证书，原样保留模型、模型清单和说明，更新后逐一回读比对。失败时先检查目录现状，再用同一份构建重试。
 
 ### 单独发布到 GitHub Releases
 
@@ -56,6 +56,6 @@ Android 16 模拟器已从带有更新入口的低版本测试构建，通过 An
 
 `bash tools/check-ssh-deps.sh` 校验 SSH 依赖。安装 Python 的 `asyncssh` 和 `bcrypt` 并准备 JDK 17 或更高版本及 `org.json`（自动查找 Gradle 缓存，也可用 `JSON_JAR` 指定本地 JAR 路径）后，运行 `python3 tools/test-ssh.py`。该测试用两个临时回环服务验证密码、带口令的 Ed25519 私钥、单跳、指纹不匹配拒绝、中文及控制键收发、PTY 调整和关闭，不访问个人服务器。
 
-`python3 -B -m unittest discover -s tools -p 'test_*.py'` 覆盖发布、隔离安装、真实 PTY、会话恢复和 CLI。安装测试在临时 HOME 中模拟 systemctl，不会启动本机的用户服务。服务端测试还覆盖多端并发输入、慢端同步、旧版升级保护和跳板机密码自动转交。安装 OpenSSH 和 Python 的 `asyncssh` 后，可运行本机回环认证测试。准备好 trz、tsz、JDK 和 org.json 后可运行 `bash tools/trzsz-test.sh`。
+`python3 -B -m unittest discover -s tools -p 'test_*.py'` 覆盖发布、隔离安装、真实 PTY、会话恢复和 CLI。安装测试在临时 HOME 中模拟 systemctl，不会启动本机的用户服务。服务端测试还覆盖多端并发输入、慢端同步、旧版升级保护和跳板机密码自动转交。安装 OpenSSH 和 Python 的 `asyncssh` 后，可运行本机回环认证测试。准备好 lrzsz 和 JDK 后可运行 `bash tools/zmodem-test.sh`。
 
 Android 16 x86_64 模拟器已验证多标签、跳板、字体与安全区持久化、万象拼音、图片回放、单文件往返、菜单安装与取消、手动下载模型和应用强制停止后的会话恢复。截图使用临时测试服务，终端浏览器页面和传输测试中的旧名称是测试内容。这批 Android 验证使用模拟器，未覆盖 ARM 真机。

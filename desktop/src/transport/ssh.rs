@@ -88,7 +88,7 @@ impl Capability {
 
     fn interactive_command(self, args: &str) -> String {
         let prefix = if self == Self::Viewport {
-            "PAWSSH_VIEWPORT=1 "
+            "PAWSSH_VIEWPORT=1 PICO_GROUP_RESIZE=1 "
         } else {
             ""
         };
@@ -337,20 +337,7 @@ impl Control {
     }
 
     fn channel(&self, tty: bool, command: Option<&str>) -> Command {
-        let mut cmd = Command::new(OPENSSH);
-        // Never let a failed mux request open a second network connection.
-        // All host configuration was already applied by the master.
-        cmd.args(["-F", "/dev/null", "-S"]).arg(&self.socket).args([
-            "-o",
-            "ProxyCommand=false",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "SendEnv=COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION",
-            if tty { "-tt" } else { "-T" },
-            "--",
-            "pawssh",
-        ]);
+        let mut cmd = channel_command(&self.socket, tty);
         if let Some(command) = command {
             if self.legacy_path.get() {
                 cmd.arg(command.replace(
@@ -363,7 +350,25 @@ impl Control {
         }
         cmd
     }
-
+}
+pub(super) fn channel_command(socket: &std::path::Path, tty: bool) -> Command {
+    let mut cmd = Command::new(OPENSSH);
+    // Never let a failed mux request open a second network connection.
+    // All host configuration was already applied by the master.
+    cmd.args(["-F", "/dev/null", "-S"]).arg(socket).args([
+        "-o",
+        "ProxyCommand=false",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "SendEnv=COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION",
+        if tty { "-tt" } else { "-T" },
+        "--",
+        "pawssh",
+    ]);
+    cmd
+}
+impl Control {
     fn request(&self, worker: &Worker, cmd: &str, input: &[u8]) -> Result<String> {
         let timeout = if input.len() > 65536 { 120 } else { 20 };
         linux::execute(
@@ -456,7 +461,10 @@ impl Worker {
     ) -> Result<String> {
         let mut tty = self.start(command)?;
         if let Some((id, control, capability)) = session {
-            self.emit(Event::Persistent(id.to_owned()))?;
+            self.emit(Event::Persistent(
+                id.to_owned(),
+                Some(control.socket.clone()),
+            ))?;
             if capability.shared() {
                 discovery::after_attach(self, control);
             }
@@ -623,7 +631,7 @@ mod tests {
             assert!(label.bytes().all(|b| b.is_ascii_hexdigit()) && label.len() <= 128);
             assert_eq!(
                 current.interactive_command(&args),
-                format!("PAWSSH_VIEWPORT=1 {field}{old}")
+                format!("PAWSSH_VIEWPORT=1 PICO_GROUP_RESIZE=1 {field}{old}")
             );
         }
         assert!(LIST.starts_with("PICO_ORIGINS=1 exec "));

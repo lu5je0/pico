@@ -1155,7 +1155,7 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
 
 struct MonochromeSprite {
     order: u32,
-    pad: u32,
+    text_background: u32,
     bounds: Bounds,
     content_mask: Bounds,
     color: Hsla,
@@ -1163,11 +1163,16 @@ struct MonochromeSprite {
     transformation: TransformationMatrix,
 }
 var<storage, read> b_mono_sprites: array<MonochromeSprite>;
+var<storage, read> b_terminal_ramps: array<vec2<u32>>;
 
 struct MonoSpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(2) @interpolate(flat) ramp: u32,
+    @location(4) @interpolate(flat) linear_ink: vec4<f32>,
+    @location(5) @interpolate(flat) linear_paper: vec3<f32>,
+    @location(6) @interpolate(flat) paper: vec3<f32>,
     @location(3) clip_distances: vec4<f32>,
 }
 
@@ -1180,7 +1185,20 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
 
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
-    out.color = hsla_to_rgba(sprite.color);
+    out.ramp = sprite.text_background;
+    if (out.ramp >= 0xff000000u) {
+        let c = out.ramp;
+        out.color = hsla_to_rgba(sprite.color);
+        out.paper = vec3<f32>(vec3<u32>((c >> 16u) & 255u, (c >> 8u) & 255u, c & 255u)) / 255.0;
+        out.linear_paper = srgb_to_linear(out.paper);
+        let fg = srgb_to_linear(out.color.rgb);
+        let weight = 0.5 * (1.0 + dot(out.linear_paper - fg, vec3<f32>(0.2126, 0.7152, 0.0722)));
+        out.linear_ink = vec4<f32>(fg, weight);
+    } else if (out.ramp == 0u) {
+        out.color = hsla_to_rgba(sprite.color);
+    } else {
+        out.color.a = sprite.color.a;
+    }
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
     return out;
 }
@@ -1188,14 +1206,30 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
     let sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
-    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
 
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }
 
-    // convert to srgb space as the rest of the code (output swapchain) expects that
+    if (input.ramp >= 0xff000000u) {
+        if (sample <= 0.0 || sample >= 1.0) {
+            return blend_color(input.color, sample);
+        }
+        let a = min(1.0, 1.3 * mix(sample, pow(sample, 1.0 / 1.7), input.linear_ink.w));
+        let value = linear_to_srgb(mix(input.linear_paper, input.linear_ink.rgb, a));
+        let rise = (value - input.paper) / max(vec3<f32>(1.0) - input.paper, vec3<f32>(1e-5));
+        let opacity = min(1.0, max(a, max(rise.r, max(rise.g, rise.b))));
+        let ink = input.paper + (value - input.paper) / opacity;
+        return blend_color(vec4<f32>(ink, input.color.a), opacity);
+    }
+    if (input.ramp != 0u) {
+        let index = (input.ramp - 1u) * 256u + u32(sample * 255.0 + 0.5);
+        let entry = b_terminal_ramps[index];
+        let color = vec4<f32>(unpack2x16unorm(entry.x), unpack2x16unorm(entry.y));
+        return blend_color(color, input.color.a);
+    }
+    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
     return blend_color(input.color, alpha_corrected);
 }
 

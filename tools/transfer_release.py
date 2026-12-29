@@ -15,7 +15,7 @@ import publish_model as model
 from publish import MAX_MANIFEST, build_tools, check_version, sha256
 
 
-# The frozen export build must remain reachable by clients with the old app ID.
+# Only this exact obsolete export build may be retired from a legacy directory.
 EXPORT_MANIFEST_SHA256 = "b4ebf1146d5d5f8f02098fb2bb7cccff66488e4fbab80eba1ebbe8bf4c0c8c5e"
 
 
@@ -48,7 +48,7 @@ def destination():
 
 def names(apk, gram):
     code = gram["version_code"]
-    return {"latest.json", apk["filename"], "model.json", f"NOTICE-{code}.txt",
+    return {"pico.json", apk["filename"], "model.json", f"NOTICE-{code}.txt",
             f"wanxiang-lts-zh-hans-{code}.gram"}
 
 
@@ -153,29 +153,28 @@ class Mirror:
                 raise MirrorError("固定目录回读摘要不符")
 
     def snapshot(self, root, old, apk, gram, directory):
-        for name in ("latest.json", "model.json"):
+        for name in ("pico.json", "model.json"):
             self.fetch(name, MAX_MANIFEST, old / name)
-        if sha256(old / "latest.json") != EXPORT_MANIFEST_SHA256:
-            raise MirrorError("旧包导出版清单已改变")
-        export = json.loads((old / "latest.json").read_bytes())
-        if apk["version_code"] <= export["version_code"]:
-            raise MirrorError("新包版本必须高于导出版")
+        previous = json.loads((old / "pico.json").read_bytes())
+        check_version(apk, previous)
         before = json.loads((old / "model.json").read_bytes())
         model.check_version(root, gram, before)
         if (old / "model.json").read_bytes() != (directory / "model.json").read_bytes():
             raise MirrorError("APK 发布必须保留原模型清单")
-        files = names(export, before)
+        files = names(previous, before)
+        artifacts = {previous["filename"]: previous,
+                     f"wanxiang-lts-zh-hans-{before['version_code']}.gram": before}
+        # Take a complete rollback snapshot of the old seven-file layout
+        # only when the pinned export manifest is actually present.
         try:
             self.listing(files)
-            previous = export
         except MirrorError:
-            self.fetch("pico.json", MAX_MANIFEST, old / "pico.json")
-            previous = json.loads((old / "pico.json").read_bytes())
-            check_version(apk, previous)
-            files.update(("pico.json", previous["filename"]))
+            if self.fetch("latest.json", MAX_MANIFEST, old / "latest.json") != EXPORT_MANIFEST_SHA256:
+                raise MirrorError("旧包导出版清单已改变")
+            export = json.loads((old / "latest.json").read_bytes())
+            files.update(("latest.json", export["filename"]))
             self.listing(files)
-        artifacts = {export["filename"]: export, previous["filename"]: previous,
-                     f"wanxiang-lts-zh-hans-{before['version_code']}.gram": before}
+            artifacts[export["filename"]] = export
         for name, info in artifacts.items():
             if (self.fetch(name, info["size"], old / name) != info["sha256"]
                     or (old / name).stat().st_size != info["size"]):
@@ -193,11 +192,8 @@ class Mirror:
         digest = self.fetch(notice, model.CHUNK, old / notice)
         if digest != sha256(directory / notice):
             raise MirrorError("拒绝替换同一模型版本的说明文件")
-        # Keep both app IDs updatable without ever offering one as an upgrade of the other.
         (directory / "latest.json").rename(directory / "pico.json")
-        for name in ("latest.json", export["filename"]):
-            (directory / name).hardlink_to(old / name)
-        return files, previous == apk, export["filename"]
+        return files, previous == apk and "latest.json" not in files
 
     def guard(self, directory, files):
         self.listing(files)
@@ -215,8 +211,7 @@ class Mirror:
                 raise MirrorError("拒绝发布含下载地址的清单或说明")
         with tempfile.TemporaryDirectory() as tmp:
             old = Path(tmp)
-            previous, unchanged, frozen = self.snapshot(root, old, apk, gram, directory)
-            files.update(("pico.json", frozen))
+            previous, unchanged = self.snapshot(root, old, apk, gram, directory)
             if unchanged:
                 return
             self.guard(old, previous)

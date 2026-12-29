@@ -25,6 +25,9 @@ pub struct RemoteSession {
     // Optional UTF-8 device label. Display only, never part of routing or trust.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub origin_hex: String,
+    // Presentation metadata only. A route always comes from the verified list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<Layout>,
 }
 
 #[derive(Deserialize)]
@@ -157,10 +160,103 @@ impl RemoteSession {
     }
 }
 
+/// Each path is a sequence of (branch, left/top fraction in thousandths).
+/// The same parent ratio is present on both branches, so removing a dead
+/// pane never requires following an ID to another SSH account.
+pub(crate) fn valid_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 4 * 32
+        && path.len() % 4 == 0
+        && path.as_bytes().chunks_exact(4).all(|c| {
+            b"LRUD".contains(&c[0]) && c[1..].iter().all(u8::is_ascii_digit) && &c[1..] != b"000"
+        })
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    pub group: String,
+    pub focus: bool,
+    pub path: String,
+}
+impl Layout {
+    pub fn valid(&self) -> bool {
+        valid_id(&self.group) && valid_path(&self.path)
+    }
+    pub fn label(&self) -> String {
+        self.path
+            .bytes()
+            .step_by(4)
+            .map(|c| match c {
+                b'L' => '左',
+                b'R' => '右',
+                b'U' => '上',
+                _ => '下',
+            })
+            .collect()
+    }
+}
+pub const LAYOUT_SEPARATOR: &str = "\nPICO-LAYOUTS-1\n";
+pub fn annotate(rows: &mut [RemoteSession], data: &str) -> Result<(), InvalidListing> {
+    if data.len() > 32768 {
+        return Err(InvalidListing);
+    }
+    for line in data.lines() {
+        let mut f = line.split_ascii_whitespace();
+        let (Some(id), Some(group), Some(path), None) = (f.next(), f.next(), f.next(), f.next())
+        else {
+            return Err(InvalidListing);
+        };
+        let Some(row) = rows.iter_mut().find(|r| r.id == id) else {
+            continue;
+        };
+        let (focus, path) = match path.as_bytes().first() {
+            Some(b'0') => (false, &path[1..]),
+            Some(b'1') => (true, &path[1..]),
+            _ => return Err(InvalidListing),
+        };
+        let layout = Layout {
+            group: group.to_owned(),
+            focus,
+            path: path.to_owned(),
+        };
+        if row.layout.is_some() || !layout.valid() {
+            return Err(InvalidListing);
+        }
+        row.layout = Some(layout);
+    }
+    for (i, r) in rows.iter().enumerate() {
+        let Some(a) = &r.layout else { continue };
+        for b in rows[..i]
+            .iter()
+            .filter_map(|r| r.layout.as_ref())
+            .filter(|b| b.group == a.group)
+        {
+            let branches = a
+                .path
+                .as_bytes()
+                .chunks_exact(4)
+                .zip(b.path.as_bytes().chunks_exact(4));
+            let divergent = branches.into_iter().find(|(x, y)| x != y);
+            if a.focus && b.focus
+                || !divergent.is_some_and(|(x, y)| {
+                    x[1..] == y[1..]
+                        && matches!(
+                            (x[0], y[0]),
+                            (b'L', b'R') | (b'R', b'L') | (b'U', b'D') | (b'D', b'U')
+                        )
+                })
+            {
+                return Err(InvalidListing);
+            }
+        }
+    }
+    Ok(())
+}
 pub fn parse(json: &str) -> Result<Vec<RemoteSession>, InvalidListing> {
     if json.len() > MAX_LIST_BYTES {
         return Err(InvalidListing);
     }
+    let (json, layouts) = json.split_once(LAYOUT_SEPARATOR).unwrap_or((json, ""));
     let Object(mut listing): Object<Listing> =
         serde_json::from_str(json).map_err(|_| InvalidListing)?;
     if listing.version != 1 || listing.sessions.len() > MAX_SESSIONS {
@@ -173,7 +269,7 @@ pub fn parse(json: &str) -> Result<Vec<RemoteSession>, InvalidListing> {
         if !row.origin_hex.is_empty() && row.creator().is_none() {
             row.origin_hex.clear();
         }
-        if !row.valid() || !ids.insert(&row.id) {
+        if row.layout.is_some() || !row.valid() || !ids.insert(&row.id) {
             return Err(InvalidListing);
         }
         clients += row.clients;
@@ -181,11 +277,13 @@ pub fn parse(json: &str) -> Result<Vec<RemoteSession>, InvalidListing> {
     if clients > MAX_TOTAL_CLIENTS {
         return Err(InvalidListing);
     }
-    Ok(listing
+    let mut rows: Vec<_> = listing
         .sessions
         .into_iter()
         .map(|Object(row)| row)
-        .collect())
+        .collect();
+    annotate(&mut rows, layouts)?;
+    Ok(rows)
 }
 
 #[cfg(feature = "ffi")]
@@ -206,6 +304,14 @@ mod ffi {
     fn entry(s: &str) -> Option<RemoteSession> {
         let Object(item): Object<RemoteSession> = serde_json::from_str(s).ok()?;
         item.valid().then_some(item)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn pico_sessions_plan(json: *const c_char) -> *mut c_char {
+        unsafe { input(json) }
+            .and_then(crate::splits::request)
+            .and_then(|bytes| CString::new(bytes).ok())
+            .map_or(ptr::null_mut(), CString::into_raw)
     }
 
     #[unsafe(no_mangle)]
@@ -280,6 +386,32 @@ mod tests {
         parse(&json!({"version": 1, "sessions": rows}).to_string())
     }
 
+    #[test]
+    fn grouped_layouts_are_scoped_and_checked() {
+        let json = json!({"version":1,"sessions":[row(1),row(2)]}).to_string();
+        let parse_pair = |a: &str, b: &str| {
+            parse(&format!(
+                "{json}{LAYOUT_SEPARATOR}{:032x} {:032x} {a}\n{:032x} {:032x} {b}\n",
+                1, 4, 2, 4
+            ))
+        };
+        let r = parse_pair("0L640", "1R640U375").unwrap();
+        let item = r[1].layout.as_ref().unwrap();
+        assert_eq!(item.label(), "右上");
+        assert!(item.focus);
+        for invalid in [
+            "1L640",
+            "1L640D500",
+            "1R639",
+            "1U640",
+            "1R000",
+            "1R64",
+            "1R6;0",
+        ] {
+            assert!(parse_pair("0L640", invalid).is_err())
+        }
+        assert!(parse_pair("1L640", "1R640").is_err());
+    }
     #[test]
     fn creator_is_optional_bounded_and_never_changes_the_route() {
         let old = list(vec![row(1)]).unwrap().remove(0);

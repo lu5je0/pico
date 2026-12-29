@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const GROUP_LIST: &str = r#"PICO_ORIGINS=1 "$HOME/.local/bin/pico-server" list --json && { f="${XDG_STATE_HOME:-$HOME/.local/state}/pico/layouts-v1"; if [ -f "$f" ]; then printf '\nPICO-LAYOUTS-1\n'; head -c 32769 "$f"; fi; }"#;
+
 pub(super) fn parse(json: &str) -> Result<Vec<RemoteSession>> {
     Ok(pico_core::sessions::parse(json)?)
 }
@@ -111,7 +113,10 @@ fn inspect(first: &SshHost, stop: Option<Stop<'_>>) -> Result<Vec<RemoteSession>
         matches!(state.as_str(), "RELAY_READY" | "RELAY_SHARED"),
         "服务器未启用共享会话"
     );
-    let rows = parse(&request(LIST, &[])?)?;
+    let rows = parse(&request(
+        if stop.is_some() { LIST } else { GROUP_LIST },
+        &[],
+    )?)?;
     if let Some(Stop {
         host,
         via,
@@ -148,7 +153,7 @@ pub(super) fn verify_session(
 }
 
 pub(super) fn after_attach(worker: &Worker, control: &Control) {
-    let list = control.channel(false, Some(LIST));
+    let list = control.channel(false, Some(GROUP_LIST));
     worker.query(move || {
         // Allow the interactive channel to register before taking a snapshot.
         thread::sleep(Duration::from_millis(300));

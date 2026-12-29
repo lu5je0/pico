@@ -10,10 +10,11 @@ use std::{
 };
 use toml_edit::{DocumentMut, Item, Table, Value};
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     pub font_size: f32,
+    pub fallback_font: Option<String>,
     pub tab_font_size: f32,
     pub safe_area: Insets,
     pub step_resize: bool,
@@ -26,6 +27,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             font_size: DEFAULT_PT,
+            fallback_font: None,
             tab_font_size: if cfg!(target_os = "macos") { 12. } else { 14. },
             safe_area: Insets::default(),
             step_resize: true,
@@ -47,6 +49,12 @@ impl Preferences {
             (9.0..=18.0).contains(&self.tab_font_size),
             "标签字号必须在 9 到 18 之间"
         );
+        if let Some(name) = &self.fallback_font {
+            ensure!(
+                !name.is_empty() && name.trim() == name && !name.contains(char::is_control),
+                "fallback_font 请填写字体家族名"
+            );
+        }
         ensure!(self.safe_area.valid(), "每边安全区必须在 0 到 160 之间");
         Ok(())
     }
@@ -232,18 +240,18 @@ impl Rules {
     }
 
     pub fn resolve(&self, builtin: Option<bool>) -> Preferences {
-        self.resolved[index(builtin)]
+        self.resolved[index(builtin)].clone()
     }
 
     pub fn save(
         self: &Arc<Self>,
         dir: &Path,
         builtin: Option<bool>,
-        new: Preferences,
+        new: &Preferences,
     ) -> Result<Arc<Self>> {
         let old = self.resolve(builtin);
         new.check()?;
-        if new == old {
+        if *new == old {
             return Ok(self.clone());
         }
         let path = config_path(dir)?;
@@ -301,7 +309,7 @@ impl Rules {
         }
         let text = doc.to_string();
         let verified = Self::parse(text, &hostname()?, env::consts::OS)?;
-        ensure!(verified.resolve(builtin) == new, "配置保存校验失败");
+        ensure!(verified.resolve(builtin) == *new, "配置保存校验失败");
         atomic(&path, verified.source.as_bytes())?;
         Ok(Arc::new(verified))
     }
@@ -344,6 +352,28 @@ padding = 3
         Ok(())
     }
     #[test]
+    fn fallback_font_follows_screen_and_survives_size_edit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("config.toml"),
+            "fallback_font = 'Noto Sans CJK SC'\n[[rules]]\nwhen = {screen='main'}\nfallback_font = 'PingFang SC'\n",
+        )?;
+        let rules = Rules::load(dir.path())?;
+        let mut p = rules.resolve(Some(true));
+        assert_eq!(p.fallback_font.as_deref(), Some("PingFang SC"));
+        p.font_size = 17.;
+        let updated = rules.save(dir.path(), Some(true), &p)?;
+        assert_eq!(updated.resolve(Some(true)), p);
+        assert_eq!(
+            updated.resolve(Some(false)).fallback_font.as_deref(),
+            Some("Noto Sans CJK SC")
+        );
+        for invalid in ["''", "'  '", "123"] {
+            assert!(Rules::parse(format!("fallback_font={invalid}"), "test", "linux").is_err());
+        }
+        Ok(())
+    }
+    #[test]
     fn tab_font_is_independent_and_saved_to_its_matching_rule() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
@@ -353,7 +383,7 @@ padding = 3
         let mut p = rules.resolve(Some(true));
         assert_eq!(p.tab_font_size, 12.);
         p.tab_font_size = 15.5;
-        rules.save(dir.path(), Some(true), p)?;
+        rules.save(dir.path(), Some(true), &p)?;
         let loaded = Rules::load(dir.path())?;
         assert_eq!(loaded.resolve(Some(true)).tab_font_size, 15.5);
         assert_eq!(loaded.resolve(Some(false)).tab_font_size, 14.);
@@ -403,14 +433,14 @@ padding = 3
         let rules = Rules::load(dir.path())?;
         let mut p = rules.resolve(Some(true));
         p.font_size = 15.5;
-        rules.save(dir.path(), Some(true), p)?;
+        rules.save(dir.path(), Some(true), &p)?;
         assert_eq!(fs::read_to_string(&path)?, source.replace("14.5", "15.5"));
-        assert!(rules.save(dir.path(), Some(true), p).is_err());
+        assert!(rules.save(dir.path(), Some(true), &p).is_err());
         let updated = Rules::load(dir.path())?;
         p.safe_area.bottom = 2.5;
         p.local_persistence = false;
         p.vsync = !p.vsync;
-        updated.save(dir.path(), Some(true), p)?;
+        updated.save(dir.path(), Some(true), &p)?;
         let new = Rules::load(dir.path())?;
         assert_eq!(new.resolve(Some(true)), p);
         assert_eq!(new.resolve(Some(false)).font_size, 13.);
@@ -434,7 +464,7 @@ padding = 3
         let mut prefs = rules.resolve(None);
         assert_eq!(prefs.font_size, 12.5);
         prefs.font_size = 15.5;
-        rules.save(&dir, None, prefs)?;
+        rules.save(&dir, None, &prefs)?;
         assert_eq!(fs::read_link(&link)?, Path::new("../shared.toml"));
         assert_eq!(fs::read_to_string(&target)?, "font_size = 15.5\n");
         fs::write(target, "font_size = 17\n")?;
@@ -483,7 +513,7 @@ padding = 3
         assert_eq!(p.font_size, DEFAULT_PT);
         assert!(p.step_resize && p.local_persistence);
         p.padding = 3.;
-        cfg.save(d.path(), None, p)?;
+        cfg.save(d.path(), None, &p)?;
         assert_eq!(Rules::load(d.path())?.resolve(None), p);
         assert!(!d.path().join("servers.json").exists());
         Ok(())

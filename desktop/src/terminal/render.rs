@@ -10,19 +10,25 @@ struct Glyph {
     font: FontId,
     id: GlyphId,
     baseline: Pixels,
+    advance: Pixels,
 }
 #[derive(Default)]
 pub(super) struct GlyphCache {
     metrics: (f32, f32, f32),
-    ascii: Vec<Option<Glyph>>,
+    layout: Option<(Bounds<Pixels>, f32, usize)>,
+    rows: Vec<Option<gpui::CachedGlyphs>>,
+    fallback: Option<SharedString>,
+    primary: pico_raster::Rasterizer,
     other: HashMap<(u8, char), Glyph>,
 }
 impl GlyphCache {
-    fn prepare(&mut self, fs: f32, ch: f32, scale: f32) {
-        if self.metrics != (fs, ch, scale) {
+    fn prepare(&mut self, fs: f32, ch: f32, scale: f32, fallback: Option<&str>) {
+        if self.metrics != (fs, ch, scale) || self.fallback.as_ref().map(|s| s.as_ref()) != fallback
+        {
+            self.fallback = fallback.map(|s| SharedString::from(s.to_owned()));
             self.metrics = (fs, ch, scale);
-            self.ascii.clear();
-            self.ascii.resize(128 * 4, None);
+            self.primary.resize(fs * scale, ch * scale);
+            self.rows.clear();
             self.other.clear();
         }
     }
@@ -31,30 +37,70 @@ impl GlyphCache {
         text: &str,
         style: u8,
         font: &Font,
-        origin: Point<Pixels>,
-        color: Hsla,
+        mut origin: Point<Pixels>,
+        wide_cell: Option<f32>,
+        (fg, bg): (u32, u32),
         w: &mut Window,
         cx: &mut App,
     ) {
-        let (fs, ch, _) = self.metrics;
-        let ascii = text.len() == 1;
-        let idx = style as usize * 128 + text.as_bytes()[0] as usize;
-        let single = if ascii {
-            None
-        } else {
-            text.chars().next().filter(|c| c.len_utf8() == text.len())
-        };
-        let cached = if ascii {
-            self.ascii[idx]
-        } else {
-            single.and_then(|c| self.other.get(&(style, c)).copied())
-        };
+        let (fs, ch, scale) = self.metrics;
+        let inset =
+            |cell, advance: Pixels| px(super::geometry::wide_inset(cell, advance.into(), scale));
+        let single = text.chars().next().filter(|c| c.len_utf8() == text.len());
+        // Resolve bundled glyphs before asking the system to shape fonts
+        // outside the family. Never split a combining or emoji cluster.
+        if let Some(c) = single {
+            match self.primary.glyph(pico_raster::bundled, c, style as usize) {
+                Ok(Some(m)) => {
+                    if m.alpha.is_empty() {
+                        return;
+                    }
+                    if let Some(cell) = wide_cell {
+                        origin.x += inset(cell, px(m.advance / scale));
+                    }
+                    if let Err(error) = w.paint_glyph_mask(
+                        origin,
+                        point(DevicePixels(m.left), DevicePixels(m.top)),
+                        m.key,
+                        size(
+                            DevicePixels(m.width as i32),
+                            DevicePixels(m.height() as i32),
+                        ),
+                        &m.alpha,
+                        fg,
+                        bg,
+                    ) {
+                        eprintln!("pico · {error}");
+                    }
+                    return;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("pico · {error}");
+                    return;
+                }
+            }
+        }
+        let color: Hsla = rgb(fg).into();
+        let cached = single.and_then(|c| self.other.get(&(style, c)).copied());
         let glyph = if let Some(glyph) = cached {
             glyph
         } else {
+            // Only resolve missing glyphs on a cache miss. Keep combining
+            // marks and variation selectors in the same run as their base.
+            let mut face = font.clone();
+            if let Some(family) = &self.fallback
+                && let Some(ch) = text.chars().next()
+                && !w.text_system().has_glyph(font, ch)
+            {
+                face.family = family.clone();
+                if !w.text_system().has_glyph(&face, ch) {
+                    face = font.clone();
+                }
+            }
             let run = TextRun {
                 len: text.len(),
-                font: font.clone(),
+                font: face,
                 color,
                 background_color: None,
                 underline: None,
@@ -68,21 +114,21 @@ impl GlyphCache {
                 .first()
                 .filter(|r| line.runs.len() == 1 && r.glyphs.len() == 1);
             let Some(r) = simple.filter(|r| {
-                (ascii || single.is_some())
-                    && !r.glyphs[0].is_emoji
-                    && r.glyphs[0].position.x == px(0.)
+                single.is_some() && !r.glyphs[0].is_emoji && r.glyphs[0].position.x == px(0.)
             }) else {
+                if let Some(cell) = wide_cell {
+                    origin.x += inset(cell, line.width);
+                }
                 let _ = line.paint(origin, px(ch), w, cx);
                 return;
             };
             let glyph = Glyph {
                 font: r.font_id,
                 id: r.glyphs[0].id,
+                advance: line.width,
                 baseline: (px(ch) + line.ascent - line.descent) * 0.5,
             };
-            if ascii {
-                self.ascii[idx] = Some(glyph)
-            } else if let Some(c) = single {
+            if let Some(c) = single {
                 if self.other.len() >= 2048 {
                     self.other.clear();
                 }
@@ -90,6 +136,9 @@ impl GlyphCache {
             }
             glyph
         };
+        if let Some(cell) = wide_cell {
+            origin.x += inset(cell, glyph.advance);
+        }
         let _ = w.paint_glyph(
             origin + point(px(0.), glyph.baseline),
             glyph.font,
@@ -212,12 +261,8 @@ impl Pane {
             self.resize_retry = false;
             self.grid = dims;
             if let Some(p) = self.pty.as_ref() {
-                p.resize(
-                    cols,
-                    rows,
-                    cols.saturating_mul(dims.2),
-                    rows.saturating_mul(dims.3),
-                );
+                let (c, r, w, h) = self.physical_grid();
+                p.resize(c, r, w, h);
             }
             // Mode 2048 writes a reply during resize, without another read.
             let reply = self.vt.drain_replies();
@@ -351,7 +396,7 @@ impl Pane {
                 }
             });
             images(w, -1073741824, -1);
-            if let Some(span) = cursor {
+            let mut paint_cursor = |span: vt::CursorSpan, color| {
                 let mut r = rect(span.x, span.y, span.cols);
                 match span.kind {
                     CursorKind::Preedit => {}
@@ -366,10 +411,7 @@ impl Pane {
                             (r.left(), r.top() + t, t, r.size.height - 2. * t),
                             (r.right() - t, r.top() + t, t, r.size.height - 2. * t),
                         ] {
-                            w.paint_quad(fill(
-                                Bounds::new(point(x, y), size(dx, dy)),
-                                rgb(0xecdbb2),
-                            ));
+                            w.paint_quad(fill(Bounds::new(point(x, y), size(dx, dy)), rgb(color)));
                         }
                     }
                     kind => {
@@ -380,70 +422,158 @@ impl Pane {
                             r.origin.y += px(ch - thickness);
                             r.size.height = px(thickness);
                         }
-                        w.paint_quad(fill(r, rgb(0xecdbb2)));
+                        w.paint_quad(fill(r, rgb(color)));
                     }
                 }
+            };
+            for extra in frame.extras.iter() {
+                let i = extra.cell as usize;
+                let kind = match (focused, extra.kind & 3) {
+                    (false, _) => CursorKind::Outline,
+                    (_, 1) => CursorKind::Beam,
+                    (_, 2) => CursorKind::Underline,
+                    _ => CursorKind::Block,
+                };
+                paint_cursor(
+                    vt::CursorSpan {
+                        x: i % cols,
+                        y: i / cols,
+                        cols: if extra.kind & 4 != 0 { 2 } else { 1 },
+                        kind,
+                    },
+                    extra.fill,
+                );
             }
-            self.glyphs.prepare(fs, ch, w.scale_factor());
+            if let Some(span) = cursor {
+                paint_cursor(span, 0xecdbb2);
+            }
+            self.glyphs
+                .prepare(fs, ch, w.scale_factor(), self.fallback_font.as_deref());
+            let layout = (area, cw, cols);
+            if self.glyphs.layout != Some(layout) {
+                self.glyphs.rows.clear();
+                self.glyphs.layout = Some(layout);
+            }
+            let (dirty, from_below) = self.vt.take_dirty_rows();
+            self.glyphs.rows.resize_with(frame.rows as usize, || None);
             // The foreground grid shares one draw order. Keep the cursor
             // underneath it and positive-z Kitty graphics above it.
             w.paint_layer(area, |w| {
                 for (y, cells) in frame.cells.chunks(cols).enumerate() {
-                    let foreground = |x: usize| {
-                        if cursor.is_some_and(|span| span.inverts(x, y)) {
-                            0x191919
-                        } else if sel.as_ref().is_some_and(|s| s.contains(&(y * cols + x))) {
-                            0xc1c1c1
-                        } else {
-                            cells[x].fg
+                    let mut cached = self.glyphs.rows[y].take();
+                    // Inverted cells are transient. Never retain them as plain
+                    // text when the cursor moves or selection is released.
+                    let transient = cursor.is_some_and(|c| c.y == y && c.kind == CursorKind::Block)
+                        || !frame.extras.is_empty()
+                        || sel
+                            .as_ref()
+                            .is_some_and(|s| *s.start() < (y + 1) * cols && *s.end() >= y * cols);
+                    let bit = 1 << (y % 64);
+                    let mut dy = 0;
+                    if transient {
+                        cached = None;
+                    } else if dirty[y / 64] & bit != 0 {
+                        cached = None;
+                        // Only move interior rows in a native grid. Partial
+                        // edges and scaled previews can have different clips.
+                        if fit == 1.
+                            && y > 0
+                            && y + 2 < self.glyphs.rows.len()
+                            && from_below[y / 64] & bit != 0
+                        {
+                            cached = self.glyphs.rows[y + 1].take();
+                            dy = -i32::from(self.grid.3);
                         }
-                    };
-                    let mut decorated = false;
-                    for (x, c) in cells.iter().enumerate() {
-                        if c.flags & 16 != 0 || c.text.is_empty() {
-                            continue;
-                        }
-                        decorated |= c.flags & 12 != 0;
-                        if c.text == " " {
-                            continue;
-                        }
-                        let style = c.flags & 3;
-                        let mut origin = pos(x, y);
-                        if c.text.is_ascii() {
-                            origin.x = px(snap(origin.x.into()));
-                        }
-                        self.glyphs.paint(
-                            &c.text,
-                            style,
-                            &fonts[style as usize],
-                            origin,
-                            rgb(foreground(x)).into(),
-                            w,
-                            cx,
-                        );
                     }
-                    if decorated {
+                    w.paint_cached_glyphs(&mut cached, dy, |w| {
+                        let colors = |x: usize| {
+                            if focused && !frame.extras.is_empty() {
+                                let i = (y * cols + x) as u32;
+                                if let Ok(k) = frame.extras.binary_search_by_key(&i, |c| c.cell) {
+                                    let c = frame.extras[k];
+                                    if c.kind & 3 == 0 {
+                                        return (c.ink, c.fill);
+                                    }
+                                }
+                            }
+                            if cursor.is_some_and(|span| span.inverts(x, y)) {
+                                (0x191919, 0xecdbb2)
+                            } else if sel.as_ref().is_some_and(|s| s.contains(&(y * cols + x))) {
+                                (0xc1c1c1, 0x413e3d)
+                            } else {
+                                (cells[x].fg, cells[x].bg)
+                            }
+                        };
+                        let mut decorated = false;
                         for (x, c) in cells.iter().enumerate() {
-                            if c.flags & 28 == 0 || c.flags & 16 != 0 || c.text.is_empty() {
+                            if c.flags & 16 != 0 || c.text.is_empty() {
                                 continue;
                             }
-                            for (mask, offset) in [(4, ch - 2.), (8, ch * 0.54)] {
-                                if c.flags & mask != 0 {
-                                    for col in x..(x + c.glyph_width()).min(cols) {
-                                        let mut r = rect(col, y, 1);
-                                        r.origin.y += px(offset);
-                                        r.size.height = px(1.);
-                                        w.paint_quad(fill(r, rgb(foreground(col))));
+                            decorated |= c.flags & 12 != 0;
+                            if c.text == " " {
+                                continue;
+                            }
+                            let style = c.flags & 3;
+                            let mut origin = pos(x, y);
+                            if c.text.is_ascii() {
+                                origin.x = px(snap(origin.x.into()));
+                            }
+                            self.glyphs.paint(
+                                &c.text,
+                                style,
+                                &fonts[style as usize],
+                                origin,
+                                (c.glyph_width() == 2).then_some(cw),
+                                colors(x),
+                                w,
+                                cx,
+                            );
+                        }
+                        if decorated {
+                            for (x, c) in cells.iter().enumerate() {
+                                if c.flags & 28 == 0 || c.flags & 16 != 0 || c.text.is_empty() {
+                                    continue;
+                                }
+                                for (mask, offset) in [(4, ch - 2.), (8, ch * 0.54)] {
+                                    if c.flags & mask != 0 {
+                                        for col in x..(x + c.glyph_width()).min(cols) {
+                                            let mut r = rect(col, y, 1);
+                                            r.origin.y += px(offset);
+                                            r.size.height = px(1.);
+                                            w.paint_quad(fill(r, rgb(colors(col).0)));
+                                        }
                                     }
                                 }
                             }
                         }
+                    });
+                    if !transient {
+                        self.glyphs.rows[y] = cached;
                     }
                 }
             });
             images(w, 0, i32::MAX);
         }
-        if !self.preedit.is_empty() {
+        if !self.preedit.is_empty() && self.preedit.is_ascii() {
+            self.glyphs
+                .prepare(fs, ch, w.scale_factor(), self.fallback_font.as_deref());
+            let mut r = self.ime;
+            r.size.width = px(cw * self.preedit.len() as f32);
+            r.origin.x = r.left().min(area.right() - r.size.width).max(area.left());
+            w.paint_quad(fill(r, rgb(0xebdcb2)));
+            for (i, _) in self.preedit.char_indices() {
+                self.glyphs.paint(
+                    &self.preedit[i..i + 1],
+                    0,
+                    &base,
+                    r.origin + point(px(i as f32 * cw), px(0.)),
+                    None,
+                    (PAPER, 0xebdcb2),
+                    w,
+                    cx,
+                );
+            }
+        } else if !self.preedit.is_empty() {
             let run = TextRun {
                 len: self.preedit.len(),
                 font: base,

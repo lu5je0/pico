@@ -9,28 +9,24 @@ use std::{
 };
 
 #[test]
-#[ignore = "Requires zsh and trzsz-go in PATH"]
+#[ignore = "Requires zsh and lrzsz in PATH"]
 fn rz_sz_local_pty() {
-    const CHILD: &str = "PICO_TEST_TRZSZ_ROOT";
+    const CHILD: &str = "PICO_TEST_ZMODEM_ROOT";
     let Some(dir) = std::env::var_os(CHILD) else {
         let root = tempfile::tempdir().unwrap();
         let zsh = Command::new("sh")
             .args([
                 "-c",
-                "command -v zsh && command -v trz >/dev/null && command -v tsz >/dev/null",
+                "command -v zsh && command -v rz >/dev/null && command -v sz >/dev/null",
             ])
             .output()
             .unwrap();
         assert!(
             zsh.status.success(),
-            "install zsh and trzsz-go before running this test"
+            "install zsh and lrzsz before running this test"
         );
         let path = root.path();
-        fs::write(
-            path.join(".zshrc"),
-            "alias rz=trz\nalias sz=tsz\nPS1='ready> '\n",
-        )
-        .unwrap();
+        fs::write(path.join(".zshrc"), "PS1='ready> '\n").unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--nocapture", "rz_sz_local_pty"])
             .env(CHILD, path)

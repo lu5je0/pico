@@ -22,6 +22,16 @@ impl Desktop {
         let subscription = cx.subscribe_in(p, w, |s, p, e, w, cx| {
             let Some(index) = s.find(p) else { return };
             match e {
+                Notice::GroupInput => {
+                    if matches!(s.tabs[index].root, Node::Split { .. }) {
+                        for v in s.tabs[index].root.leaves() {
+                            if &v != p {
+                                v.read(cx).follow_input();
+                            }
+                        }
+                    }
+                    return;
+                }
                 Notice::ImeChanged => {
                     if s.overlay == Layer::None && p.read(cx).focus_handle(cx).is_focused(w) {
                         s.sync_ime(w, cx);
@@ -115,7 +125,7 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> View {
-        let v = cx.new(|cx| Pane::new(target, profile, name, self.pt, self.settings.padding, cx));
+        let v = cx.new(|cx| Pane::new(target, profile, name, self.pt, &self.settings, cx));
         self.watch(&v, w, cx);
         v
     }
@@ -262,6 +272,7 @@ impl Desktop {
                 view.update(cx, |p, cx| {
                     p.pt = self.pt;
                     p.padding = self.settings.padding;
+                    p.fallback_font.clone_from(&self.settings.fallback_font);
                     cx.notify()
                 })
             }

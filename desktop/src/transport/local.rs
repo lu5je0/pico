@@ -36,7 +36,7 @@ unsafe extern "C" {
     fn pico_local_serve(path: *const libc::c_char) -> libc::c_int;
 }
 
-fn runtime() -> Result<PathBuf> {
+pub(super) fn runtime() -> Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let primary = env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty());
     let mut dir = match primary {
@@ -65,7 +65,7 @@ fn runtime() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn private(path: &Path) -> Result<()> {
+pub(super) fn private(path: &Path) -> Result<()> {
     let meta = path.symlink_metadata()?;
     ensure!(
         meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o700,
@@ -257,7 +257,8 @@ pub fn discover_local() -> Result<Vec<RemoteSession>> {
     let Some(body) = control(b"Q\x01")? else {
         return Ok(Vec::new());
     };
-    let rows = pico_core::sessions::parse(&body)?;
+    let mut rows = pico_core::sessions::parse(&body)?;
+    super::layouts::read_local(&mut rows)?;
     ensure!(rows.iter().all(|r| r.port == 0), "本机会话类型错误");
     Ok(rows)
 }

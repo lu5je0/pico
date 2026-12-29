@@ -1,22 +1,22 @@
 // One Rust protocol per transfer. The session lock is held through every
 // dispatch. The file picker runs in Java after the native call has returned.
-typedef int32_t (*PicoTrzCallback)(void *, int32_t, const uint8_t *, uint8_t *,
+typedef int32_t (*PicoZmCallback)(void *, int32_t, const uint8_t *, uint8_t *,
                                    size_t, uint64_t, uint64_t);
-extern size_t pico_trzsz_marker(const uint8_t *, size_t, uint8_t *, size_t);
-extern void *pico_trzsz_new(uint8_t, bool);
-extern void pico_trzsz_free(void *);
-extern int32_t pico_trzsz_step(void *, int32_t, const uint8_t *, size_t,
-                               uint64_t, void *, PicoTrzCallback);
+extern size_t pico_zmodem_marker(const uint8_t *, size_t, uint8_t *, size_t);
+extern void *pico_zmodem_new(uint8_t);
+extern void pico_zmodem_free(void *);
+extern int32_t pico_zmodem_step(void *, int32_t, const uint8_t *, size_t,
+                               uint64_t, void *, PicoZmCallback);
 
 typedef struct {
     JNIEnv *env;
     jobject session;
     jmethodID on_event;
-} PicoTrzHost;
+} PicoZmHost;
 
-static int32_t pico_trz_event(void *ctx, int32_t code, const uint8_t *in, uint8_t *out,
+static int32_t pico_zm_event(void *ctx, int32_t code, const uint8_t *in, uint8_t *out,
                               size_t length, uint64_t done, uint64_t total) {
-    PicoTrzHost *host = ctx;
+    PicoZmHost *host = ctx;
     JNIEnv *env = host->env;
     if ((*env)->ExceptionCheck(env) || length > INT32_MAX) return -1;
     if (!host->on_event) {
@@ -44,34 +44,34 @@ static int32_t pico_trz_event(void *ctx, int32_t code, const uint8_t *in, uint8_
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_io_pico_android_Trzsz_nativeMarker(JNIEnv *env, jclass cls, jbyteArray bytes, jint length) {
+Java_io_pico_android_Zmodem_nativeMarker(JNIEnv *env, jclass cls, jbyteArray bytes, jint length) {
     (void)cls;
     uint8_t input[128], output[128];
     if (!bytes || length <= 0 || (size_t)length >= sizeof(input) ||
         length > (*env)->GetArrayLength(env, bytes)) return NULL;
     (*env)->GetByteArrayRegion(env, bytes, 0, length, (jbyte *)input);
     if ((*env)->ExceptionCheck(env)) return NULL;
-    size_t n = pico_trzsz_marker(input, (size_t)length, output, sizeof(output));
-    if (n < 2 || n > sizeof(output)) return NULL;
+    size_t n = pico_zmodem_marker(input, (size_t)length, output, sizeof(output));
+    if (n != 1 || n > sizeof(output)) return NULL;
     jbyteArray result = (*env)->NewByteArray(env, (jsize)n);
     if (result) (*env)->SetByteArrayRegion(env, result, 0, (jsize)n, (const jbyte *)output);
     return result;
 }
 
 JNIEXPORT jlong JNICALL
-Java_io_pico_android_Trzsz_nativeOpen(JNIEnv *env, jclass cls, jbyte mode, jboolean windows) {
+Java_io_pico_android_Zmodem_nativeOpen(JNIEnv *env, jclass cls, jbyte mode) {
     (void)env; (void)cls;
-    return (jlong)(uintptr_t)pico_trzsz_new((uint8_t)mode, windows == JNI_TRUE);
+    return (jlong)(uintptr_t)pico_zmodem_new((uint8_t)mode);
 }
 
 JNIEXPORT void JNICALL
-Java_io_pico_android_Trzsz_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
+Java_io_pico_android_Zmodem_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
     (void)env; (void)cls;
-    pico_trzsz_free((void *)(uintptr_t)handle);
+    pico_zmodem_free((void *)(uintptr_t)handle);
 }
 
 JNIEXPORT jint JNICALL
-Java_io_pico_android_Trzsz_nativeStep(JNIEnv *env, jclass cls, jobject session, jlong handle,
+Java_io_pico_android_Zmodem_nativeStep(JNIEnv *env, jclass cls, jobject session, jlong handle,
                                     jint action, jbyteArray bytes, jint offset, jint count, jlong total) {
     (void)cls;
     jsize len = bytes ? (*env)->GetArrayLength(env, bytes) : 0;
@@ -81,10 +81,10 @@ Java_io_pico_android_Trzsz_nativeStep(JNIEnv *env, jclass cls, jobject session, 
     // a callback and the VM must be free to allocate memory and run the GC.
     jbyte *input = count ? (*env)->GetByteArrayElements(env, bytes, NULL) : NULL;
     if (count && !input) return -1;
-    PicoTrzHost host = {env, session, NULL};
-    jint status = pico_trzsz_step((void *)(uintptr_t)handle, action,
+    PicoZmHost host = {env, session, NULL};
+    jint status = pico_zmodem_step((void *)(uintptr_t)handle, action,
         input ? (const uint8_t *)input + offset : NULL, (size_t)count, (uint64_t)total,
-        &host, pico_trz_event);
+        &host, pico_zm_event);
     if (input) (*env)->ReleaseByteArrayElements(env, bytes, input, JNI_ABORT);
     return status;
 }

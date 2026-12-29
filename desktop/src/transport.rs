@@ -67,8 +67,9 @@ pub enum Event {
         cols: u16,
         rows: u16,
         owner: bool,
+        grouped: bool,
     },
-    Persistent(String),
+    Persistent(String, Option<PathBuf>),
     Sessions(Vec<RemoteSession>),
     Exit(String),
 }
@@ -115,6 +116,7 @@ pub fn session_id() -> String {
 mod credentials;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use credentials::{askpass, clear_password, save_password};
+pub(crate) mod layouts;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod linux;
 mod local;

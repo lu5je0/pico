@@ -77,6 +77,7 @@ impl Repaint {
 }
 
 pub enum Notice {
+    GroupInput,
     Focus,
     ImeChanged,
     Changed,
@@ -89,8 +90,10 @@ pub struct Pane {
     pub profile: Option<String>,
     pub label: String,
     pub id: Option<String>,
+    pub multiplex: Option<std::path::PathBuf>,
     pub exit: Option<String>,
     pub pt: f32,
+    pub fallback_font: Option<String>,
     pub padding: f32,
     textures: render::Textures,
     glyphs: render::GlyphCache,
@@ -105,6 +108,7 @@ pub struct Pane {
     // grid is the client's physical PTY offer. The remote canvas can have
     // another aspect ratio while this device is watching the active client.
     grid: (u16, u16, u16, u16),
+    grouped: bool,
     viewport: Option<(u16, u16, bool)>,
     selection: Option<(usize, usize)>,
     dragging: bool,
@@ -136,7 +140,7 @@ impl Pane {
         profile: Option<String>,
         label: String,
         pt: f32,
-        padding: f32,
+        settings: &crate::config::Preferences,
         cx: &mut Context<Self>,
     ) -> Self {
         let entity = cx.entity_id();
@@ -156,15 +160,18 @@ impl Pane {
             profile,
             label,
             id: None,
+            multiplex: None,
             exit: None,
             pt,
-            padding,
+            padding: settings.padding,
+            fallback_font: settings.fallback_font.clone(),
             vt: Terminal::new(100, 32),
             pty: None,
             focus: cx.focus_handle(),
             cell: (10., 22.),
             bounds: Bounds::default(),
             grid: (100, 32, 10, 22),
+            grouped: false,
             viewport: None,
             selection: None,
             dragging: false,
@@ -185,6 +192,7 @@ impl Pane {
         }
     }
     fn start(&mut self, cx: &mut Context<Self>) {
+        self.grouped = false;
         self.viewport = None;
         self.repaint = Repaint::default();
         self.echo = echo::Echo::default();
@@ -258,10 +266,24 @@ impl Pane {
                                 Event::Browser(image) => {
                                     painted |= p.is_local() && p.vt.browser_frame(&image);
                                 }
-                                Event::Viewport { cols, rows, owner } => {
+                                Event::Viewport {
+                                    cols,
+                                    rows,
+                                    owner,
+                                    grouped,
+                                } => {
+                                    p.grouped = grouped;
                                     // Apply before the following snapshot bytes, even in a hidden tab.
                                     if p.vt.resize(cols, rows, p.grid.2, p.grid.3) {
                                         let changed = p.previewing() == owner;
+                                        if grouped && changed && owner {
+                                            // Clear the outer PTY tag so an identical future
+                                            // takeover generates a fresh SIGWINCH.
+                                            if let Some(link) = &p.pty {
+                                                let (c, r, w, h) = p.physical_grid();
+                                                link.resize(c, r, w, h);
+                                            }
+                                        }
                                         p.viewport = Some((cols, rows, owner));
                                         let reply = p.vt.drain_replies();
                                         if owner && !reply.is_empty() {
@@ -275,7 +297,8 @@ impl Pane {
                                     }
                                 }
                                 Event::Transfer(event) => p.transfer_event(event, cx),
-                                Event::Persistent(id) => {
+                                Event::Persistent(id, mux) => {
+                                    p.multiplex = mux;
                                     p.id = Some(id);
                                     cx.emit(Notice::Changed);
                                 }
@@ -495,6 +518,18 @@ impl Pane {
     fn raw(&self, data: &[u8]) {
         if let Some(p) = &self.pty {
             p.write(data)
+        }
+    }
+    fn physical_grid(&self) -> (u16, u16, u16, u16) {
+        let (c, r, w, h) = self.grid;
+        (c, r, c.saturating_mul(w), r.saturating_mul(h))
+    }
+    pub fn follow_input(&self) {
+        let (cols, rows, w, h) = self.physical_grid();
+        if let Some((w, h)) = pico_core::viewport::group_size(self.grouped, self.previewing(), w, h)
+            && let Some(link) = &self.pty
+        {
+            link.resize(cols, rows, w, h);
         }
     }
     pub fn previewing(&self) -> bool {

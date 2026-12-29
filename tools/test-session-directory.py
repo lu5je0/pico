@@ -73,7 +73,7 @@ class NativePrompts {
 }
 class RelaySessions {
     static String endpoint(JSONObject owner){return "first-hop";}
-    static RelaySessions read(Ssh.Remote remote) throws Exception{
+    static RelaySessions groups(Ssh.Remote remote) throws Exception{
         remote.exec("list --json",new byte[0]);return new RelaySessions();
     }
 }

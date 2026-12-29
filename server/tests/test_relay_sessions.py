@@ -115,7 +115,7 @@ class RelayTests(unittest.TestCase):
         self.p.wait(timeout=4)
 
     def test_host_isolation(self):
-        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.8\n')
+        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.9\n')
         help_text=self.command('--help')
         self.assertEqual(help_text.returncode,0)
         for token in (b'list',b'--json',b'stop --all',b'resume',b'jump ID HOST PORT USER'):
@@ -226,6 +226,42 @@ class RelayTests(unittest.TestCase):
         finally:
             a.detach()
             if b: b.detach()
+
+    def test_group_takeover_does_not_type_into_siblings(self):
+        self.start()
+        env = dict(self.env, PAWSSH_VIEWPORT='1', PICO_GROUP_RESIZE='1')
+        peers = []
+        def view(token, mobile):
+            peer = Terminal(env, session=token, op='resume' if mobile else 'attach',
+                            geometry=(16,40,400,320) if mobile else (24,80,800,480))
+            peers.append(peer)
+            first = peer.until(b'\x07')
+            self.assertTrue(first.startswith(b'\x1b]777;PawSSH;size;80;24;'+(b'4' if mobile else b'5')+b'\x07'))
+            if not mobile and b'READY> ' not in first:
+                peer.until(b'READY> ')
+            return peer
+        try:
+            sibling = 'b'*32
+            left, right = view(SESSION,False), view(sibling,False)
+            phone_left, phone_right = view(SESSION,True), view(sibling,True)
+            for _ in range(2):
+                phone_left.send(b'echo PHONE')
+                left.until(b'size;40;16;4\x07')
+                phone_right.set_size((15,37,0x8000|370,0x8000|300))
+                right.until(b'size;37;15;4\x07')
+                phone_right.until(b'size;37;15;5\x07')
+                phone_right.set_size((15,37,370,300))
+                self.assertEqual([self.metadata()[t]['cols'] for t in (SESSION,sibling)],[40,37])
+                right.send(b'echo DESKTOP')
+                phone_right.until(b'size;80;24;4\x07')
+                left.set_size((24,80,0x8000|800,0x8000|480))
+                phone_left.until(b'size;80;24;4\x07')
+                left.set_size((24,80,800,480))
+                self.assertEqual([self.metadata()[t]['cols'] for t in (SESSION,sibling)],[80,80])
+            self.assertNotIn(b'PHONE',right.until(b'DESKTOP'))
+        finally:
+            for peer in peers:
+                peer.detach()
 
     def test_last_input_switches_grid_before_pty_write(self):
         self.start()

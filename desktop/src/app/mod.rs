@@ -2,6 +2,7 @@
 //! subscriptions, while session discovery and menus operate on that state.
 mod chrome;
 mod commands;
+mod groups;
 mod icons;
 mod layout;
 #[cfg(target_os = "macos")]
@@ -36,7 +37,9 @@ struct Desktop {
     keys: KeyMap,
     pt: f32,
     overlay: Layer,
+    expanded_group: Option<String>,
     window_ime: Option<bool>,
+    window_title: Option<String>,
     focus: FocusHandle,
     editor: Option<Editor>,
     message: String,
@@ -125,7 +128,9 @@ impl Desktop {
             settings,
             keys: KeyMap::from_config(&key_text),
             overlay: Layer::None,
+            expanded_group: None,
             window_ime: None,
+            window_title: None,
             focus: cx.focus_handle(),
             editor: None,
             message: String::new(),

@@ -32,7 +32,7 @@ Java 源文件位于 [src/main/java/io/pico/android](src/main/java/io/pico/andro
 | 持久化安装与会话发现 | `RelayInstaller`、`SessionDirectory`、`RelaySessions` |
 | 共享尺寸、终端画面、图形 | `RelayViewport`、`TerminalView`、`Vt`、`KittyGraphics`、`GpuiGrid`、[GPUI 桥接](gpui/src/lib.rs) |
 | 输入、震动、词典和模型 | `KeyboardView`、`KeyHaptics`、`CandidatePanel`、`RimeEngine`、`GrammarModel` |
-| 文件传输和应用更新 | `Trzsz`、`TransferFiles`、`ReleaseSource`、`UpdatePanel` |
+| 文件传输和应用更新 | `Zmodem`、`TransferFiles`、`ReleaseSource`、`UpdatePanel` |
 
 ## 资源和原生库
 
@@ -65,7 +65,7 @@ bash tools/build-core.sh
 
 ## 终端绘制
 
-libghostty 维护终端状态。`TerminalView` 按显示帧合并刷新请求，把可见网格交给 `GpuiGrid`。Rust 桥接层使用仓库内的 GPUI Scene 排序和合批，Android 端通过 OpenGL ES 3 实例化绘制。字形由 Android 栅格化并缓存。纯文本帧复用未变化的行，图片、拼音预编辑和尺寸变化触发完整重绘。终端只使用 GPUI。设备必须支持 OpenGL ES 3.0，初始化或绘制失败时显示错误。键盘和设置保持原生。
+libghostty 维护终端状态。`TerminalView` 按显示帧合并刷新请求，把可见网格交给 `GpuiGrid`。Rust 桥接层使用仓库内的 GPUI Scene 排序和合批，Android 端通过 OpenGL ES 3 实例化绘制。终端主字体由 [pico-raster](../shared/pico-raster/) 使用 FreeType 栅格化。四种字重和样式与桌面端共用字体文件，按需加载并缓存。组合字符及系统字体由 Android 排版绘制。纯文本帧复用未变化的行，图片、拼音预编辑和尺寸变化触发完整重绘。终端只使用 GPUI。设备必须支持 OpenGL ES 3.0，初始化或绘制失败时显示错误。键盘和设置保持原生。
 
 修改 [GPUI 嵌入层](../third_party/gpui/src/android.rs)、Rust 桥接层或与 Java 共享的缓冲区格式后，使用上述 Rust 目标和 NDK 重建两个 ABI 的 `libpico_gpui.so`，再构建 APK。
 
@@ -77,7 +77,7 @@ bash tools/build-gpui.sh
 
 ## 主机测试
 
-测试代码位于 [tests](tests/)，由脚本临时编译，不进入 APK。准备支持 2024 edition 的 Rust 工具链、C 编译器、JDK 17 或更高版本、Python 3 和 `asyncssh`、`bcrypt`。SSH、恢复与传输测试使用 Gradle 缓存中的 `org.json`，也可用 `JSON_JAR` 指向本地 JAR。文件传输测试还需要 `trz` 和 `tsz`。
+测试代码位于 [tests](tests/)，由脚本临时编译，不进入 APK。准备支持 2024 edition 的 Rust 工具链、C 编译器、JDK 17 或更高版本、Python 3 和 `asyncssh`、`bcrypt`。SSH 和恢复测试使用 Gradle 缓存中的 `org.json`，也可用 `JSON_JAR` 指向本地 JAR。文件传输测试还需要 lrzsz 的 `rz` 和 `sz`。
 
 ```sh
 cargo test --locked --manifest-path shared/pico-core/Cargo.toml --features ffi -j 2
@@ -95,7 +95,7 @@ java -cp android/build/host io.pico.android.TermuxSessionTest
 
 python3 -B tools/test-ssh.py
 python3 -B tools/test-recovery.py
-bash tools/trzsz-test.sh
+bash tools/zmodem-test.sh
 ```
 
 前两组 SSH 测试通过本机回环验证身份认证、主机指纹、跳板路由、PTY、共享恢复和预览。文件传输测试使用临时目录。三者均无需手机、模拟器或个人服务器。

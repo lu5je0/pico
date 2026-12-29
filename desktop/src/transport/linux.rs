@@ -456,7 +456,7 @@ impl Worker {
                         // Install the close path before notifying the UI. A tab can be
                         // closed while its attach acknowledgement is still in flight.
                         let result = (|| {
-                            self.emit(Event::Persistent(id.clone()))?;
+                            self.emit(Event::Persistent(id.clone(), None))?;
                             if let Ok(rows) = local::discover_local() {
                                 if let Some(row) = rows.iter().find(|r| &r.id == id) {
                                     self.state

@@ -155,5 +155,6 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(['javac', '--release', '17', '-Xlint:all', '-cp', classpath, '-d', tmp,
                         'src/main/java/io/pico/android/Ssh.java', 'src/main/java/io/pico/android/RelaySessions.java',
+                        'src/main/java/io/pico/android/RelayViewport.java',
                         'tests/SshTest.java'], cwd=ROOT, check=True)
         asyncio.run(main(Path(tmp), classpath))

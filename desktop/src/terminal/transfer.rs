@@ -124,7 +124,11 @@ impl Pane {
                     let direction = if upload { "上传" } else { "下载" };
                     card.label = format!("{direction}  {}", basename(&name));
                     card.detail = format!("{} / {}", size_label(done), size_label(total));
-                    card.progress = Some(done.min(total) as f32 / total.max(1) as f32);
+                    card.progress = Some(if total == 0 {
+                        1.
+                    } else {
+                        done.min(total) as f32 / total as f32
+                    });
                 }
             }
             Transfer::Finished {

@@ -7,7 +7,7 @@ use anyhow::{Context as _, Ok, Result};
 use collections::HashMap;
 use cosmic_text::{
     Attrs, AttrsList, CacheKey, Family, Font as CosmicTextFont, FontFeatures as CosmicFontFeatures,
-    FontSystem, ShapeBuffer, ShapeLine, SwashCache,
+    FontSystem, ShapeBuffer, ShapeLine, SwashImage,
 };
 
 use itertools::Itertools;
@@ -34,7 +34,9 @@ impl FontKey {
 }
 
 struct CosmicTextSystemState {
-    swash_cache: SwashCache,
+    scaler: swash::scale::ScaleContext,
+    bitmaps: HashMap<(CacheKey, u16), SwashImage>,
+    variable_faces: HashMap<(FontId, u16), FontId>,
     font_system: FontSystem,
     scratch: ShapeBuffer,
     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
@@ -44,7 +46,9 @@ struct CosmicTextSystemState {
     font_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
 }
 
+#[derive(Clone)]
 struct LoadedFont {
+    weight: u16,
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
     is_known_emoji_font: bool,
@@ -57,7 +61,9 @@ impl CosmicTextSystem {
 
         Self(RwLock::new(CosmicTextSystemState {
             font_system,
-            swash_cache: SwashCache::new(),
+            scaler: swash::scale::ScaleContext::new(),
+            bitmaps: HashMap::default(),
+            variable_faces: HashMap::default(),
             scratch: ShapeBuffer::default(),
             loaded_fonts: Vec::new(),
             font_ids_by_family_cache: HashMap::default(),
@@ -116,7 +122,29 @@ impl PlatformTextSystem for CosmicTextSystem {
             font_kit::matching::find_best_match(&candidate_properties, &font_into_properties(font))
                 .context("requested font family contains no font matching the other parameters")?;
 
-        Ok(candidates[ix])
+        // fontdb exposes a single face for a variable font. Its default
+        // axis can be Thin (e.g. Noto CJK), even when Regular was requested.
+        let base = candidates[ix];
+        let weight = font.weight.0 as u16;
+        if let Some(id) = state.variable_faces.get(&(base, weight)) {
+            return Ok(*id);
+        }
+        if state
+            .loaded_font(base)
+            .font
+            .as_swash()
+            .variations()
+            .find_by_tag(swash::tag_from_bytes(b"wght"))
+            .is_none()
+        {
+            return Ok(base);
+        }
+        let mut face = state.loaded_font(base).clone();
+        face.weight = weight;
+        let id = FontId(state.loaded_fonts.len());
+        state.loaded_fonts.push(face);
+        state.variable_faces.insert((base, weight), id);
+        Ok(id)
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
@@ -246,6 +274,7 @@ impl CosmicTextSystemState {
             let font_id = FontId(self.loaded_fonts.len());
             loaded_font_ids.push(font_id);
             self.loaded_fonts.push(LoadedFont {
+                weight: 0,
                 font,
                 features: features.try_into()?,
                 is_known_emoji_font: check_is_known_emoji_font(&postscript_name),
@@ -272,27 +301,52 @@ impl CosmicTextSystemState {
         }
     }
 
-    fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        let font = &self.loaded_fonts[params.font_id.0].font;
-        let subpixel_shift = point(
+    // Bounds and the atlas upload must use the same rasterization and axis.
+    fn bitmap(&mut self, params: &RenderGlyphParams) -> Result<&SwashImage> {
+        use swash::scale::{Render, Source, StrikeWith};
+        let face = &self.loaded_fonts[params.font_id.0];
+        let shift = (
             params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
-            params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
+            (params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor)
+                .trunc(),
         );
-        let image = self
-            .swash_cache
-            .get_image(
-                &mut self.font_system,
-                CacheKey::new(
-                    font.id(),
-                    params.glyph_id.0 as u16,
-                    (params.font_size * params.scale_factor).into(),
-                    (subpixel_shift.x, subpixel_shift.y.trunc()),
-                    cosmic_text::CacheKeyFlags::empty(),
-                )
-                .0,
-            )
-            .clone()
-            .with_context(|| format!("no image for {params:?} in font {font:?}"))?;
+        let key = CacheKey::new(
+            face.font.id(),
+            params.glyph_id.0 as u16,
+            (params.font_size * params.scale_factor).into(),
+            shift,
+            cosmic_text::CacheKeyFlags::empty(),
+        )
+        .0;
+        let entry = self.bitmaps.entry((key, face.weight));
+        if let std::collections::hash_map::Entry::Occupied(hit) = entry {
+            return Ok(hit.into_mut());
+        }
+        let mut builder = self
+            .scaler
+            .builder(face.font.as_swash())
+            .size(f32::from_bits(key.font_size_bits))
+            .hint(true);
+        if face.weight != 0 {
+            builder = builder.variations([("wght", face.weight as f32)]);
+        }
+        let image = Render::new(&[
+            Source::ColorOutline(0),
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Outline,
+        ])
+        .format(swash::zeno::Format::Alpha)
+        .offset(swash::zeno::Vector::new(
+            key.x_bin.as_float(),
+            key.y_bin.as_float(),
+        ))
+        .render(&mut builder.build(), key.glyph_id)
+        .with_context(|| format!("no image for {params:?}"))?;
+        Ok(entry.or_insert(image))
+    }
+
+    fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        let image = self.bitmap(params)?;
         Ok(Bounds {
             origin: point(image.placement.left.into(), (-image.placement.top).into()),
             size: size(image.placement.width.into(), image.placement.height.into()),
@@ -309,27 +363,7 @@ impl CosmicTextSystemState {
             anyhow::bail!("glyph bounds are empty");
         } else {
             let bitmap_size = glyph_bounds.size;
-            let font = &self.loaded_fonts[params.font_id.0].font;
-            let subpixel_shift = point(
-                params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
-                params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
-            );
-            let mut image = self
-                .swash_cache
-                .get_image(
-                    &mut self.font_system,
-                    CacheKey::new(
-                        font.id(),
-                        params.glyph_id.0 as u16,
-                        (params.font_size * params.scale_factor).into(),
-                        (subpixel_shift.x, subpixel_shift.y.trunc()),
-                        cosmic_text::CacheKeyFlags::empty(),
-                    )
-                    .0,
-                )
-                .clone()
-                .with_context(|| format!("no image for {params:?} in font {font:?}"))?;
-
+            let mut image = self.bitmap(params)?.clone();
             if params.is_emoji {
                 // Convert from RGBA to BGRA.
                 for pixel in image.data.chunks_exact_mut(4) {
@@ -362,6 +396,7 @@ impl CosmicTextSystemState {
 
             let font_id = FontId(self.loaded_fonts.len());
             self.loaded_fonts.push(LoadedFont {
+                weight: 0,
                 font,
                 features: CosmicFontFeatures::new(),
                 is_known_emoji_font: check_is_known_emoji_font(&face.post_script_name),

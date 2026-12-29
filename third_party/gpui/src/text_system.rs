@@ -193,6 +193,12 @@ impl TextSystem {
         }))
     }
 
+    /// Test the requested face directly, before platform font substitution.
+    pub fn has_glyph(&self, font: &Font, ch: char) -> bool {
+        self.font_id(font)
+            .is_ok_and(|id| self.platform_text_system.glyph_for_char(id, ch).is_some())
+    }
+
     /// Get the advance width for the given character, in the given font and size.
     pub fn advance(&self, font_id: FontId, font_size: Pixels, ch: char) -> Result<Size<Pixels>> {
         let glyph_id = self

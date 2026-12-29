@@ -88,6 +88,7 @@ struct ShaderMonoSpritesData {
     t_sprite: gpu::TextureView,
     s_sprite: gpu::Sampler,
     b_mono_sprites: gpu::BufferPiece,
+    b_terminal_ramps: gpu::BufferPiece,
 }
 
 #[derive(blade_macros::ShaderData)]
@@ -665,6 +666,7 @@ impl BladeRenderer {
             self.surface.acquire_frame()
         };
         self.command_encoder.init_texture(frame.texture());
+        let ramps = unsafe { self.instance_belt.alloc_typed(scene.ramps.data(), &self.gpu) };
 
         let globals = GlobalParams {
             viewport_size: [
@@ -806,6 +808,7 @@ impl BladeRenderer {
                             t_sprite: tex_info.raw_view,
                             s_sprite: self.atlas_sampler,
                             b_mono_sprites: instance_buf,
+                            b_terminal_ramps: ramps,
                         },
                     );
                     encoder.draw(0, 4, 0, sprites.len() as u32);

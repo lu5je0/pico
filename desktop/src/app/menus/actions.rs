@@ -51,6 +51,10 @@ impl Desktop {
                 w,
                 cx,
             ),
+            Expand(key) => {
+                self.expanded_group = (self.expanded_group.as_ref() != Some(&key)).then_some(key);
+            }
+            ResumeGroup(group) => self.resume_group(group, w, cx)?,
             Resume(source, token) => self.resume_session(source, token, w, cx)?,
             Edit(None) => self.edit_host(None, w, cx),
             Duplicate => {

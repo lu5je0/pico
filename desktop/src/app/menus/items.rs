@@ -114,13 +114,128 @@ impl Desktop {
             }
             None => "本机记录".into(),
         };
-        Item::new(
+        let mut item = Item::new(
             "shell",
             format!("{name}   ·   {:.8}", id),
-            format!("{detail}    {action}"),
+            detail,
             Op::Resume(source.clone(), id.into()),
         )
-        .extra(Op::Stop(source, id.into()))
+        .extra(Op::Stop(source.clone(), id.into()));
+        item.action = Some(action);
+        if let Some(r) = row
+            && let Some(layout) = &r.layout
+        {
+            let scope = if source == SessionSource::Local {
+                "local".into()
+            } else {
+                format!(
+                    "ssh:{}",
+                    source
+                        .gateway_id(&self.settings)
+                        .expect("listing has an owner")
+                )
+            };
+            item.member = Some(groups::Member {
+                source,
+                scope,
+                token: id.to_owned(),
+                name: name.into(),
+                layout: layout.clone(),
+                creator: r.creator().unwrap_or_default(),
+                online: r.clients > 0,
+            });
+        }
+        item
+    }
+    fn group_items(&self, items: Vec<Item>) -> Vec<Item> {
+        let mut out = Vec::with_capacity(items.len());
+        use pico_core::splits::{Candidate, groups};
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| match &item.member {
+                Some(m) => Candidate(
+                    m.scope.clone(),
+                    m.token.clone(),
+                    m.layout.group.clone(),
+                    m.layout.path.clone(),
+                    m.layout.focus,
+                    false,
+                ),
+                None => Candidate(
+                    String::new(),
+                    i.to_string(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    false,
+                ),
+            })
+            .collect::<Vec<_>>();
+        let mut slots = items.into_iter().map(Some).collect::<Vec<_>>();
+        for bucket in groups(&rows) {
+            let children = bucket
+                .members
+                .iter()
+                .map(|&i| slots[i].take().unwrap())
+                .collect::<Vec<_>>();
+            if children.len() == 1 {
+                out.extend(children);
+                continue;
+            }
+            let group: Vec<_> = children.iter().filter_map(|r| r.member.clone()).collect();
+            let head = &group[0];
+            let key = head.key();
+            let same_host = group.iter().all(|v| v.name == head.name);
+            let name = if same_host {
+                head.name.clone()
+            } else {
+                format!("{} 等", head.name)
+            };
+            let creator = if head.source == SessionSource::Local {
+                "桌面端发起  ·  ".into()
+            } else if !head.creator.is_empty() {
+                format!("{} 发起  ·  ", head.creator)
+            } else {
+                String::new()
+            };
+            let online = if group.iter().any(|m| m.online) {
+                "有设备在线"
+            } else {
+                "已断开"
+            };
+            let mut header = Item::new(
+                "split",
+                name,
+                format!("{creator}{} 个分屏  ·  {online}", group.len()),
+                Op::ResumeGroup(group),
+            )
+            .extra(Op::Expand(key.clone()));
+            header.action = Some("恢复整组");
+            out.push(header);
+            if self.expanded_group.as_ref() == Some(&key) || !self.filter.is_empty() {
+                for mut child in children {
+                    child.nested = true;
+                    let m = child.member.as_ref().unwrap();
+                    child.name = format!(
+                        "{}  ·  {:.8}{}",
+                        m.layout.label(),
+                        m.token,
+                        if m.layout.focus {
+                            "  ·  上次焦点"
+                        } else {
+                            ""
+                        },
+                    );
+                    if !same_host {
+                        child.name.push_str("  ·  ");
+                        child.name.push_str(&m.name);
+                    }
+                    out.push(child);
+                }
+            }
+        }
+        out
     }
     fn recovery(&self, cx: &App) -> Vec<Item> {
         let mut items = Vec::new();
@@ -175,7 +290,7 @@ impl Desktop {
                 ));
             }
         }
-        items
+        self.group_items(items)
     }
     pub(super) fn menu_items(&self, cx: &App) -> Vec<Item> {
         use Op::*;

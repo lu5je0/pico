@@ -67,6 +67,7 @@ pub struct Frame {
     /// Glyph-leading viewport coordinates and shape (block = 0, beam = 1, underline = 2).
     pub cursor: Option<(u16, u16, u8)>,
     pub pending_wrap: bool,
+    pub(crate) extras: Arc<[ExtraCursor]>,
     pub images: Arc<[Placement]>,
 }
 
@@ -140,6 +141,15 @@ struct RenderCell {
     extra: *const u8,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExtraCursor {
+    pub cell: u32,
+    pub kind: u32,
+    pub ink: u32,
+    pub fill: u32,
+}
+
 #[derive(Default)]
 #[repr(C)]
 struct FrameInfo {
@@ -151,6 +161,8 @@ struct FrameInfo {
     pending_wrap: bool,
     dirty: [u64; 16],
     image_generation: u64,
+    extras: *const ExtraCursor,
+    extra_count: usize,
 }
 
 #[derive(Default)]
@@ -283,6 +295,8 @@ unsafe extern "C" {
 /// A terminal has one owner. Access it serially even if moved to a worker.
 pub struct Terminal {
     native: NonNull<c_void>,
+    pending_paint: [u64; 16],
+    from_below: [u64; 16],
     cells: Arc<[Cell]>,
     images: Arc<[Placement]>,
     image_generation: Option<u64>,
@@ -326,6 +340,8 @@ impl Terminal {
         let ptr = unsafe { paw_vt_new(cols, rows) };
         Self {
             native: NonNull::new(ptr).expect("unable to allocate libghostty terminal"),
+            pending_paint: [u64::MAX; 16],
+            from_below: [0; 16],
             cells: Arc::default(),
             images: Arc::default(),
             image_generation: None,
@@ -550,6 +566,24 @@ impl Terminal {
                 continue;
             }
             let start = y * cols;
+            // Process top to bottom: the next row still holds the last
+            // snapshot. Only borrow its paint cache if it has not changed
+            // between paints and will itself be redrawn this frame.
+            let below = y + 1;
+            let bit = 1 << (below % 64);
+            if below < usize::from(info.rows)
+                && info.dirty[below / 64] & bit != 0
+                && self.pending_paint[below / 64] & bit == 0
+                && row.iter().zip(&cells[start + cols..]).all(|(new, old)| {
+                    new.fg == old.fg
+                        && new.bg == old.bg
+                        && new.flags == old.flags
+                        && new.len <= 1
+                        && new.text[..usize::from(new.len)] == *old.text.as_bytes()
+                })
+            {
+                self.from_below[y / 64] |= 1 << (y % 64);
+            }
             for (dst, src) in cells[start..start + cols].iter_mut().zip(row) {
                 dst.fg = src.fg;
                 dst.bg = src.bg;
@@ -578,25 +612,40 @@ impl Terminal {
         }
     }
 
+    // Mouse hit testing and the IME can request snapshots between paints.
+    // Accumulate dirty bits until the renderer actually consumes them.
+    pub(super) fn take_dirty_rows(&mut self) -> ([u64; 16], [u64; 16]) {
+        (
+            std::mem::take(&mut self.pending_paint),
+            std::mem::take(&mut self.from_below),
+        )
+    }
+
     pub fn frame(&mut self) -> Frame {
         let mut info = FrameInfo::default();
         // SAFETY: The bridge initializes info even on failure. On success it
         // returns rows * cols initialized cells borrowed until the next mutation.
         let ptr = unsafe { paw_vt_frame(self.native.as_ptr(), &mut info) };
+        self.from_below.fill(0);
         let count = usize::from(info.cols) * usize::from(info.rows);
         if ptr.is_null() {
+            self.pending_paint.fill(u64::MAX);
             return Frame {
                 cols: info.cols,
                 rows: info.rows,
                 cells: vec![Cell::default(); count].into(),
                 cursor: None,
                 pending_wrap: false,
+                extras: Arc::default(),
                 images: Arc::default(),
             };
         }
         // SAFETY: update_cells finishes reading native data before any further
         // calls to the bridge. A frame contains only Rust-owned data.
         unsafe { self.update_cells(slice::from_raw_parts(ptr, count), &info) };
+        for (bits, dirty) in self.pending_paint.iter_mut().zip(info.dirty) {
+            *bits |= dirty;
+        }
         Frame {
             cols: info.cols,
             rows: info.rows,
@@ -604,6 +653,13 @@ impl Terminal {
             cursor: (info.x < info.cols && info.y < info.rows)
                 .then_some((info.x, info.y, info.shape)),
             pending_wrap: info.pending_wrap,
+            extras: if info.extra_count == 0 {
+                Arc::default()
+            } else {
+                // SAFETY: the native snapshot owns this many entries until the
+                // next VT call. Copy them before collecting image placements.
+                Arc::from(unsafe { slice::from_raw_parts(info.extras, info.extra_count) })
+            },
             images: self.placements(info.image_generation),
         }
     }
@@ -612,6 +668,78 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kitty_multi_cursor_queries_are_ordered_even_across_pty_boundaries() {
+        let input = b"abc\x1b[> q\x1b[>29;0 q\x1b[>2;2:2:4:3:5:9;2:9:1 q\x1b[>100 q\x1b[c";
+        let mut expected =
+            b"\x1b[>1;2;3;29;30;40;100;101 q\x1b[>100;29:2:1:4;2:2:2:4;2:2:3:5 q".to_vec();
+        expected.extend(Terminal::new(8, 4).write(b"\x1b[c"));
+        for cut in 0..=input.len() {
+            let mut vt = Terminal::new(8, 4);
+            let mut got = vt.write(&input[..cut]);
+            got.extend(vt.write(&input[cut..]));
+            assert_eq!(got, expected, "split at {cut}");
+            assert_eq!(vt.frame().cursor, Some((3, 0, 0)));
+            assert_eq!(vt.frame().extras.len(), 2);
+        }
+    }
+
+    #[test]
+    fn kitty_multi_cursor_shapes_colors_wide_and_hidden_main() {
+        let mut vt = Terminal::new(8, 4);
+        vt.write("中bcd".as_bytes());
+        vt.write(b"\x1b[?25l\x1b[5 q\x1b[>29;2:1:2 q\x1b[>1;2:1:3 q\x1b[>3;2:1:4 q");
+        vt.write(b"\x1b[>30;2:11:22:33 q\x1b[>40;5:1 q");
+        assert_eq!(
+            vt.write(b"\x1b[>101 q"),
+            b"\x1b[>101;30:2:11:22:33;40:5:1 q"
+        );
+        let f = vt.frame();
+        assert!(f.cursor.is_none());
+        assert_eq!(f.extras.len(), 3);
+        assert_eq!(f.extras[0].cell, 0);
+        assert_eq!(f.extras[0].kind, 5);
+        assert_eq!(f.extras[1].kind, 0);
+        assert_eq!(f.extras[2].kind, 2);
+        assert_eq!(f.extras[1].fill, 0xd73925);
+        assert_eq!(f.extras[1].ink, 0x0b1621);
+        vt.write(b"\x1b[>40;1 q\x1b[>30;2:256:0:0 q");
+        let reversed = vt.frame();
+        assert_eq!(reversed.extras[1].ink, f.cells[2].bg);
+        assert_eq!(reversed.extras[1].fill, f.cells[2].fg);
+        assert_eq!(f.cells, reversed.cells);
+        vt.write(b"\x1b[>40;0 q\x1b[>30;1 q\x1b[4 q");
+        assert_eq!(vt.frame().extras[0].kind, 6);
+        assert_eq!(vt.frame().extras[1].ink, f.cells[2].bg);
+    }
+
+    #[test]
+    fn kitty_multi_cursor_clipping_resize_scroll_and_clear() {
+        let mut vt = Terminal::new(6, 4);
+        vt.write(b"\x1b[?25l\x1b[>1;4:3:5:999:999:3:4 q");
+        assert_eq!(vt.frame().extras.len(), 4);
+        vt.write(b"\x1b[>0;2:3:5 q\x1b[4;1H\x1bD");
+        assert_eq!(vt.frame().extras.len(), 3);
+        assert!(vt.resize(5, 4, 8, 16));
+        assert_eq!(vt.frame().extras.len(), 1);
+        assert_eq!(vt.frame().extras[0].cell, 19);
+        for clear in [
+            b"\x1b[2J".as_slice(),
+            b"\x1b[3J",
+            b"\x1b[22J",
+            b"\x1b[>0;4 q",
+            b"\x1b[?1049h",
+            b"\x1b[?1049l",
+            b"\x1b[!p",
+            b"\x1bc",
+        ] {
+            vt.write(b"\x1b[>3;4 q");
+            assert!(!vt.frame().extras.is_empty());
+            vt.write(clear);
+            assert_eq!(vt.write(b"\x1b[>100 q"), b"\x1b[>100 q", "{clear:?}");
+        }
+    }
 
     #[test]
     fn palette_style_and_true_color() {
@@ -779,6 +907,40 @@ mod tests {
         vt.write(b"\x1b[?1049l");
         assert_eq!(vt.frame(), last);
         assert_eq!(other.frame().cells[0], Cell::default());
+    }
+
+    #[test]
+    fn dirty_rows_accumulate_until_painted() {
+        let mut vt = Terminal::new(12, 72);
+        vt.frame();
+        vt.take_dirty_rows();
+        vt.write(b"\x1b[3;1Ha");
+        vt.frame();
+        vt.write(b"\x1b[66;1Hb");
+        vt.frame();
+        let (dirty, _) = vt.take_dirty_rows();
+        assert_ne!(dirty[0] & 4, 0);
+        assert_ne!(dirty[1] & 2, 0);
+        assert_eq!(dirty[0] & 8, 0);
+        assert_eq!(vt.take_dirty_rows(), ([0; 16], [0; 16]));
+    }
+
+    #[test]
+    fn reuse_only_unchanged_scrolled_rows_from_last_paint() {
+        let mut vt = Terminal::new(10, 5);
+        vt.write(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        vt.frame();
+        vt.take_dirty_rows();
+        vt.write(b"\r\nsix\x1b[2;1H\x1b[31mthree");
+        vt.frame();
+        let (_, shifted) = vt.take_dirty_rows();
+        assert_ne!(shifted[0] & 4, 0);
+        assert_eq!(shifted[0] & 2, 0, "same text but different colors");
+        vt.write(b"\x1b[5;1H\r\nseven");
+        vt.frame();
+        vt.write(b"\r\neight");
+        vt.frame();
+        assert_eq!(vt.take_dirty_rows().1, [0; 16], "intermediate snapshot");
     }
 
     #[test]

@@ -45,11 +45,13 @@ abstract class Ui extends Activity {
                 Insets i=wi.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.ime()|WindowInsets.Type.displayCutout());
                 int gesture=wi.getInsets(WindowInsets.Type.mandatorySystemGestures()).bottom;
                 v.setPadding(i.left,i.top,i.right,Math.max(i.bottom,gesture));
+                imeVisibility(wi.isVisible(WindowInsets.Type.ime()));
                 return WindowInsets.CONSUMED;
             });
         }
         setContentView(root);
     }
+    void imeVisibility(boolean visible){}
     void statusArea(boolean terminal,boolean hidden){
         statusColor=terminal?TAB_BG:BG;
         root.invalidate();
@@ -148,6 +150,7 @@ abstract class Ui extends Activity {
                     path(c,3,4,3,9,8,9);path(c,12,7,12,12,15.5f,14);break;
                 case "jump": path(c,3,5,16,5);c.drawArc(12,5,20,12,-90,180,false,pen);
                     path(c,16,12,8,12);c.drawArc(4,12,12,19,90,180,false,pen);path(c,8,19,21,19);path(c,17,15,21,19,17,23);break;
+                case "split":c.drawRoundRect(2,4,22,20,3,3,pen);path(c,12,4,12,20);break;
                 case "server": for(int y:new int[]{3,14}){c.drawRoundRect(3,y,21,y+7,2,2,pen);c.drawPoint(7,y+3,pen);}break;
                 case "copy": c.drawRoundRect(8,8,21,21,2,2,pen);path(c,5,16,3,16,3,3,16,3,16,5);break;
                 case "inset": path(c,3,20,21,20);path(c,12,3,12,15);path(c,8,7,12,3,16,7);path(c,8,11,12,15,16,11);break;

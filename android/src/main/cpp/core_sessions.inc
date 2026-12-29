@@ -20,6 +20,21 @@ Java_io_pico_android_RelaySessions_parseListing(JNIEnv *env, jclass cls, jstring
     return result;
 }
 
+extern char *pico_sessions_plan(const char *json);
+JNIEXPORT jstring JNICALL
+Java_io_pico_android_RelaySessions_splitPlan(JNIEnv *env, jclass cls, jstring json) {
+    (void)cls;
+    if (!json || (*env)->GetStringLength(env, json) > 65536) return NULL;
+    const char *in = (*env)->GetStringUTFChars(env, json, NULL);
+    if (!in) return NULL;
+    char *rows = pico_sessions_plan(in);
+    (*env)->ReleaseStringUTFChars(env, json, in);
+    if (!rows) return NULL;
+    jstring result = (*env)->NewStringUTF(env, rows);
+    pico_sessions_free(rows);
+    return result;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_io_pico_android_RelaySessions_matchesTarget(JNIEnv *env, jclass cls, jstring row,
                                               jboolean via, jstring host, jstring user, jint port) {

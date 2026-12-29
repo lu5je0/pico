@@ -17,7 +17,7 @@ JUMP = ID + ' box.local 2222 dev'
 LIST = 'PICO_ORIGINS=1 ' + BIN + 'list --json'
 PREPARE = BIN + 'prepare-jump ' + JUMP
 OPEN = BIN + 'jump ' + JUMP
-VIEW = 'PAWSSH_VIEWPORT=1 '
+VIEW = 'PAWSSH_VIEWPORT=1 PICO_GROUP_RESIZE=1 '
 CREATE = VIEW + 'PICO_ORIGIN=' + "小米 ' $1".encode().hex() + ' '
 
 
@@ -122,7 +122,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as work:
         subprocess.run(['javac', '--release', '17', '-encoding', 'UTF-8', '-cp', cp, '-d', work,
                         'src/main/java/io/pico/android/Ssh.java', 'src/main/java/io/pico/android/RelaySessions.java',
-                        'src/main/java/io/pico/android/RelayViewport.java',
+                        'src/main/java/io/pico/android/RelayViewport.java', 'src/main/java/io/pico/android/PaneTree.java',
                         'src/main/java/io/pico/android/Reconnect.java',
                         'tests/RecoveryTest.java'], cwd=ROOT, check=True)
         asyncio.run(run(work, cp))

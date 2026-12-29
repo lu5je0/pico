@@ -13,6 +13,9 @@ final class RelayViewport {
     private final byte[] prefix=new byte[32]; // longest incomplete record is 27 bytes
     private final int[] info=new int[4]; // bytes consumed, columns, rows, owner
     private int used;
+    static native int groupSize(int flags,int width,int height);
+    private java.util.function.IntConsumer capabilities;
+    RelayViewport capabilities(java.util.function.IntConsumer consumer){capabilities=consumer;return this;}
 
     interface Resize { void apply(int columns,int rows,boolean owner); }
     private final Consumer<byte[]> output;
@@ -35,7 +38,8 @@ final class RelayViewport {
             if(n==RESIZE){
                 pos+=info[0];
                 used=0;
-                resize.apply(info[1],info[2],info[3]!=0);
+                if(capabilities!=null)capabilities.accept(info[3]);
+                resize.apply(info[1],info[2],(info[3]&1)!=0);
                 continue;
             }
             if(n<0||n==0&&used==0)throw new IllegalStateException("无法解析终端尺寸");

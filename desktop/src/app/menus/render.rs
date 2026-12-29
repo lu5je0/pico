@@ -245,7 +245,9 @@ impl Desktop {
             let color = if alert { 0xf1a28f } else { 0xe1e1dc };
             let detail = r.detail;
             let op = r.op;
-            let session = matches!(op, Op::Resume(..));
+            let group = matches!(op, Op::ResumeGroup(_));
+            let session = group || matches!(op, Op::Resume(..));
+            let nested = r.nested;
             let title = div().text_color(rgb(color)).child(r.name);
             let caption = div()
                 .truncate()
@@ -259,7 +261,7 @@ impl Desktop {
                     .flex_1()
                     .min_w_0()
                     .gap(px(3.))
-                    .child(title.w_full().whitespace_nowrap().overflow_hidden())
+                    .child(title.w_full().truncate())
                     .child(caption.w_full())
             } else {
                 div()
@@ -270,7 +272,14 @@ impl Desktop {
                     .child(title.flex_1().min_w_0().truncate())
                     .child(caption.max_w(px(size * 0.51)))
             };
+            let selected = idx == self.selected && self.editor.is_none() && !alert;
             let mut strip = div()
+                .when(session, |d| {
+                    d.rounded(px(6.))
+                        .pr(px(4.))
+                        .when(selected, |d| d.bg(rgb(0x393b3a)))
+                        .hover(|d| d.bg(rgb(0x464846)))
+                })
                 .flex()
                 .items_center()
                 .flex_shrink_0()
@@ -287,17 +296,44 @@ impl Desktop {
                         .rounded(px(6.))
                         .px(px(10.))
                         .cursor_pointer()
-                        .when(
-                            idx == self.selected && self.editor.is_none() && !alert,
-                            |d| d.bg(rgb(0x3c3e3d)),
-                        )
-                        .hover(|d| d.bg(rgb(0x4b4c4a)))
+                        .when(selected && !session, |d| d.bg(rgb(0x3c3e3d)))
+                        .when(!session, |d| d.hover(|d| d.bg(rgb(0x4b4c4a))))
+                        .when(session, |d| d.pr(px(4.)))
                         .on_click(cx.listener(move |s, _, w, cx| s.perform(op.clone(), w, cx)))
-                        .child(icon(r.icon, 15., if alert { color } else { 0xb8bcb8 }))
-                        .child(content),
+                        .when(nested, |d| d.pl(px(30.)))
+                        .child(icon(
+                            r.icon,
+                            if group { 20. } else { 15. },
+                            if alert {
+                                color
+                            } else if group {
+                                0xaacd9b
+                            } else {
+                                0xb8bcb8
+                            },
+                        ))
+                        .child(content)
+                        .when_some(r.action, |d, label| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(60.))
+                                    .text_center()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0xffd19e))
+                                    .child(label),
+                            )
+                        }),
                 );
             if let Some(extra) = r.extra {
-                let name = if matches!(extra, Op::Stop(..)) {
+                let stop = matches!(extra, Op::Stop(..));
+                let name = if let Op::Expand(key) = &extra {
+                    if self.expanded_group.as_ref() == Some(key) {
+                        "down"
+                    } else {
+                        "right"
+                    }
+                } else if stop {
                     "close"
                 } else {
                     "edit"
@@ -311,7 +347,7 @@ impl Desktop {
                         .justify_center()
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .hover(|d| d.bg(rgb(0x484946)))
+                        .hover(|d| d.bg(rgb(if stop { 0x70443d } else { 0x575a56 })))
                         .child(icon(name, 15., 0xbebfba))
                         .on_click(cx.listener(move |s, _, w, cx| s.perform(extra.clone(), w, cx))),
                 );

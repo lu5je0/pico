@@ -1,6 +1,5 @@
 package io.pico.android;
 
-import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
@@ -15,8 +14,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** Single-file trzsz v1 over an SSH shell. No local paths, tunnels or shell commands. */
-public final class Trzsz implements AutoCloseable {
+/** Single-file ZMODEM over an SSH shell. No local paths, tunnels or shell commands. */
+public final class Zmodem implements AutoCloseable {
     public interface Listener {
         void terminal(byte[] bytes);
         void send(byte[] bytes);
@@ -34,27 +33,25 @@ public final class Trzsz implements AutoCloseable {
         }
     }
 
-    private static final byte[] MARK = "::TRZSZ:TRANSFER:".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] MARK = new byte[]{'*','*',24,'B'};
     static { System.loadLibrary("picocore"); }
     private static native byte[] nativeMarker(byte[] line, int length);
-    private static native long nativeOpen(byte mode, boolean windows);
+    private static native long nativeOpen(byte mode);
     private static native void nativeClose(long handle);
     private static native int nativeStep(Session host, long handle, int operation,
             byte[] bytes, int offset, int count, long size) throws IOException;
-    private static final int START=0, SELECT=1, PART=2, LINE=3, SUCCESS=4, FAILED=5;
+    private static final int START=0, SELECT=1, PART=2, SUCCESS=4, FAILED=5;
     private static final ScheduledExecutorService TIMER = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t = new Thread(r, "trzsz-timeout"); t.setDaemon(true); return t;
+        Thread t = new Thread(r, "zmodem-timeout"); t.setDaemon(true); return t;
     });
     private final Listener listener;
     private final AtomicReference<Session> active = new AtomicReference<>();
-    private final byte[] probe = new byte[128];
-    private int pending, shown;
-    private String lastID;
+    private final byte[] probe = new byte[18];
+    private int pending;
     private volatile boolean closed;
     private volatile boolean owner = true;
-    private boolean discardRest;
 
-    public Trzsz(Listener listener) { this.listener = listener; }
+    public Zmodem(Listener listener) { this.listener = listener; }
     public boolean busy() { return owner && !closed && active.get() != null; }
 
     /** Called in wire order by the same reader as feed(). A passive viewer
@@ -62,8 +59,7 @@ public final class Trzsz implements AutoCloseable {
     public void setOwner(boolean value) {
         owner = value;
         if (value) return;
-        pending = shown = 0;
-        discardRest = false;
+        pending = 0;
         Session s = active.get();
         if (s != null) {
             s.revoked = true;
@@ -79,7 +75,15 @@ public final class Trzsz implements AutoCloseable {
 
     /** Called only by the SSH reader worker. Ordinary output bypasses the codec. */
     public void feed(byte[] bytes) {
+        if (bytes.length == 0) return;
         int pos = 0;
+        int shown = Math.min(2, pending);
+        if (pending != 0) {
+            byte[] joined = Arrays.copyOf(probe, pending + bytes.length);
+            System.arraycopy(bytes, 0, joined, pending, bytes.length);
+            bytes = joined;
+            pending = 0;
+        }
         while (!closed && pos < bytes.length) {
             Session s = active.get();
             if (!owner || s != null && s.finishing.get()) {
@@ -88,94 +92,51 @@ public final class Trzsz implements AutoCloseable {
                 terminal(bytes, pos);
                 return;
             }
-            if (discardRest) {
-                while (pos < bytes.length && bytes[pos++] != '\n') {}
-                if (pos > 0 && bytes[pos-1] == '\n') discardRest = false;
-                continue;
-            }
             if (s == null) {
-                pos = scan(bytes, pos);
+                pos = scan(bytes, pos, Math.max(pos, shown));
                 continue;
             }
-            // A Listener must not recursively dispatch into a borrowed Rust session.
             if (Thread.holdsLock(s)) throw new IllegalStateException("传输回调不可重入");
-            int start = pos;
-            while (pos < bytes.length && bytes[pos] != '\n') pos++;
-            boolean complete = pos < bytes.length;
-            int count = pos - start;
-            if (complete) pos++;
             try {
-                if (!s.advance(complete ? LINE : PART, bytes, start, count)) {
-                    terminal(bytes, start);
-                    return;
-                }
+                if(!s.advance(PART,bytes,pos,bytes.length-pos))terminal(bytes,pos);
             } catch (IOException | RuntimeException e) {
-                if (!complete) discardRest = true;
-                s.finish(false, e instanceof Problem ? e.getMessage() : "文件读写或协议校验失败", true);
+                s.finish(false,e instanceof Problem ? e.getMessage() : "文件读写或协议校验失败",true);
             }
+            return;
         }
     }
 
-    private int scan(byte[] b, int pos) {
-        // A normal shell emits many colons (compiler diagnostics, timestamps, IPv6).
-        // Keep a single terminal callback per read, including when a marker spans reads.
-        int start = pos;
-        if (pending == 0) {
-            int k = pos;
-            while (k < b.length - 1 && !(b[k] == ':' && b[k + 1] == ':')) k++;
-            if (k >= b.length - 1) {
-                if (b[k] == ':') { probe[0] = ':'; pending = shown = 1; }
-                listener.terminal(pos == 0 ? b : Arrays.copyOfRange(b, pos, b.length));
-                return b.length;
+    private int scan(byte[] bytes, int pos, int shown) {
+        for(int i=pos;i<bytes.length;i++){
+            if(bytes[i]!='*')continue;
+            int length=Math.min(probe.length,bytes.length-i),j=0;
+            for(;j<length;j++){
+                int b=bytes[i+j]&255;
+                if(j<MARK.length?b!=MARK[j]:Character.digit(b,16)<0)break;
             }
+            if(j!=length)continue;
+            System.arraycopy(bytes,i,probe,0,length);
+            if(length<probe.length){
+                pending=length;
+                // Echo ordinary stars immediately, keeping a copy for fragmented markers.
+                int end = i + Math.min(2, length);
+                if (end > shown) listener.terminal(Arrays.copyOfRange(bytes, shown, end));
+                return bytes.length;
+            }
+            byte[] trigger=nativeMarker(probe,length);
+            if(trigger==null)continue;
+            if (i > shown) listener.terminal(Arrays.copyOfRange(bytes, shown, i));
+            Session session=new Session(trigger[0]);
+            active.set(session);
+            if(closed)session.finish(false,"连接已关闭",false);
+            else try{session.start();}
+            catch(IOException | RuntimeException e){
+                session.finish(false,e instanceof Problem ? e.getMessage() : "选择文件失败",true);
+            }
+            return i+length;
         }
-        ByteArrayOutputStream visible = new ByteArrayOutputStream(b.length - pos + pending);
-        while (pos < b.length) {
-            if (pending == 0) {
-                while (pos < b.length && b[pos] != ':') pos++;
-                if (pos == b.length) break;
-                if (start < pos) visible.write(b,start,pos-start);
-            }
-            byte c = b[pos++];
-            probe[pending++] = c;
-            if (pending >= MARK.length && c == '\n') {
-                // Rust validates mode/version, the optional tunnel port, and
-                // the Windows newline convention. Never connect to that port.
-                byte[] trigger = nativeMarker(probe, pending - 1);
-                if (trigger != null) {
-                    if (visible.size() != 0) listener.terminal(visible.toByteArray());
-                    pending = shown = 0;
-                    String id = trigger.length == 2 ? null :
-                            new String(trigger, 2, trigger.length - 2, StandardCharsets.US_ASCII);
-                    if (id != null && id.equals(lastID)) return pos;
-                    lastID = id;
-                    Session s = new Session(trigger[0], trigger[1] != 0);
-                    active.set(s);
-                    if (closed) { s.finish(false, "连接已关闭", false); return pos; }
-                    try { s.start(); }
-                    catch (IOException | RuntimeException e) {
-                        s.finish(false, e instanceof Problem ? e.getMessage() : "选择文件失败", true);
-                    }
-                    return pos;
-                }
-            }
-            if ((pending <= MARK.length && c != MARK[pending-1]) ||
-                (pending > MARK.length && !(c == ':' || c == '.' || c == '\r' ||
-                    c >= '0' && c <= '9' || pending == MARK.length + 1 && "SRDF".indexOf(c) >= 0)) ||
-                    pending == probe.length) {
-                int keep = c == ':' ? (pending >= 2 && probe[pending-2] == ':' ? 2 : 1) : 0;
-                if (shown < pending - keep) visible.write(probe, shown, pending-keep-shown);
-                shown = Math.max(0, shown - (pending-keep));
-                pending = keep;
-                if (keep != 0) Arrays.fill(probe, 0, keep, (byte)':');
-            }
-            start = pos;
-        }
-        if (start < pos) visible.write(b,start,pos-start);
-        // A shell may stop after a colon (e.g. Password:). Do not delay its prompt.
-        if (pending == 1 && shown == 0) { visible.write(':'); shown = 1; }
-        if (visible.size() != 0) listener.terminal(visible.toByteArray());
-        return pos;
+        terminal(bytes, shown);
+        return bytes.length;
     }
 
     private static final class Problem extends IOException {
@@ -200,9 +161,9 @@ public final class Trzsz implements AutoCloseable {
         private ScheduledFuture<?> timer;
         private boolean finalReply;
 
-        Session(byte mode, boolean windows) {
+        Session(byte mode) {
             upload = mode == 'R';
-            handle = nativeOpen(mode, windows);
+            handle = nativeOpen(mode);
         }
 
         boolean live() { return !closed && owner && !revoked && !finishing.get() && active.get() == this; }
@@ -218,7 +179,7 @@ public final class Trzsz implements AutoCloseable {
             advance(START, null, 0, 0);
         }
 
-        // Called synchronously by core_trzsz.inc. File dialogs are deferred
+        // Called synchronously by core_zmodem.inc. File dialogs are deferred
         // until after nativeStep releases the protocol and the Java monitor.
         @SuppressWarnings("unused")
         private int onEvent(int kind, byte[] data, long done, long total) throws IOException {
@@ -255,9 +216,6 @@ public final class Trzsz implements AutoCloseable {
                 last = System.nanoTime();
             }
             if (result < 0) {
-                // Only a rejected partial packet needs draining. A cancellation
-                // may instead be followed immediately by an unterminated prompt.
-                if (action == PART) discardRest = true;
                 finish(false, error == null ? "文件传输协议不匹配" : error, result != -2);
             } else if (result == 1) {
                 finish(true, (upload ? "已上传 " : "已接收 ") + name, true);

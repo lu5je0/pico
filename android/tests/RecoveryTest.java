@@ -1,6 +1,7 @@
 package io.pico.android;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.nio.charset.StandardCharsets;
@@ -100,6 +101,31 @@ public final class RecoveryTest implements Ssh.Listener {
                 .put("user",box.user).put("port",box.port).put("clients",0)
                 .put("rows",38).put("cols",125).put("last_activity",100);
         require(jump.matches(gate,new RelaySessions.Entry(updated)));
+        String group="d".repeat(32);
+        String layoutList="{\"version\":1,\"sessions\":["+updated+","+
+            new JSONObject(updated.toString()).put("id","b".repeat(32))+"]}\nPICO-LAYOUTS-1\n"+
+            ID+" "+group+" 1R550U340\n"+"b".repeat(32)+" "+group+" 0R550D340\n";
+        RelaySessions grouped=RelaySessions.groups((cmd,stdin)->{
+            require(cmd.equals(Ssh.GROUP_LIST)&&stdin.length==0);
+            return layoutList;
+        });
+        RelaySessions.Entry top=grouped.find(ID),bottom=grouped.find("b".repeat(32));
+        require(top.group.equals(group)&&bottom.group.equals(group)&&top.focus&&!bottom.focus);
+        require(top.position().equals("右上")&&bottom.position().equals("右下"));
+        JSONArray rows=new JSONArray();
+        for(RelaySessions.Entry r:new RelaySessions.Entry[]{bottom,top,top})
+            rows.put(new JSONArray().put("host").put(r.id).put(r.group).put(r.path).put(r.focus).put(r==bottom));
+        JSONObject bucket=new JSONArray(RelaySessions.splitPlan(new JSONObject().put("groups",rows).toString())).getJSONObject(0);
+        require(bucket.getJSONArray("members").toString().equals("[1,0]")&&bucket.getInt("focus")==0);
+        PaneTree<String> tree=PaneTree.restore(Arrays.asList("a","b","c"),new JSONArray().put("L370").put("R370U640").put("R370D640"));
+        require(tree.root.getJSONObject("Split").getBoolean("vertical"));
+        require(tree.paths.getString(2).equals("R370D640"));
+        tree=tree.resize(new JSONArray(),0.45).split("b","d",false);
+        require(tree.paths.getString(2).equals("R450U640D500"));
+        require(tree.remove("d").paths.getString(1).equals("R450U640"));
+        require(RelayViewport.groupSize(4,320,640)==0x81408280);
+        require(RelayViewport.groupSize(5,320,640)==0&&RelayViewport.groupSize(0,320,640)==0);
+        require(top.matches(target,gate)&&jump.matches(gate,top));
         for(Object[] field:new Object[][]{{"pid",box.pid+1},{"id","a".repeat(31)+"b"},
                 {"host","localhost"},{"user","other"},{"port",22}}){
             JSONObject changed=new JSONObject(updated.toString()).put((String)field[0],field[1]);

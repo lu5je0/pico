@@ -1,7 +1,7 @@
 //! Desktop adapter for the shared protocol. Only a matching dialog supplies
 //! a path. A completed download is published atomically, after verification.
 use super::{Event, Transfer};
-use pico_core::trzsz::{BAD, Host, IO, Protocol, Result, filename};
+use pico_core::zmodem::{BAD, Host, IO, Protocol, Result, filename};
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
@@ -33,11 +33,11 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub fn new(mode: u8, windows: bool) -> Self {
+    pub fn new(mode: u8) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            protocol: Protocol::new(mode, windows),
+            protocol: Protocol::new(mode),
             files: Files::default(),
             last: Instant::now(),
         }
@@ -47,9 +47,6 @@ impl Session {
     }
     pub fn expired(&self) -> bool {
         self.last.elapsed() >= Duration::from_secs(if self.picking() { 300 } else { 60 })
-    }
-    pub fn partial(&self) -> bool {
-        self.protocol.partial()
     }
     fn drive<T>(
         &mut self,
@@ -104,8 +101,8 @@ impl Session {
         };
         self.drive(w, |p, host| p.selected(base, size, host))
     }
-    pub fn push(&mut self, part: &[u8], complete: bool, w: &mut Wire) -> Result<bool> {
-        self.drive(w, |p, host| p.push(part, complete, host))
+    pub fn push(&mut self, part: &[u8], w: &mut Wire) -> Result<bool> {
+        self.drive(w, |p, host| p.push(part, host))
     }
     pub fn finish(mut self, problem: Option<&str>, reply: bool, w: &mut Wire) {
         let success = problem.is_none();

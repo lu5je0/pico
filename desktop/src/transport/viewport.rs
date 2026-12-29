@@ -45,10 +45,16 @@ impl Decoder {
                     cols,
                     rows,
                     owner,
+                    grouped,
                 } => {
                     self.pending.clear();
                     bytes = &bytes[consumed..];
-                    emit(Event::Viewport { cols, rows, owner })?;
+                    emit(Event::Viewport {
+                        cols,
+                        rows,
+                        owner,
+                        grouped,
+                    })?;
                 }
             }
         }
@@ -67,9 +73,9 @@ mod tests {
         let mut capture = |event| {
             match event {
                 Event::Data(bytes) => data.extend(bytes),
-                Event::Viewport { cols, rows, owner } => {
-                    events.push((data.len(), cols, rows, owner))
-                }
+                Event::Viewport {
+                    cols, rows, owner, ..
+                } => events.push((data.len(), cols, rows, owner)),
                 _ => panic!("unexpected event"),
             }
             Ok(())

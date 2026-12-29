@@ -28,6 +28,9 @@ fn argb(color: Hsla) -> u32 {
 }
 
 impl EmbeddedScene {
+    /// xywh, atlas address, foreground and terminal paper (0 for native tiles).
+    pub const INSTANCE_WORDS: usize = 7;
+
     /// Start a new frame, with bounds expressed as x, y, width, height.
     pub fn begin(&mut self, bounds: [f32; 4]) {
         self.scene.clear();
@@ -53,10 +56,10 @@ impl EmbeddedScene {
 
     /// Place a rasterized glyph. The low and high halves of tile are the
     /// physical x and y offsets in the host's glyph atlas.
-    pub fn glyph(&mut self, bounds: [f32; 4], tile: u32, color: u32) {
+    pub fn glyph(&mut self, bounds: [f32; 4], tile: u32, color: u32, text_background: u32) {
         self.scene.insert_glyph(MonochromeSprite {
             order: 0,
-            pad: 0,
+            text_background,
             bounds: rect(bounds),
             content_mask: self.clip.clone(),
             color: rgb(color).into(),
@@ -82,21 +85,22 @@ impl EmbeddedScene {
         });
     }
 
-    /// Stream the ordered batches as six words per instance. A solid quad
+    /// Stream the ordered batches as seven words per instance. A solid quad
     /// uses the reserved atlas address u32::MAX.
     pub fn finish(&mut self, output: &mut [u32]) -> usize {
         self.scene.pop_layer();
         self.scene.finish();
         let mut count = 0;
-        let mut emit = |b: Bounds<ScaledPixels>, tile: u32, color: Hsla| {
-            let i = count * 6;
-            output[i..i + 6].copy_from_slice(&[
+        let mut emit = |b: Bounds<ScaledPixels>, tile: u32, color: Hsla, paper: u32| {
+            let i = count * Self::INSTANCE_WORDS;
+            output[i..i + Self::INSTANCE_WORDS].copy_from_slice(&[
                 b.origin.x.0.to_bits(),
                 b.origin.y.0.to_bits(),
                 b.size.width.0.to_bits(),
                 b.size.height.0.to_bits(),
                 tile,
                 argb(color),
+                paper,
             ]);
             count += 1;
         };
@@ -104,12 +108,12 @@ impl EmbeddedScene {
             match batch {
                 PrimitiveBatch::Quads(quads) => {
                     for q in quads {
-                        emit(q.bounds, u32::MAX, q.background.solid);
+                        emit(q.bounds, u32::MAX, q.background.solid, 0);
                     }
                 }
                 PrimitiveBatch::MonochromeSprites { sprites, .. } => {
                     for s in sprites {
-                        emit(s.bounds, s.tile.tile_id.0, s.color);
+                        emit(s.bounds, s.tile.tile_id.0, s.color, s.text_background);
                     }
                 }
                 _ => unreachable!("unsupported embedded primitive"),

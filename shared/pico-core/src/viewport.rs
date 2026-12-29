@@ -17,6 +17,7 @@ pub enum Step {
         cols: u16,
         rows: u16,
         owner: bool,
+        grouped: bool,
     },
 }
 
@@ -53,12 +54,13 @@ fn candidate(input: &[u8], limit: u16) -> Option<Step> {
         rest = &rest[1..];
     }
     match rest {
-        [] | [b'0' | b'1'] => Some(Step::Pending),
-        [owner @ (b'0' | b'1'), 7, ..] => Some(Step::Resize {
+        [] | [b'0' | b'1' | b'4' | b'5'] => Some(Step::Pending),
+        [owner @ (b'0' | b'1' | b'4' | b'5'), 7, ..] => Some(Step::Resize {
             consumed: input.len() - rest.len() + 2,
             cols: values[0],
             rows: values[1],
-            owner: *owner == b'1',
+            owner: owner & 1 != 0,
+            grouped: owner & 4 != 0,
         }),
         _ => None,
     }
@@ -84,12 +86,14 @@ pub fn next(pending: &[u8], input: &[u8], row_limit: u16) -> Step {
                 cols,
                 rows,
                 owner,
+                grouped,
             }) if consumed > pending.len() => {
                 return Step::Resize {
                     consumed: consumed - pending.len(),
                     cols,
                     rows,
                     owner,
+                    grouped,
                 };
             }
             // A failed continuation is data. Retry the *same* input, which
@@ -114,9 +118,42 @@ pub fn next(pending: &[u8], input: &[u8], row_limit: u16) -> Step {
     Step::Data(input.len())
 }
 
+/// Claim a preview peer on real input in a sibling. The peer's own dimensions
+/// travel in a tagged SSH window-change, never on the terminal input stream.
+pub fn group_size(grouped: bool, preview: bool, w: u16, h: u16) -> Option<(u16, u16)> {
+    (grouped && preview && w < 32768 && h < 32768).then_some((w | 0x8000, h | 0x8000))
+}
+
+#[test]
+fn group_takeover_is_negotiated() {
+    assert_eq!(group_size(true, true, 300, 700), Some((33068, 33468)));
+    assert_eq!(group_size(false, true, 300, 700), None);
+    assert_eq!(group_size(true, false, 300, 700), None);
+    let tag = b"\x1b]777;PawSSH;size;90;29;4\x07";
+    for i in 0..tag.len() {
+        assert!(matches!(
+            next(&tag[..i], &tag[i..], 512),
+            Step::Resize {
+                grouped: true,
+                owner: false,
+                ..
+            }
+        ));
+    }
+}
+
 #[cfg(feature = "ffi")]
 mod ffi {
     use super::*;
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn pico_group_size(flags: i32, width: i32, height: i32) -> u32 {
+        let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
+            return 0;
+        };
+        group_size(flags & 4 != 0, flags & 1 == 0, w, h)
+            .map_or(0, |(w, h)| (u32::from(w) << 16) | u32::from(h))
+    }
 
     #[unsafe(no_mangle)]
     pub extern "C" fn pico_viewport_fit(width: i32, height: i32, vw: i32, vh: i32) -> f32 {
@@ -158,12 +195,13 @@ mod ffi {
                 cols,
                 rows,
                 owner,
+                grouped,
             } => {
                 let record = [
                     consumed as i32,
                     i32::from(cols),
                     i32::from(rows),
-                    i32::from(owner),
+                    i32::from(owner) | (i32::from(grouped) << 2),
                 ];
                 // SAFETY: the caller supplies four writable i32 slots.
                 unsafe { result.copy_from_nonoverlapping(record.as_ptr(), 4) };
@@ -193,6 +231,7 @@ mod tests {
                     cols: 512,
                     rows: 256,
                     owner: false,
+                    grouped: false,
                 }
             );
         }
@@ -209,6 +248,7 @@ mod tests {
                 cols: 2,
                 rows: 257,
                 owner: true,
+                grouped: false,
             }
         );
         assert_eq!(next(b"\x1b]", tag, MAX_ROWS), Step::Data(0));

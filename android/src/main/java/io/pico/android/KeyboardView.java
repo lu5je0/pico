@@ -19,6 +19,7 @@ public final class KeyboardView extends FrameLayout {
     public interface Listener {
         void key(String name, boolean ctrl, boolean alt, boolean shift);
         void ime(boolean enable);
+        void systemIme();
         void choose(int index, String word);
     }
 
@@ -420,7 +421,11 @@ public final class KeyboardView extends FrameLayout {
                 cancelPresses();
                 return;
             }
-            if (key.mod != 0) {
+            if (key.name.equals("Language")) {
+                sent = true;
+                cancelPresses();
+                listener.systemIme();
+            } else if (key.mod != 0) {
                 used = true;
                 once &= ~key.mod;
                 locked ^= key.mod;
@@ -514,7 +519,8 @@ public final class KeyboardView extends FrameLayout {
                         }
                     }
                     once = 0;
-                    if (p.repeat) postDelayed(p, REPEAT_DELAY_MS);
+                    if (key.name.equals("Language")) postDelayed(p, android.view.ViewConfiguration.getLongPressTimeout());
+                    else if (p.repeat) postDelayed(p, REPEAT_DELAY_MS);
                     // Swipe-capable keys wait for release or the first repeat.
                     if (key.repeat && p.alt.isEmpty()) p.send();
                 }
@@ -586,7 +592,7 @@ public final class KeyboardView extends FrameLayout {
         return true;
     }
 
-    private void cancelPresses() {
+    void cancelPresses() {
         for (int i = 0; i < fingers.size(); i++) fingers.valueAt(i).stop();
         fingers.clear();
         once = locked = 0;
