@@ -6,6 +6,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 enum { BOLD=1, ITALIC=2, UNDERLINE=4, STRIKE=8, SPACER=16, WIDE=32, WRAP=64, MAX_REPLY=1024*1024 };
 enum { MAX_IMAGE_BYTES=24*1024*1024, MAX_IMAGE_SIDE=8192, MAX_PLACEMENTS=2048 };
@@ -482,6 +485,49 @@ bool paw_vt_next_image(PawVt *v, ImageInfo *i) {
     return false;
 }
 
+// Convert only visible pixels. Each row has its own tail because the source
+// stride may include transparent pixels on either side of the crop.
+static bool copy_bgra_crop(const uint8_t *pixels, uint32_t width, size_t channels,
+                           const ImageInfo *i, uint8_t *restrict dst) {
+    uint8_t alpha = 255;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    uint8x16_t alphas = vdupq_n_u8(255);
+#endif
+    for (uint32_t row = 0; row < i->sh; row++) {
+        const uint8_t *src = pixels + ((size_t)(i->sy + row) * width + i->sx) * channels;
+        uint32_t x = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        for (; x + 16 <= i->sw; x += 16, dst += 64, src += 16 * channels) {
+            uint8x16x4_t bgra;
+            if (channels == 4) {
+                uint8x16x4_t rgba = vld4q_u8(src);
+                bgra = (uint8x16x4_t){{rgba.val[2], rgba.val[1], rgba.val[0], rgba.val[3]}};
+                alphas = vandq_u8(alphas, rgba.val[3]);
+            } else {
+                uint8x16x3_t rgb = vld3q_u8(src);
+                bgra = (uint8x16x4_t){{rgb.val[2], rgb.val[1], rgb.val[0], vdupq_n_u8(255)}};
+            }
+            vst4q_u8(dst, bgra);
+        }
+#endif
+        // Constant strides also let compilers vectorize non-NEON targets.
+        if (channels == 4) {
+            for (; x < i->sw; x++, dst += 4, src += 4) {
+                dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = src[3];
+                alpha &= src[3];
+            }
+        } else {
+            for (; x < i->sw; x++, dst += 4, src += 3) {
+                dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = 255;
+            }
+        }
+    }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    alpha &= vminvq_u8(alphas);
+#endif
+    return alpha == 255;
+}
+
 // Called only on a texture cache miss. Validate the entire transfer before
 // writing. On success dst[0..len] is fully initialized in GPUI's BGRA order.
 bool paw_vt_copy_bgra(PawVt *v, const ImageInfo *i, uint8_t *restrict dst,
@@ -503,21 +549,7 @@ bool paw_vt_copy_bgra(PawVt *v, const ImageInfo *i, uint8_t *restrict dst,
     size_t channels = format == GHOSTTY_KITTY_IMAGE_FORMAT_RGBA ? 4 :
                       format == GHOSTTY_KITTY_IMAGE_FORMAT_RGB ? 3 : 0;
     if (!channels || !data.ptr || (size_t)width * height * channels != data.len) return false;
-    uint8_t alpha = 255;
-    for (uint32_t row = 0; row < i->sh; row++) {
-        const uint8_t *src = data.ptr + ((size_t)(i->sy + row) * width + i->sx) * channels;
-        if (channels == 4) {
-            for (uint32_t x = 0; x < i->sw; x++, dst += 4, src += 4) {
-                dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = src[3];
-                alpha &= src[3];
-            }
-        } else {
-            for (uint32_t x = 0; x < i->sw; x++, dst += 4, src += 3) {
-                dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = 255;
-            }
-        }
-    }
-    *opaque = alpha == 255;
+    *opaque = copy_bgra_crop(data.ptr, width, channels, i, dst);
     return true;
 }
 
