@@ -49,6 +49,7 @@ use platform::{Owner, mapped, pin};
 
 struct Grant {
     owner: Owner,
+    session: u32,
     slots: [Option<File>; SLOTS],
 }
 
@@ -57,10 +58,15 @@ fn decimal(s: &str) -> Option<u32> {
     (n > 0 && s.as_bytes()[0] != b'0' && s.as_bytes()[0].is_ascii_digit()).then_some(n)
 }
 
+fn counter(s: &str) -> Option<u32> {
+    if s == "0" { Some(0) } else { decimal(s) }
+}
+
 // Only accept the exact media, IDs and flags emitted by this version.
 // A probe never causes any file content to be read.
 struct Request {
     daemon: i32,
+    session: u32,
     slot: usize,
     size: Option<(u32, u32)>,
     path: PathBuf,
@@ -82,14 +88,16 @@ fn parse(apc: &[u8], tmp: &Path) -> Option<Request> {
     };
     let path = String::from_utf8(STANDARD.decode(encoded).ok()?).ok()?;
     let name = Path::new(&path).file_name()?.to_str()?;
+    // One daemon can serve many terminals. Each has its own ring, and
+    // resizing that terminal advances only the generation within its ring.
     let (pid, ring) = name
         .strip_prefix("terminal-browser-")?
         .strip_suffix(".rgba")?
-        .split_once("-0-")?;
-    // A resized viewport creates another numbered ring for the same daemon.
-    // Probes always refer to the initial generation's reserved slot.
+        .split_once('-')?;
+    let (session, ring) = ring.split_once('-')?;
+    let session = counter(session)?;
     let (generation, slot) = ring.split_once('-')?;
-    if generation != "0" && (size.is_none() || decimal(generation).is_none()) {
+    if counter(generation)? != 0 && size.is_none() {
         return None;
     }
     let daemon = i32::try_from(decimal(pid)?).ok()?;
@@ -106,6 +114,7 @@ fn parse(apc: &[u8], tmp: &Path) -> Option<Request> {
     }
     Some(Request {
         daemon,
+        session,
         slot,
         size,
         path: path.into(),
@@ -129,13 +138,17 @@ impl Grant {
         }
         Some(Self {
             owner,
+            session: req.session,
             slots: Default::default(),
         })
     }
 
     fn frame(&mut self, master: &File, req: &Request) -> Option<BrowserFrame> {
         let (width, height) = req.size?;
-        if req.daemon != self.owner.daemon || !self.owner.live(master) {
+        if req.daemon != self.owner.daemon
+            || req.session != self.session
+            || !self.owner.live(master)
+        {
             return None;
         }
         let (file, meta) = pin(&req.path)?;
@@ -283,6 +296,34 @@ mod tests {
     const IMAGE: &[u8] = b"\x1b_Ga=T,f=32,s=1110,v=836,t=f,i=1,p=1,C=1,q=2;";
 
     #[test]
+    fn one_daemon_can_probe_and_resize_independent_terminal_sessions() {
+        let tmp = Path::new("/tmp");
+        for session in [0, 1, 2, 53] {
+            let request = |prefix: &[u8], generation, slot| {
+                let path = tmp.join(format!(
+                    "terminal-browser-1234-{session}-{generation}-{slot}.rgba"
+                ));
+                parse(&packet(prefix, &path), tmp)
+            };
+            let probe = request(PROBE, 0, 8).unwrap();
+            assert_eq!(
+                (probe.daemon, probe.session, probe.slot),
+                (1234, session, 8)
+            );
+            assert!(request(PROBE, 1, 8).is_none());
+            for generation in [0, 1, 23] {
+                for slot in 0..SLOTS {
+                    let image = request(IMAGE, generation, slot).unwrap();
+                    assert_eq!(
+                        (image.daemon, image.session, image.slot),
+                        (1234, session, slot)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_the_expected_ring_names_and_exact_headers_are_candidates() {
         let tmp = Path::new("/tmp");
         let probe = tmp.join("terminal-browser-1234-0-0-8.rgba");
@@ -300,6 +341,10 @@ mod tests {
             "/tmp/../terminal-browser-1234-0-0-7.rgba",
             "/tmp//terminal-browser-1234-0-0-7.rgba",
             "/tmp/terminal-browser-01234-0-0-7.rgba",
+            "/tmp/terminal-browser-1234-01-0-7.rgba",
+            "/tmp/terminal-browser-1234-+1-0-7.rgba",
+            "/tmp/terminal-browser-1234--0-7.rgba",
+            "/tmp/terminal-browser-1234-4294967296-0-7.rgba",
             "/tmp/terminal-browser-1234-0-0-7.rgba\0",
             "/tmp/terminal-browser-1234-0-0-9.rgba",
             "/tmp/terminal-browser-1234-0-0-7.rgba.extra",
