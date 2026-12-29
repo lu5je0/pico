@@ -51,11 +51,10 @@ static void reply(int p,char code) {
         return;
     }
     /* A single byte on a fresh socket always precedes the queued viewport.
-     * Linux terminal-browser uses the master for foreground PTY checks.
+     * Local terminal-browser uses the master for foreground PTY checks.
      * Plain read(2) clients automatically discard the ancillary descriptor. */
     struct iovec iov={.iov_base=&code,.iov_len=1};
     struct msghdr msg={.msg_iov=&iov,.msg_iovlen=1};
-#ifdef __linux__
     union { struct cmsghdr align; unsigned char data[CMSG_SPACE(sizeof(int))]; } control={0};
     msg.msg_control=control.data;
     msg.msg_controllen=sizeof(control.data);
@@ -64,6 +63,5 @@ static void reply(int p,char code) {
     hdr->cmsg_type=SCM_RIGHTS;
     hdr->cmsg_len=CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(hdr),&sessions[c->slot].fd,sizeof(int));
-#endif
     if (sendmsg(c->fd,&msg,0)!=1) detach(p);
 }

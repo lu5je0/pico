@@ -263,7 +263,6 @@ unsafe extern "C" fn paw_decode_png(
 
 unsafe extern "C" {
     fn paw_vt_setup() -> bool;
-    #[cfg(target_os = "linux")]
     fn paw_vt_browser_frame(v: *mut c_void, fd: i32, width: u32, height: u32) -> bool;
     fn paw_vt_new(cols: u16, rows: u16) -> *mut c_void;
     fn paw_vt_free(v: *mut c_void);
@@ -323,7 +322,6 @@ fn dimensions(cols: u16, rows: u16) -> (u16, u16) {
 }
 
 impl Terminal {
-    #[cfg(target_os = "linux")]
     pub fn browser_frame(&mut self, image: &crate::transport::BrowserFrame) -> bool {
         let (fd, width, height) = image.parts();
         // The verified file stays pinned for the duration of the synchronous import.
@@ -1009,6 +1007,31 @@ mod tests {
         assert!(response.len() <= 1024 * 1024);
         assert!(response.ends_with(b"\x1b[2;3R"));
         assert_eq!(vt.write(b"\x1b[6n"), b"\x1b[2;3R");
+    }
+
+    #[test]
+    fn pinned_browser_import_replaces_pixels_and_keeps_file_access_scoped() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::{io::Write, os::fd::AsRawFd};
+        let mut vt = Terminal::new(20, 5);
+        vt.resize(20, 5, 10, 18);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&[4, 8, 15, 255]).unwrap();
+        std::io::Seek::rewind(file.as_file_mut()).unwrap();
+        let encoded = STANDARD.encode(file.path().as_os_str().as_encoded_bytes());
+        // SAFETY: a private regular file lives throughout each import.
+        let import = |vt: &mut Terminal, w| unsafe {
+            paw_vt_browser_frame(vt.native.as_ptr(), file.as_raw_fd(), w, 1)
+        };
+        assert!(!import(&mut vt, 2));
+        assert!(import(&mut vt, 1));
+        let frame = vt.frame();
+        assert_eq!(
+            frame.images[0].texture.as_bytes(0).unwrap(),
+            [15, 8, 4, 255]
+        );
+        vt.write(format!("\x1b_Ga=T,f=32,s=1,v=1,t=f,i=2;{encoded}\x1b\\").as_bytes());
+        assert!(vt.frame().images.iter().all(|im| im.id == 1));
     }
 
     #[test]

@@ -553,6 +553,6 @@ bool paw_vt_copy_bgra(PawVt *v, const ImageInfo *i, uint8_t *restrict dst,
     return true;
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include "browser.inc"
 #endif

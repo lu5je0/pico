@@ -556,12 +556,11 @@ impl Worker {
         mut process: Option<&mut Process>,
         socket: Option<&Path>,
         scope: Scope,
-        _browser_pty: Option<&File>,
+        browser_pty: Option<&File>,
     ) -> Result<Option<ExitStatus>> {
         let persistent_local = process.is_none();
         let mut frames = VecDeque::new();
         let mut decoder = super::viewport::Decoder::default();
-        #[cfg(target_os = "linux")]
         let mut browser = super::browser::Browser::default();
         let mut filter = Filter::new(scope);
         let mut deferred = VecDeque::new();
@@ -610,10 +609,7 @@ impl Worker {
                     revents: 0,
                 },
             ];
-            #[cfg(target_os = "linux")]
             let browser_pending = browser.pending();
-            #[cfg(target_os = "macos")]
-            let browser_pending = false;
             let timeout = if paused {
                 8 // Safety net for non-UI consumers which don't signal output_drained.
             } else if browser_pending || decoder.lone_escape() {
@@ -631,7 +627,6 @@ impl Worker {
                 }
                 return Err(e.into());
             }
-            #[cfg(target_os = "linux")]
             if ready == 0 && browser_pending {
                 browser.flush(|event| {
                     filter.event(event, &mut pending);
@@ -697,7 +692,6 @@ impl Worker {
                 match read_ready(io_fd, &mut buf) {
                     Ok(0) => {}
                     Ok(n) => {
-                        #[cfg(target_os = "linux")]
                         if scope == Scope::Local {
                             browser.feed(io_fd, &buf[..n], |event| {
                                 filter.event(event, &mut pending);
@@ -707,8 +701,7 @@ impl Worker {
                         }
                         if scope == Scope::Viewport {
                             decoder.feed(&buf[..n], |event| {
-                                #[cfg(target_os = "linux")]
-                                if let (Some(master), Event::Data(bytes)) = (_browser_pty, &event) {
+                                if let (Some(master), Event::Data(bytes)) = (browser_pty, &event) {
                                     return browser.feed(master, bytes, |frame| {
                                         filter.event(frame, &mut pending);
                                         Ok(())
@@ -750,7 +743,6 @@ impl Worker {
                         filter.event(event, &mut pending);
                         Ok(())
                     })?;
-                    #[cfg(target_os = "linux")]
                     browser.flush(|event| {
                         filter.event(event, &mut pending);
                         Ok(())

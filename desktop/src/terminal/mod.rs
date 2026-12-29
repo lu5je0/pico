@@ -262,7 +262,6 @@ impl Pane {
                                     }
                                     painted = true;
                                 }
-                                #[cfg(target_os = "linux")]
                                 Event::Browser(image) => {
                                     painted |= p.is_local() && p.vt.browser_frame(&image);
                                 }

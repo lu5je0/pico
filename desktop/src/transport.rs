@@ -60,7 +60,6 @@ pub enum Target {
 #[derive(Debug)]
 pub enum Event {
     Data(Vec<u8>),
-    #[cfg(target_os = "linux")]
     Browser(BrowserFrame),
     Transfer(Transfer),
     Viewport {
@@ -98,11 +97,9 @@ pub enum Transfer {
     },
 }
 
-#[cfg(target_os = "linux")]
 mod browser;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod transfer;
-#[cfg(target_os = "linux")]
 pub use browser::BrowserFrame;
 
 pub fn session_id() -> String {

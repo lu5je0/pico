@@ -11,6 +11,10 @@ fn main() {
     );
 
     if os == "macos" {
+        println!("cargo:rerun-if-changed=native/browser_macos.c");
+        cc::Build::new()
+            .file("native/browser_macos.c")
+            .compile("pico_browser");
         println!("cargo:rerun-if-changed=native/window.m");
         cc::Build::new()
             .file("native/window.m")

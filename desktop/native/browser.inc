@@ -23,7 +23,11 @@ bool paw_vt_browser_frame(PawVt *v, int fd, uint32_t width, uint32_t height) {
         st.st_uid != geteuid() || st.st_size != (int64_t)width * height * 4) return false;
 
     char path[32], apc[160];
+#ifdef __APPLE__
+    int n = snprintf(path, sizeof(path), "/dev/fd/%d", fd);
+#else
     int n = snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+#endif
     int used = snprintf(apc, sizeof(apc),
         "\033_Ga=T,f=32,s=%u,v=%u,S=%u,t=f,i=1,p=1,C=1,q=2;",
         width, height, width * height * 4);

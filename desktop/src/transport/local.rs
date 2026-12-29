@@ -327,15 +327,6 @@ pub(super) fn attach(
     Ok(Attachment { socket, tty })
 }
 
-#[cfg(target_os = "macos")]
-fn ack(socket: &mut UnixStream) -> Result<Option<File>> {
-    let mut status = [0];
-    socket.read_exact(&mut status)?;
-    accepted(status[0])?;
-    Ok(None)
-}
-
-#[cfg(target_os = "linux")]
 fn ack(socket: &mut UnixStream) -> Result<Option<File>> {
     // A terminal-browser file probe still has to prove ownership against
     // the actual PTY. The duplicate is never used to read or inject data.
@@ -350,8 +341,12 @@ fn ack(socket: &mut UnixStream) -> Result<Option<File>> {
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = ancillary.as_mut_ptr().cast();
-    msg.msg_controllen = size_of_val(&ancillary);
-    let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    msg.msg_controllen = size_of_val(&ancillary) as _;
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let flags = 0;
+    let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, flags) };
     if n < 0 {
         return Err(io::Error::last_os_error().into());
     }
@@ -363,8 +358,8 @@ fn ack(socket: &mut UnixStream) -> Result<Option<File>> {
         let mut c = libc::CMSG_FIRSTHDR(&msg);
         while !c.is_null() {
             if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let count =
-                    (*c).cmsg_len.saturating_sub(libc::CMSG_LEN(0) as usize) / size_of::<i32>();
+                let count = ((*c).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize)
+                    / size_of::<i32>();
                 for i in 0..count {
                     let fd = libc::CMSG_DATA(c).cast::<i32>().add(i).read_unaligned();
                     let file = File::from_raw_fd(fd);
@@ -377,9 +372,17 @@ fn ack(socket: &mut UnixStream) -> Result<Option<File>> {
         }
     }
     accepted(status)?;
-    ensure!(
-        msg.msg_flags & libc::MSG_CTRUNC == 0 && tty.is_some(),
-        "未收到本机 PTY"
-    );
+    ensure!(msg.msg_flags & libc::MSG_CTRUNC == 0, "本机 PTY 信息被截断");
+    #[cfg(target_os = "linux")]
+    ensure!(tty.is_some(), "未收到本机 PTY");
+    // Darwin has no MSG_CMSG_CLOEXEC. Older Mac daemons do not send a PTY
+    // descriptor and cannot grant access to local browser frames.
+    #[cfg(target_os = "macos")]
+    if let Some(file) = &tty {
+        // SAFETY: the received descriptor is owned by file.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
     Ok(tty)
 }
