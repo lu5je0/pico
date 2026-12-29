@@ -1,4 +1,4 @@
-//! Local terminal-browser 0.11.1 only. A PTY is untrusted even in a local
+//! Local terminal-browser file frames. A PTY is untrusted even in a local
 //! shell (it can run ssh). Merely printing a path must never grant access.
 //! Anything unknown stays byte-for-byte intact for the file-disabled VT.
 use super::Event;
@@ -62,7 +62,7 @@ fn counter(s: &str) -> Option<u32> {
     if s == "0" { Some(0) } else { decimal(s) }
 }
 
-// Only accept the exact media, IDs and flags emitted by this version.
+// Only accept the media, IDs and flags reproduced by the pinned-fd writer.
 // A probe never causes any file content to be read.
 struct Request {
     daemon: i32,
@@ -79,7 +79,13 @@ fn parse(apc: &[u8], tmp: &Path) -> Option<Request> {
     } else {
         let body = std::str::from_utf8(body.strip_prefix(FRAME)?).ok()?;
         let (width, rest) = body.split_once(",v=")?;
-        let (height, encoded) = rest.split_once(",t=f,i=1,p=1,C=1,q=2;")?;
+        let (height, rest) = rest.split_once(",t=f,i=1,p=1,C=1,")?;
+        let (flags, encoded) = rest.split_once(';')?;
+        // 0.13.4 spells out Kitty's default layer. The pinned-fd command
+        // omits z, so accepting any other value would change the placement.
+        if !matches!(flags, "q=2" | "z=0,q=2") {
+            return None;
+        }
         let (w, h) = (decimal(width)?, decimal(height)?);
         if !crate::terminal::valid_image(w, h) {
             return None;
@@ -294,6 +300,23 @@ mod tests {
     }
 
     const IMAGE: &[u8] = b"\x1b_Ga=T,f=32,s=1110,v=836,t=f,i=1,p=1,C=1,q=2;";
+
+    #[test]
+    fn browser_0134_explicit_default_layer_matches_the_implicit_layer() {
+        let tmp = Path::new("/tmp");
+        let file = tmp.join("terminal-browser-77835-2-1-7.rgba");
+        let header = "\x1b_Ga=T,f=32,s=2034,v=1599,t=f,i=1,p=1,C=1,z=0,q=2;";
+        for prefix in [header.to_owned(), header.replace("z=0,", "")] {
+            let req = parse(&packet(prefix.as_bytes(), &file), tmp).unwrap();
+            assert_eq!(req.size, Some((2034, 1599)));
+            assert_eq!((req.daemon, req.session, req.slot), (77835, 2, 7));
+            assert_eq!(req.path, file);
+        }
+        for flags in ["z=1", "z=-1", "z=0,z=0", "z=", "z=0,S=4", "z=0,t=t"] {
+            let prefix = header.replace("z=0", flags);
+            assert!(parse(&packet(prefix.as_bytes(), &file), tmp).is_none());
+        }
+    }
 
     #[test]
     fn one_daemon_can_probe_and_resize_independent_terminal_sessions() {
