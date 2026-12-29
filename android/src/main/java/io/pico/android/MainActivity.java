@@ -124,6 +124,8 @@ public final class MainActivity extends Ui {
                 Split g=t.split;
                 item.put(g.id).put(g.tree.paths.optString(g.tree.panes.indexOf(t))).put(g.focus==t);
             }
+            // Explicitly detached handles belong to the recovery list only.
+            if(t.detached)try{item.put(6,true);}catch(org.json.JSONException e){throw new IllegalStateException(e);}
             saved.put(item);
         }
         settings.edit().putString("relay.tabs",saved.toString())
@@ -143,12 +145,13 @@ public final class MainActivity extends Ui {
                 if(item.length()>2&&!RelaySessions.route(host,owner(host)).equals(item.optString(2)))continue;
                 Tab t=new Tab(host,key);
                 t.wantsPersistence=t.resumable=t.suspended=t.ended=true;
+                t.detached=item.optBoolean(6);
                 t.reason="点按恢复持久化会话";
                 openTabs.add(t);
                 String group=item.optString(3);
                 records.put(new JSONArray().put(RelaySessions.endpoint(t.firstHop)).put(key)
                     .put(group.matches("[0-9a-f]{32}")?group:"").put(item.optString(4)).put(item.optBoolean(5)).put(false));
-                if(currentTab==null||last.equals(key))currentTab=t;
+                if(!t.detached&&last.equals(key))currentTab=t;
             }
             for(JSONObject bucket:PaneTree.groups(records)){
                 JSONArray refs=bucket.getJSONArray("members");
@@ -210,7 +213,7 @@ public final class MainActivity extends Ui {
         pad(bar,16,0);add(screen,bar,-1,68);
         if(pick)add(bar,icon("back","返回",FG,this::terminal),40,46);else gap(bar,6);
         fill(bar,heading(pick?"新建标签页":"服务器",pick?22:27));
-        add(bar,icon("restore","恢复会话",FG,this::showRecovery),42,46);
+        if(!pick)add(bar,icon("restore","恢复会话",FG,this::showRecovery),42,46);
         add(bar,icon("search","搜索服务器",FG,()->{
             bar.removeAllViews();search=true;
             EditText e=input("","搜索名称、主机或用户名");fill(bar,e);
@@ -635,7 +638,7 @@ public final class MainActivity extends Ui {
         boolean showTermux=(enabled||picking)&&"termux 本机终端 本地终端 local".contains(query.trim())
                 &&TermuxLauncher.installed(this);
         Tab t=currentTab;
-        if(!search&&!picking&&t!=null){
+        if(!search&&!picking&&t!=null&&!t.detached){
             FrameLayout card=new FrameLayout(this);
             card.setBackground(rounded(0xff30302b,21));card.setClipToOutline(true);
             card.addView(new Waves(),new FrameLayout.LayoutParams(-1,-1));
@@ -985,7 +988,7 @@ public final class MainActivity extends Ui {
         final String routeKey;
         final RelaySessions.RemoteJump remoteJump;
         String sessionKey;
-        boolean suspended,resumable,ending,wantsPersistence;
+        boolean suspended,detached,resumable,ending,wantsPersistence;
         boolean remoteOnly,expired;
         final Reconnect retry=new Reconnect();
         final Runnable retryTask=this::resumeRetry;
@@ -1113,7 +1116,10 @@ public final class MainActivity extends Ui {
             if(ended&&!configuredAs(saved)){
                 if(saved==null||owner(saved)==null){toast("服务器配置不可用");return;}
                 boolean sameRoute=routeKey.equals(RelaySessions.route(saved,owner(saved)));
-                if(!sameRoute&&request==Start.RETRY)return;
+                if(!sameRoute&&(resumable||request==Start.RETRY)){
+                    if(request!=Start.RETRY)toast("原会话的连接路径已更改，请刷新恢复列表");
+                    return;
+                }
                 if(remoteJump!=null&&!remoteJump.owns(saved)){showRecovery();return;}
                 // Never send an existing handle to a different account or gateway.
                 boolean resume=sameRoute&&resumable;
@@ -1142,7 +1148,7 @@ public final class MainActivity extends Ui {
             wantsPersistence=usePersistence;
             if(transfer!=null)transfer.close();
             if(ime){stopIme();if(currentTab==this&&keyboard!=null)keyboard.setIme(false);}
-            viewFlags=0;suspended=false;persistent=false;legacy=false;relayState=null;mode="普通 SSH";
+            viewFlags=0;suspended=detached=false;persistent=false;legacy=false;relayState=null;mode="普通 SSH";
             connected=false;ended=false;reason="";reconnecting=recovering;
             if(!recovering)display.reset();
             final class Source implements Ssh.Listener{
@@ -1478,7 +1484,7 @@ public final class MainActivity extends Ui {
         picking=false;
         if(!force){
             Tab match=null;
-            for(Tab t:openTabs)if(t.remoteJump==null&&t.configuredAs(h)&&t.wantsPersistence==h.optBoolean("persistent",true)){
+            for(Tab t:openTabs)if(!t.detached&&t.remoteJump==null&&t.configuredAs(h)&&t.wantsPersistence==h.optBoolean("persistent",true)){
                 if(match==null||(!match.resumable&&t.resumable))match=t;
             }
             if(match!=null){
@@ -1517,8 +1523,7 @@ public final class MainActivity extends Ui {
         else if(selected){
             currentTab=openTabs.isEmpty()?null:openTabs.get(Math.max(0,index-1));
             // Closing another shell must not reconnect a suspended session.
-            if(currentTab!=null&&currentTab.suspended)
-                for(Tab other:openTabs)if(!other.suspended){currentTab=other;break;}
+            if(currentTab!=null&&currentTab.suspended)selectVisibleTab();
         }
         rememberTabs();syncService();
         if(automatic&&!page.equals("term")){
@@ -1561,16 +1566,26 @@ public final class MainActivity extends Ui {
         if(group!=null)group.remove(t);
         disconnect(t);
         if(group!=null)currentTab=group.focus;
+        else selectVisibleTab();
         rememberTabs();syncService();
         if(group==null)home(false);else terminal();
+    }
+    private void selectVisibleTab(){
+        currentTab=null;
+        for(Tab other:openTabs)if(!other.suspended&&!other.closed){
+            currentTab=other.split==null?other:other.split.focus;
+            break;
+        }
     }
     private void disconnect(Tab t){
         t.cancelRetry();
         Ssh old=t.link;t.link=null;
         if(t.transfer!=null)t.transfer.close();
-        if(old!=null)old.close();
+        // Finish queued layout writes before releasing the SSH channel.
+        if(old!=null)layoutWriter.execute(old::close);
         directory.invalidate(t.firstHop);
-        t.stopIme();t.connected=false;t.ended=t.suspended=true;t.reason="已断开";
+        t.resumable |= t.persistent && t.connected;
+        t.stopIme();t.connected=false;t.ended=t.suspended=t.detached=true;t.reason="已断开";
     }
     private void status(){
         if(destroyed)return;
@@ -1643,7 +1658,6 @@ public final class MainActivity extends Ui {
         };
         arrangeTabs=arrange;
         scroll.addOnLayoutChangeListener((v,l,top,right,b,ol,ot,or,ob)->arrange.run());
-        add(bar,icon("restore","恢复会话",FG,this::showRecovery),34,-1);
         View plus=icon("plus","新建标签页",FG,()->newTabOnCurrentServer(currentTab));
         plus.setOnLongClickListener(v->{home(true);return true;});
         add(bar,plus,36,-1);
@@ -1839,7 +1853,8 @@ public final class MainActivity extends Ui {
         if(t.split!=null&&t.split.tree.panes.stream().allMatch(p->p.connected&&p.persistent&&!p.ending)){
             choice("restore",GREEN,"断开整组并保留会话",null,()->{
                 if(t.split==null)return;
-                for(Tab pane:t.split.tree.panes){pane.split=null;disconnect(pane);}
+                for(Tab pane:t.split.tree.panes)disconnect(pane);
+                selectVisibleTab();
                 rememberTabs();syncService();home(false);
             });
         }
@@ -1997,7 +2012,7 @@ public final class MainActivity extends Ui {
         destroyed=true;directory.close();files.dismiss();updates.destroy();prompts.cancel();
         if(connectivity!=null)connectivity.unregisterNetworkCallback(networks);
         for(Tab t:openTabs)t.close();
-        layoutWriter.shutdownNow();workers.shutdownNow();stopService(new Intent(this,SessionService.class));
+        layoutWriter.shutdown();workers.shutdownNow();stopService(new Intent(this,SessionService.class));
         super.onDestroy();
     }
 }
