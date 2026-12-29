@@ -225,9 +225,8 @@ public final class MainActivity extends Ui {
             });
             e.requestFocus();e.post(()->getSystemService(InputMethodManager.class).showSoftInput(e,InputMethodManager.SHOW_IMPLICIT));showList();
         }),46,46);
-        if(!pick)add(bar,icon("more","更多",FG,this::more),38,46);
-        gap(bar,7);
-        View plus=icon("plus","添加服务器",BLACK,()->editor(null));plus.setBackground(rounded(YELLOW,13));add(bar,plus,41,41);
+        if(!pick)add(bar,icon("more","更多",FG,this::more),42,46);
+        add(bar,icon("plus","添加服务器",FG,()->editor(null)),44,46);
         list=new ScrollView(this);fill(screen,list);showList();
     }
     private void more(){
