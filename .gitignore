@@ -31,3 +31,6 @@ __pycache__/
 /result
 /result-crates
 /result-deps
+
+# Android native libraries are built from source by Gradle.
+/android/src/main/jniLibs/

@@ -30,7 +30,7 @@ for abi in "$@"; do
     esac
     compiler="$tools/${target}26-clang"
     work="build/jni/$abi"
-    out="src/main/jniLibs/$abi/lib$library.so"
+    out="build/generated/jniLibs/$abi/lib$library.so"
     mkdir -p "$work" "$(dirname "$out")"
     case "$library" in
         picovt)

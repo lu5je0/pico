@@ -6,6 +6,15 @@
 
 ## 构建
 
+在 Linux x86_64 上准备 Android NDK r28c、Rust 和 Cargo。将 `ANDROID_NDK_HOME` 指向 NDK 根目录，并为同一套 Rust 工具链安装两个 Android 标准库。使用 rustup 时可以这样操作。
+
+```sh
+export ANDROID_NDK_HOME=/path/to/android-ndk-r28c
+rustup target add aarch64-linux-android x86_64-linux-android
+```
+
+[Nix 环境](../tools/android/flake.nix) 提供 JDK、SDK、CMake、Ninja、Boost 头文件和其他构建工具。首次构建会下载锁定的 Cargo 依赖和 Rime 源码。Gradle 会自动编译所有应用原生库。
+
 ```sh
 nix develop ./tools/android -c bash tools/build.sh --max-workers=2 :android:assembleRelease
 ```
@@ -44,34 +53,24 @@ Gradle 同时打包三处资源，并保持 APK 内的路径稳定。
 | [shared/assets](../shared/assets/) | 共享字体、字体与 libghostty 许可 |
 | [server/assets](../server/assets/) | `relay/` 下的 Linux 服务端、安装和探测脚本 |
 
-应用直接打包 [src/main/jniLibs](src/main/jniLibs/) 下的成品库。仅修改 [JNI 桥接代码](src/main/cpp/) 或更新对应依赖时，需要在 Linux x86_64 上配置 Android NDK r28c 并重建相关库。
+[Gradle 原生任务](native.gradle.kts) 逐库跟踪源码、构建脚本和两种 ABI 的输出。Debug 和 Release 共用 `android/build/generated/jniLibs/<ABI>/`。只改 Java 时不会重新编译原生库。无需提交 `.so`。可以单独运行 `./gradlew :android:buildPicoNative`，也可以选择下表中的单项任务。
 
-```sh
-export ANDROID_NDK_HOME=/path/to/android-ndk-r28c
-bash tools/build-native.sh
-bash tools/build-rime-jni.sh
-```
+| Gradle 任务 | 产物 | 输入 |
+| --- | --- | --- |
+| `buildPicoCore` | `libpicocore.so` | 共享 Rust 核心与 JNI 协议适配 |
+| `buildPicoGpui` | `libpico_gpui.so` | GPUI、字形栅格化和 Android 桥接 |
+| `buildPicoVt` | `libpicovt.so` | 终端 JNI、共享头文件和仓库内 libghostty 静态库 |
+| `buildPicoTermux` | `libpicotermux.so` | Termux PTY 桥接 |
+| `buildPicoIme` | `libpicoime.so` | Rime 的 JNI 桥接 |
+| `buildRime` | `librime.so` | 校验后的 [Rime 和 Octagram 源码](native/rime/README.md) |
 
-两个入口共用 [native/build-jni.sh](native/build-jni.sh)，默认按顺序处理两个 ABI，可传 `x86_64` 或 `arm64-v8a` 单独重建。终端桥接库使用 [third_party/ghostty](../third_party/ghostty/) 中的头文件和静态库。中文输入桥接库通过 C API 加载 `librime.so`。完整重建步骤见 [Rime 引擎](native/rime/README.md) 和 [万象词典](native/wanxiang/README.md)。
+Gradle 的 `--offline` 同时约束 Cargo 和 Rime 的下载。Rime 源码默认缓存到 `~/.cache/pico/rime-1.17.0/`，可用 `PICO_RIME_CACHE` 指定已有缓存。万象词典和可选语法模型独立维护。
 
-本机终端通过 Termux 的 `RUN_COMMAND` 后台接口调用随 APK 签名的 `libpicotermux.so`。该文件是独立 PIE 可执行程序，保持 Gradle 的 `useLegacyPackaging` 开启以便在安装时解压到 `nativeLibraryDir`。修改 [termux_pty.c](src/main/cpp/termux_pty.c) 后运行 `bash tools/build-termux.sh`，一并更新两个 ABI。它在 Termux 进程的用户身份下创建 PTY，双方通过一次性凭据校验后再传递终端数据，不需要在 Termux 安装额外的守护进程。
-
-修改 [共享 Rust 核心](../shared/pico-core/) 或 `core_*.inc` 后，在仓库根目录重建并一起提交两个 ABI 的 `libpicocore.so`。普通 APK 构建仍可直接使用预构建库。
-
-```sh
-rustup target add aarch64-linux-android x86_64-linux-android
-bash tools/build-core.sh
-```
+本机终端通过 Termux 的 `RUN_COMMAND` 后台接口调用随 APK 签名的 `libpicotermux.so`。该文件是独立 PIE 可执行程序，保持 Gradle 的 `useLegacyPackaging` 开启以便在安装时解压到 `nativeLibraryDir`。它在 Termux 进程的用户身份下创建 PTY，双方通过一次性凭据校验后再传递终端数据，不需要在 Termux 安装额外的守护进程。
 
 ## 终端绘制
 
 libghostty 维护终端状态。`TerminalView` 按显示帧合并刷新请求，把可见网格交给 `GpuiGrid`。Rust 桥接层使用仓库内的 GPUI Scene 排序和合批，Android 端通过 OpenGL ES 3 实例化绘制。终端主字体由 [pico-raster](../shared/pico-raster/) 使用 FreeType 栅格化。四种字重和样式与桌面端共用字体文件，按需加载并缓存。组合字符及系统字体由 Android 排版绘制。纯文本帧复用未变化的行，图片、拼音预编辑和尺寸变化触发完整重绘。终端只使用 GPUI。设备必须支持 OpenGL ES 3.0，初始化或绘制失败时显示错误。键盘和设置保持原生。
-
-修改 [GPUI 嵌入层](../third_party/gpui/src/android.rs)、Rust 桥接层或与 Java 共享的缓冲区格式后，使用上述 Rust 目标和 NDK 重建两个 ABI 的 `libpico_gpui.so`，再构建 APK。
-
-```sh
-bash tools/build-gpui.sh
-```
 
 使用 [背景像素检查](tests/terminal_background.py) 分别验证普通终端、缩放预览和切换标签后恢复的画面。检查 GPU 耗时时要单独采集 SurfaceView 图层，Activity 的 FrameMetrics 不包含独立 GL 表面的绘制。
 

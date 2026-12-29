@@ -12,7 +12,7 @@ for abi in "$@"; do
         x86_64) target=x86_64-linux-android ;;
         *) echo "不支持的 ABI $abi" >&2; exit 1 ;;
     esac
-    dir="android/src/main/jniLibs/$abi"
+    dir="android/build/generated/jniLibs/$abi"
     mkdir -p "$dir"
     out="$dir/libpicotermux.so"
     "$tools/${target}26-clang" -std=c11 -Wall -Wextra -Werror -O2 -fPIE -pie \

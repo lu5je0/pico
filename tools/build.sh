@@ -56,6 +56,7 @@ if [[ "$release" != true ]]; then exit 0; fi
 apk=$(find android/build/outputs/apk/release -maxdepth 1 -name '*-release.apk' -print -quit)
 [[ -n "$apk" ]] || { echo '找不到签名 APK。' >&2; exit 1; }
 "$tools/apksigner" verify --verbose "$apk"
+python3 -B tools/check-artifacts.py --apk "$apk"
 version=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' "$config")
 mkdir -p dist
 out="dist/pico-$version.apk"

@@ -24,9 +24,19 @@
         packages = with pkgs; [
           jdk21
           python3
+          cmake
+          ninja
+          binutils
+          curl
           unzip
         ];
 
+        BOOST_HEADERS = "${pkgs.boost.dev}/include";
+        # Host build scripts and proc macros link with the shell's binutils.
+        # Android targets use the NDK linker selected in the build scripts.
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = pkgs.writeShellScript "pico-host-cc" ''
+          exec ${pkgs.stdenv.cc}/bin/cc "$@" -fuse-ld=bfd
+        '';
         JAVA_HOME = pkgs.jdk21.home;
         ANDROID_HOME = sdkPath;
         ANDROID_SDK_ROOT = sdkPath;

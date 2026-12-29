@@ -20,6 +20,7 @@ pico 使用 amzxyz 及贡献者发布的 [万象拼音基础版 v18.4.2](https:/
 在项目根目录运行以下命令。
 
 ```sh
+nix develop ./tools/android -c ./gradlew :android:buildRime
 python3 android/native/wanxiang/build.py --android-adb adb
 bash android/native/wanxiang/smoke.sh
 ```

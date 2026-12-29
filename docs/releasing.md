@@ -4,7 +4,7 @@
 
 ## Android 构建与签名
 
-仓库已包含 JNI 库，在项目根目录执行以下命令即可构建、验证签名并生成 `dist/pico-<版本>.apk`。从 0.1.30 起包名为 `io.pico.android`。旧版用户请先使用 0.1.29 [导出并迁移](android.md#备份和迁移)。
+先按 [Android 构建说明](../android/README.md#构建) 配置 NDK 和 Rust 目标，再从项目根目录执行以下命令，编译原生库、验证签名并生成 `dist/pico-<版本>.apk`。从 0.1.30 起包名为 `io.pico.android`。旧版用户请先使用 0.1.29 [导出并迁移](android.md#备份和迁移)。
 
 ```sh
 nix develop ./tools/android -c bash tools/build.sh
@@ -12,9 +12,9 @@ nix develop ./tools/android -c bash tools/build.sh
 
 **请将整个 `.signing/` 目录加密备份**，包括 `relay.jks` 和 `signing.properties`。首次构建会自动生成本项目独立签名。换机器构建升级包时，先恢复原签名目录。请勿将签名文件提交到仓库或与 APK 一起分发。
 
-仅在修改原生层时需要 NDK r28c。设置 `ANDROID_NDK_HOME` 后，修改 JNI 桥接代码 `android/src/main/cpp/relay.c` 时运行 `bash tools/build-native.sh`，再重新打包。若要从源码重建 libghostty-vt 1.1.0，先运行 `bash third_party/ghostty/rebuild.sh`，它会下载并校验上游源码、依赖和 Zig 0.17.1。
+Gradle 直接使用本次构建生成的原生库。构建脚本在生成更新清单前会检查 APK 内的资源和两种架构的库，也可单独运行 `python3 -B tools/check-artifacts.py --apk dist/pico-<版本>.apk`。若要从源码重建 libghostty-vt 1.1.0，先运行 `bash third_party/ghostty/rebuild.sh`，它会下载并校验上游源码、依赖和 Zig 0.17.1。
 
-修改中文输入桥接后运行 `bash tools/build-rime-jni.sh`，重建依赖见 [Rime 引擎](../android/native/rime/README.md) 和 [万象拼音](../android/native/wanxiang/README.md)。服务端也链接 libghostty-vt。单独重建 Linux 静态库可运行 `bash third_party/ghostty/rebuild.sh --linux-only`，无需 Android NDK。修改 `server/src/pico-server.c` 后用 Zig 0.17.1 执行 `bash tools/build-server.sh`，更新 APK 内的两个静态 Linux 程序。
+中文输入依赖见 [Rime 引擎](../android/native/rime/README.md) 和 [万象拼音](../android/native/wanxiang/README.md)。服务端也链接 libghostty-vt。单独重建 Linux 静态库可运行 `bash third_party/ghostty/rebuild.sh --linux-only`，无需 Android NDK。修改 `server/src/pico-server.c` 后用 Zig 0.17.1 执行 `bash tools/build-server.sh`，更新 APK 内的两个静态 Linux 程序。
 
 ## 发布 Android APK
 

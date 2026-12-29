@@ -83,7 +83,7 @@ def android_prism(adb, work, shared, compiled):
     """Regenerate a current index from the host-built table without shipping raw dictionaries."""
     ndk = Path(os.environ["ANDROID_NDK_HOME"])
     compiler = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang"
-    lib = ANDROID_MAIN / "jniLibs/x86_64"
+    lib = HERE.parents[1] / "build/generated/jniLibs/x86_64"
     tools = work / "android"
     tools.mkdir()
     for name in ("compile", "smoke"):

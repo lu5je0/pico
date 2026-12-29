@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-ANDROID_MAIN = HERE.parents[1] / "src/main"
+JNI_LIBS = HERE.parents[1] / "build/generated/jniLibs"
 ABIS = ("arm64-v8a", "x86_64")
 SOURCES = [
     # checkout path, GitHub repository, immutable commit, SHA-256 of the GitHub source archive
@@ -37,8 +37,16 @@ def fetch(item):
     path, repo, commit, sha256 = item
     archive = cache / (Path(path).name + ".tgz")
     if not archive.exists():
-        subprocess.run(["curl", "-fsSL", "--retry", "3", "--max-time", "180", "-o", archive,
-                        f"https://codeload.github.com/{repo}/tar.gz/{commit}"], check=True)
+        if args.offline:
+            raise FileNotFoundError(f"Missing offline Rime source: {archive}")
+        with tempfile.TemporaryDirectory(dir=cache) as staging:
+            tmp = Path(staging) / archive.name
+            subprocess.run(["curl", "-fsSL", "--retry", "3", "--max-time", "180", "-o", tmp,
+                            f"https://codeload.github.com/{repo}/tar.gz/{commit}"], check=True)
+            if hashlib.sha256(tmp.read_bytes()).hexdigest() != sha256:
+                raise RuntimeError(f"Digest mismatch for {repo}@{commit}")
+            os.replace(tmp, archive)
+        return archive
     with archive.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:
             raise RuntimeError(f"Digest mismatch for {archive}")
@@ -94,9 +102,10 @@ def build(abi):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path,
-                        default=Path.home() / ".cache/relay-ssh/rime-1.17.0")
-    parser.add_argument("--output", type=Path, default=ANDROID_MAIN / "jniLibs")
+                        default=os.environ.get("PICO_RIME_CACHE", Path.home() / ".cache/pico/rime-1.17.0"))
+    parser.add_argument("--output", type=Path, default=JNI_LIBS)
     parser.add_argument("-j", "--jobs", type=int, default=8, help="concurrent compiler jobs")
+    parser.add_argument("--offline", action="store_true", help="Only use previously downloaded sources")
     args = parser.parse_args()
     ndk = Path(os.environ["ANDROID_NDK_HOME"]).resolve()
     boost = Path(os.environ["BOOST_HEADERS"]).resolve()

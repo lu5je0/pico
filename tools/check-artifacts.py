@@ -10,6 +10,19 @@ import zipfile
 
 from release import ROOT
 
+ANDROID_LIBS = {
+    f"lib/{abi}/lib{name}.so"
+    for abi in ("arm64-v8a", "x86_64")
+    for name in ("pico_gpui", "picocore", "picoime", "picotermux", "picovt", "rime")
+}
+
+
+def check_libraries(origin, names):
+    actual = {name for name in names if name.startswith("lib/") and name.endswith(".so")}
+    if actual != ANDROID_LIBS:
+        raise ValueError(f"{origin}: missing {sorted(ANDROID_LIBS - actual)}, "
+                         f"unexpected {sorted(actual - ANDROID_LIBS)}")
+
 
 def tree(base):
     if not base.is_dir():
@@ -29,7 +42,7 @@ def android_files():
         ("android/src/main/assets", "assets"),
         ("shared/assets", "assets"),
         ("server/assets", "assets"),
-        ("android/src/main/jniLibs", "lib"),
+        ("android/build/generated/jniLibs", "lib"),
     ):
         base = ROOT / origin
         for file in tree(base):
@@ -45,10 +58,12 @@ def digest(stream):
 
 
 def check_apk(file, entries):
+    check_libraries("generated JNI libraries", entries)
     with zipfile.ZipFile(file) as apk:
         names = apk.namelist()
         if len(names) != len(set(names)):
             raise ValueError(f"{file}: duplicate ZIP entries")
+        check_libraries(file, names)
         for name, source in entries.items():
             with apk.open(name) as packaged, source.open("rb") as expected:
                 if digest(packaged) != digest(expected):

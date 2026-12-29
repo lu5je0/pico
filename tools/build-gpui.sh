@@ -18,6 +18,6 @@ for abi in "$@"; do
     export "CARGO_TARGET_${suffix^^}_LINKER=$bin/${target}26-clang"
     export "CC_$suffix=$bin/${target}26-clang" "CXX_$suffix=$bin/${target}26-clang++" "AR_$suffix=$bin/llvm-ar"
     cargo build --manifest-path android/gpui/Cargo.toml --release --locked --target "$target" -j "${CARGO_BUILD_JOBS:-2}"
-    dest="android/src/main/jniLibs/$abi/libpico_gpui.so"
-    install -m755 "$CARGO_TARGET_DIR/$target/release/libpico_gpui.so" "$dest"
+    dest="android/build/generated/jniLibs/$abi/libpico_gpui.so"
+    install -D -m755 "$CARGO_TARGET_DIR/$target/release/libpico_gpui.so" "$dest"
 done

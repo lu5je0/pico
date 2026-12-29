@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 src=android/src/main/cpp
 core=shared/pico-core
 export CARGO_TARGET_DIR="$PWD/$core/target"
-# Keep local source paths out of the prebuilt Android libraries.
+# Keep local source paths out of the generated Android libraries.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/pico"
 flags=(-std=c11 -Wall -Wextra -Werror -O2 -fPIC -fvisibility=hidden -shared -Wl,--exclude-libs,ALL)
 build() {
@@ -36,7 +36,7 @@ for abi in "$@"; do
         *) echo "不支持的 ABI $abi" >&2; exit 1 ;;
     esac
     build --target "$target"
-    out="android/src/main/jniLibs/$abi"
+    out="android/build/generated/jniLibs/$abi"
     mkdir -p "$out"
     "$tools/${target}26-clang" "${flags[@]}" \
         -Wl,--no-undefined,-soname,libpicocore.so,-z,relro,-z,now,-z,max-page-size=16384,--gc-sections,--strip-all \
