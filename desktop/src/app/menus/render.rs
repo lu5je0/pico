@@ -10,6 +10,10 @@ impl Desktop {
         stroke: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.overlay == Layer::NewTab {
+            let panel = self.render_picker(width, height, cx);
+            return self.overlay_with_panel(panel, true, cx);
+        }
         let (title, x, size) = match &self.overlay {
             Layer::Settings => ("pico", 5., 272.),
             Layer::Hosts => ("服务器", 5., 366.),
@@ -354,14 +358,25 @@ impl Desktop {
             }
             menu = menu.child(strip);
         }
+        self.overlay_with_panel(menu, false, cx)
+    }
+
+    fn overlay_with_panel(
+        &self,
+        panel: impl IntoElement,
+        centered: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         div()
             .absolute()
             .inset_0()
+            .when(centered, |d| d.flex().items_center().justify_center())
             .child(
                 div()
                     .absolute()
                     .inset_0()
                     .occlude()
+                    .when(centered, |d| d.bg(rgba(0x080a0a76)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|s, _, w, cx| {
@@ -377,7 +392,7 @@ impl Desktop {
                         }),
                     ),
             )
-            .child(menu)
+            .child(panel)
             .into_any_element()
     }
 }

@@ -76,6 +76,7 @@ impl Desktop {
         match action {
             Action::Prefix => self.prefix = true,
             Action::NewTab => self.local(v.read(cx).cwd(), None, w, cx),
+            Action::NewTabPicker => self.popup(Layer::NewTab, w, cx),
             Action::NewWindow => open(First::Local(v.read(cx).cwd()), cx),
             Action::ClosePane => self.remove(&v, w, cx),
             Action::NextTab => self.switch((self.tab + 1) % n, w, cx),

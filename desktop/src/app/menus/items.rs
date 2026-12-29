@@ -40,7 +40,7 @@ fn gateway_sessions<'a>(
 fn mark(on: bool) -> &'static str {
     if on { "已开启" } else { "关闭" }
 }
-fn address(p: &Profile) -> String {
+pub(super) fn address(p: &Profile) -> String {
     let a = &p.address;
     let mut addr = a.host.clone();
     if !a.user.is_empty() {
@@ -528,7 +528,7 @@ impl Desktop {
                     rows.push(Item::new("right", hint, "", Hint(hint.clone())))
                 }
             }
-            Layer::None => {}
+            Layer::None | Layer::NewTab => {}
         }
         if !self.filter.is_empty() {
             let needle = self.filter.to_lowercase();

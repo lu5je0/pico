@@ -138,6 +138,7 @@ pub struct Field {
     scroll: Pixels,
     dragging: bool,
     password: bool,
+    inline: bool,
 }
 
 impl Field {
@@ -151,6 +152,7 @@ impl Field {
             scroll: px(0.),
             dragging: false,
             password: false,
+            inline: false,
         }
     }
 
@@ -158,6 +160,16 @@ impl Field {
         let mut field = Self::new(String::new(), "留空保持原设置", cx);
         field.password = true;
         field
+    }
+
+    pub fn search(cx: &mut Context<Self>) -> Self {
+        let mut field = Self::new(String::new(), "搜索主机名、地址或用户名", cx);
+        field.inline = true;
+        field
+    }
+
+    pub fn composing(&self) -> bool {
+        self.editor.marked.is_some()
     }
 
     pub fn value(&self) -> String {
@@ -312,12 +324,22 @@ impl Field {
         let run = TextRun {
             len: text.len(),
             font: window.text_style().font(),
-            color: rgb(if empty { 0x8f8b80 } else { 0xefe1bf }).into(),
+            color: rgb(if !empty {
+                0xefe1bf
+            } else if self.inline {
+                0xa6aaa2
+            } else {
+                0x8f8b80
+            })
+            .into(),
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        self.line = window.text_system().shape_line(text, px(14.), &[run], None);
+        let font_size = if self.inline { 15. } else { 14. };
+        self.line = window
+            .text_system()
+            .shape_line(text, px(font_size), &[run], None);
         let caret = self.editor.caret;
         let x = self.x_at(caret);
         let available = (bounds.size.width - px(1.)).max(px(0.));
@@ -336,7 +358,11 @@ impl Field {
             if focused && !selection.is_empty() {
                 window.paint_quad(fill(self.rect(selection.clone()), rgb(0x435955)));
             }
-            let _ = self.line.paint(self.origin, px(20.), window, cx);
+            let mut origin = self.origin;
+            if self.inline && empty && focused {
+                origin.x += px(3.);
+            }
+            let _ = self.line.paint(origin, px(20.), window, cx);
             if focused {
                 if let Some(marked) = self.editor.marked.clone() {
                     let mut underline = self.rect(marked);
@@ -369,11 +395,13 @@ impl Render for Field {
         div()
             .size_full()
             .track_focus(&self.focus)
-            .bg(rgb(0x222323))
-            .border_1()
-            .border_color(rgb(border))
-            .rounded(px(6.))
-            .px(px(9.))
+            .when(!self.inline, |d| {
+                d.bg(rgb(0x222323))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .rounded(px(6.))
+                    .px(px(9.))
+            })
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))

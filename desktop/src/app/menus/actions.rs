@@ -16,6 +16,7 @@ impl Desktop {
     fn apply(&mut self, op: Op, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         use Op::*;
         match op {
+            Local(cwd) => self.local(cwd, None, w, cx),
             Back => match self.overlay {
                 Layer::Sessions | Layer::Hosts | Layer::Appearance => {
                     self.popup(Layer::Settings, w, cx)

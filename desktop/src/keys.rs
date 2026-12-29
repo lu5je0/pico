@@ -7,6 +7,7 @@ pub const DEFAULT_MAPS: &str = r#"map command+n send_text all \033n
 map shift+command+t new_os_window
 map ctrl+b>ctrl+b send_text all \x02
 map ctrl+b>c new_tab
+map ctrl+b>g new_tab_picker
 map alt+t new_tab
 map ctrl+b>x close_window
 map ctrl+b>n next_tab
@@ -65,6 +66,7 @@ pub enum Action {
     Prefix,
     NewWindow,
     NewTab,
+    NewTabPicker,
     ClosePane,
     NextTab,
     PreviousTab,
@@ -174,6 +176,7 @@ fn parse_action(words: &[&str]) -> Result<Option<Action>, String> {
         ["no_op" | "unmap"] => return Ok(None),
         ["new_os_window"] => NewWindow,
         ["new_tab"] => NewTab,
+        ["new_tab_picker"] => NewTabPicker,
         ["close_window"] => ClosePane,
         ["next_tab"] => NextTab,
         ["previous_tab"] => PreviousTab,
@@ -557,6 +560,7 @@ mod tests {
         for (suffix, action) in [
             ("ctrl-b", Send(vec![2])),
             ("c", NewTab),
+            ("g", NewTabPicker),
             ("x", ClosePane),
             ("n", NextTab),
             ("ctrl-n", NextTab),

@@ -65,6 +65,7 @@ pico --local-server stop --all
 | 按键 | 操作 |
 | --- | --- |
 | Alt+T 或 Ctrl+B C | 新建本地标签 |
+| Ctrl+B G | 在窗口中央选择本地终端或已保存的主机，新建标签 |
 | Ctrl+B N / P / 1–9 | 下一个、上一个或指定标签 |
 | Ctrl+B W / H | 选择标签或从可见内容中选择路径 |
 | Ctrl+B % / " | 左右或上下分屏 |
@@ -75,6 +76,8 @@ pico --local-server stop --all
 | Ctrl+Shift+C / V，macOS 也可用 ⌘C / ⌘V | 复制选区或粘贴 |
 | Ctrl+Shift+加号 / 减号 / 0 | 临时调节或重置字号 |
 | Ctrl+, | 打开设置 |
+
+选择器默认选中本地终端，接着按保存顺序列出主机。输入名称、地址或用户名可模糊搜索。用方向键或 Tab 切换，回车打开，Esc 取消，也可以直接点击列表项。使用 `clear_all_shortcuts yes` 时，需在它之后加上 `map ctrl+b>g new_tab_picker`。
 
 ```conf
 map alt+j new_tab

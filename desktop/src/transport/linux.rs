@@ -206,7 +206,7 @@ pub(super) struct Worker {
     size: Size,
 }
 
-pub(super) fn login_shell() -> PathBuf {
+pub(crate) fn login_shell() -> PathBuf {
     if let Some(shell) = env::var_os("SHELL")
         .map(PathBuf::from)
         .filter(|s| s.is_absolute() && s.is_file())

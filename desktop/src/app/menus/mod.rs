@@ -2,17 +2,20 @@
 mod actions;
 mod field;
 mod items;
+mod picker;
 mod profiles;
 mod render;
 
 use super::*;
 use field::Field;
+pub(super) use picker::Picker;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Layer {
     None,
     Settings,
     Servers(i32),
+    NewTab,
     Sessions,
     Tabs,
     Move,
@@ -61,6 +64,7 @@ enum Op {
     Refresh,
     Reload,
     Connect(String),
+    Local(Option<PathBuf>),
     Edit(Option<String>),
     Duplicate,
     Drop,
@@ -121,6 +125,7 @@ impl Item {
 impl Desktop {
     pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.overlay = Layer::None;
+        self.picker = None;
         self.message.clear();
         self.editor = None;
         self.filter.clear();
@@ -140,7 +145,10 @@ impl Desktop {
         self.prefix = false;
         self.overlay = layer;
         self.editor = None;
-        self.focus.focus(w);
+        self.picker = (self.overlay == Layer::NewTab).then(|| self.new_tab_picker(w, cx));
+        if self.picker.is_none() {
+            self.focus.focus(w);
+        }
         self.sync_ime(w, cx);
         cx.notify()
     }
@@ -162,6 +170,9 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.picker.is_some() {
+            return self.picker_key(k, w, cx);
+        }
         if k.key == "escape" {
             self.perform(Op::Back, w, cx);
             return true;
