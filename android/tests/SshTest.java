@@ -135,6 +135,9 @@ public final class SshTest implements Ssh.Listener {
             transport.send(command.getBytes(StandardCharsets.US_ASCII));
             if (!ended.await(5, TimeUnit.SECONDS) || transport.exitedNormally() != normal)
                 throw new AssertionError(mode + " " + command + " unexpected end: " + reason);
+            boolean finished=mode==Mode.JUMP&&(command.equals("exit-0")||command.equals("exit-4"));
+            if((transport.relayResult()==Ssh.RelayResult.FINISHED)!=finished)
+                throw new AssertionError("incorrect persistent exit classification: "+command);
         }
         checkRoute();
     }

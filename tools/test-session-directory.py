@@ -136,9 +136,14 @@ public class SessionDirectoryTest {
             assert d.get(host).busy && d.get(host).sessions==null;
             screen.complete();
             assert next.probes==3 && next.lists==3 && d.get(host).sessions!=null;
+            // Only periodic scans can keep a row visible during a read. A
+            // failed query must discard it, and must not imply a closed shell.
             next.status=null;
-            d.request(host,next);
+            d.request(host,next,true);
+            assert d.get(host).busy && d.get(host).sessions!=null;
+            d.request(host,next,true);
             screen.complete();
+            assert !d.get(host).busy && next.probes==4;
             assert d.get(host).sessions==null && d.get(host).note.contains("查询失败");
             assert screen.ui.isEmpty();
         }

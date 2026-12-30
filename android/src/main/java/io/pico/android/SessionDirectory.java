@@ -20,6 +20,7 @@ final class SessionDirectory implements AutoCloseable {
         RelaySessions sessions;
         String note;
         boolean busy;
+        long started;
         private boolean invalidated;
         private Refresh next;
         Listing(RelaySessions sessions,String note){this.sessions=sessions;this.note=note;}
@@ -67,17 +68,21 @@ final class SessionDirectory implements AutoCloseable {
         }
     }
 
-    void request(JSONObject owner,Ssh live){
+    void request(JSONObject owner,Ssh live){request(owner,live,false);}
+
+    void request(JSONObject owner,Ssh live,boolean background){
         if(closed||owner.optInt("jump")!=0)return;
         if(live==null&&!prompts.canInspect(owner)){invalidate(owner);return;}
         String key=RelaySessions.endpoint(owner);
         Listing old=accounts.get(key);
         if(old!=null&&old.busy){
+            if(background&&!old.invalidated)return;
             old.invalidated=true;
             old.next=new Refresh(owner,live);
             return;
         }
-        Listing task=new Listing(null,null);
+        Listing task=new Listing(background&&old!=null?old.sessions:null,null);
+        task.started=System.nanoTime();
         task.busy=true;
         accounts.put(key,task);
         scans.execute(()->{
@@ -86,7 +91,10 @@ final class SessionDirectory implements AutoCloseable {
             screen.runOnUiThread(()->{
                 if(closed||accounts.get(key)!=task)return;
                 if(result==null||task.invalidated)accounts.remove(key);
-                else accounts.put(key,result);
+                else {
+                    result.started=task.started;
+                    accounts.put(key,result);
+                }
                 if(task.next!=null)request(task.next.owner,task.next.live);
                 changed.run();
             });
@@ -98,6 +106,7 @@ final class SessionDirectory implements AutoCloseable {
     void clear(){
         accounts.values().removeIf(task->{
             if(!task.busy)return true;
+            task.sessions=null;
             task.invalidated=true;
             task.next=null;
             return false;
