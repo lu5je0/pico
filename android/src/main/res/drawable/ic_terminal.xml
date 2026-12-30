@@ -1,11 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher cat, with its eyes and prompt cut out of the status-bar mask. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp" android:height="24dp"
-    android:viewportWidth="24" android:viewportHeight="24">
-    <path
-        android:pathData="M4,5 L11,12 L4,19 M13,18 H21"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="2.6" />
+    android:viewportWidth="64" android:viewportHeight="64">
+    <group android:translateX="-22" android:translateY="-22">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M 28,52 L 29,30 Q 30,26 34,29 L 46,38 Q 54,35 62,38 L 75,29 Q 79,27 79,32 L 80,52 Q 87,79 54,79 Q 21,79 28,52 Z
+                M 38,51 L 47,57 Q 50,60 47,62 L 38,68 L 35,64 L 42,59 L 35,55 Z
+                M 70,51 L 61,57 Q 58,60 61,62 L 70,68 L 73,64 L 66,59 L 73,55 Z
+                M 49,68 H 59 V 72 H 49 Z"/>
+    </group>
 </vector>
