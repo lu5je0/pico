@@ -119,6 +119,85 @@ fn new_password_jump(target: &SshHost, via: bool, relay: &Relay) -> bool {
         && matches!(relay, Relay::Auto(_) | Relay::Install(_))
 }
 
+// A jump PTY reports EOF even if its inner OpenSSH failed authentication.
+// Inspect only startup diagnostics of a fresh password jump. A shell's OSC
+// title/prompt or any other terminal escape ends this probe.
+pub(crate) struct JumpLogin {
+    target: String,
+    gateway: String,
+    line: Vec<u8>,
+    remaining: usize,
+    rejected: bool,
+}
+
+impl JumpLogin {
+    pub(crate) fn new(target: &super::Target) -> Option<Self> {
+        let super::Target::Ssh {
+            host,
+            jump: Some(jump),
+            relay,
+        } = target
+        else {
+            return None;
+        };
+        new_password_jump(host, true, relay).then(|| Self {
+            target: format!("{}@{}", host.user, hostname(&host.host)),
+            gateway: jump.host.clone(),
+            line: Vec::new(),
+            remaining: 8192,
+            rejected: false,
+        })
+    }
+
+    // Packet boundaries do not necessarily coincide with diagnostic lines.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > self.remaining || bytes.contains(&0x1b) {
+            return false;
+        }
+        self.remaining -= bytes.len();
+        for &byte in bytes {
+            if matches!(byte, b'\r' | b'\n') {
+                if !self.line.is_empty() {
+                    self.rejected = self.denied();
+                    self.line.clear();
+                }
+            } else {
+                self.line.push(byte);
+            }
+        }
+        true
+    }
+
+    fn denied(&self) -> bool {
+        if self.rejected
+            && self.line.starts_with(b"Shared connection to ")
+            && self.line.ends_with(b" closed.")
+        {
+            return true;
+        }
+        self.line
+            .strip_prefix(self.target.as_bytes())
+            .and_then(|s| s.strip_prefix(b": Permission denied ("))
+            .and_then(|s| s.strip_suffix(b")."))
+            .is_some_and(|methods| methods.split(|&b| b == b',').any(|m| m == b"password"))
+    }
+
+    pub(crate) fn failure(&self, exit: &str) -> Option<String> {
+        let denied = if self.line.is_empty() {
+            self.rejected
+        } else {
+            self.denied()
+        };
+        (exit == ENDED && denied).then(|| {
+            let target = &self.target;
+            format!(
+                "{target} 密码验证失败（经 {}），请在服务器设置中修改或清除目标密码",
+                self.gateway
+            )
+        })
+    }
+}
+
 fn port(host: &SshHost) -> u16 {
     if host.port == 0 { 22 } else { host.port }
 }
@@ -644,6 +723,53 @@ mod tests {
         }
         assert!(LIST.starts_with("PICO_ORIGINS=1 exec "));
     }
+    fn password_jump() -> super::super::Target {
+        super::super::Target::Ssh {
+            host: SshHost {
+                host: "box".into(),
+                user: "dev".into(),
+                credential: session_id(),
+                ..Default::default()
+            },
+            jump: Some(SshHost {
+                host: "gateway".into(),
+                ..Default::default()
+            }),
+            relay: Relay::Auto(session_id()),
+        }
+    }
+
+    #[test]
+    fn password_rejection_survives_fragmentation_and_mux_shutdown() {
+        let data = b"dev@box: Permission denied (publickey,password).\r\r\nShared connection to gateway closed.\r\n";
+        for split in 0..=data.len() {
+            let mut auth = JumpLogin::new(&password_jump()).unwrap();
+            assert!(auth.feed(&data[..split]));
+            assert!(auth.feed(&data[split..]));
+            let message = auth.failure(ENDED).unwrap();
+            assert!(message.contains("dev@box 密码验证失败") && message.contains("经 gateway"));
+            assert!(auth.failure("服务器连接已断开").is_none());
+        }
+    }
+
+    #[test]
+    fn password_probe_ignores_unrelated_output_and_established_shells() {
+        for line in [
+            "dev@other: Permission denied (password).\n",
+            "dev@box: Permission denied (publickey).\n",
+            "cat: file: Permission denied\n",
+            "dev@box: Permission denied (password).\r\n$ exit\r\n",
+        ] {
+            let mut auth = JumpLogin::new(&password_jump()).unwrap();
+            assert!(auth.feed(line.as_bytes()));
+            assert!(auth.failure(ENDED).is_none());
+        }
+        let mut auth = JumpLogin::new(&password_jump()).unwrap();
+        assert!(!auth.feed(b"\x1b]0;zsh\x07"));
+        let mut auth = JumpLogin::new(&password_jump()).unwrap();
+        assert!(!auth.feed(&[b'x'; 8193]));
+    }
+
     #[test]
     fn only_new_persistent_jumps_use_the_saved_target_password() {
         let mut host = SshHost {

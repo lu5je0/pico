@@ -16,6 +16,9 @@ use toml_edit::{DocumentMut, Item, Table, Value};
 pub struct Preferences {
     pub font_size: f32,
     pub fallback_font: Option<String>,
+    pub vertical_tabs: bool,
+    pub custom_tab_groups: bool,
+    pub sidebar_columns: u16,
     pub tab_font_size: f32,
     pub safe_area: Insets,
     pub step_resize: bool,
@@ -29,6 +32,9 @@ impl Default for Preferences {
         Self {
             font_size: DEFAULT_PT,
             fallback_font: None,
+            vertical_tabs: false,
+            custom_tab_groups: false,
+            sidebar_columns: 22,
             tab_font_size: if cfg!(target_os = "macos") { 12. } else { 14. },
             safe_area: Insets::default(),
             step_resize: true,
@@ -49,6 +55,10 @@ impl Preferences {
         ensure!(
             (9.0..=18.0).contains(&self.tab_font_size),
             "标签字号必须在 9 到 18 之间"
+        );
+        ensure!(
+            (12..=64).contains(&self.sidebar_columns),
+            "侧栏宽度必须在 12 到 64 列之间"
         );
         if let Some(name) = &self.fallback_font {
             ensure!(
@@ -286,11 +296,23 @@ impl Rules {
         if new.tab_font_size != old.tab_font_size {
             set("tab_font_size", Value::from(new.tab_font_size as f64));
         }
+        if new.sidebar_columns != old.sidebar_columns {
+            set(
+                "sidebar_columns",
+                Value::from(i64::from(new.sidebar_columns)),
+            );
+        }
         if new.padding != old.padding {
             set("padding", Value::from(new.padding as f64));
         }
         for (key, before, after) in [
             ("vsync", old.vsync, new.vsync),
+            (
+                "custom_tab_groups",
+                old.custom_tab_groups,
+                new.custom_tab_groups,
+            ),
+            ("vertical_tabs", old.vertical_tabs, new.vertical_tabs),
             ("step_resize", old.step_resize, new.step_resize),
             (
                 "local_persistence",
@@ -379,6 +401,24 @@ padding = 3
         Ok(())
     }
     #[test]
+    fn sidebar_defaults_horizontal_and_saves_columns_per_display() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("config.toml"),
+            "[[rules]]\nwhen = {screen='main'}\nsidebar_columns = 20\nvertical_tabs = false\n",
+        )?;
+        let rules = Rules::load(dir.path())?;
+        let mut p = rules.resolve(Some(true));
+        assert!(!p.vertical_tabs);
+        p.vertical_tabs = true;
+        p.sidebar_columns = 26;
+        rules.save(dir.path(), Some(true), &p)?;
+        let next = Rules::load(dir.path())?;
+        assert_eq!(next.resolve(Some(true)), p);
+        assert_eq!(next.resolve(Some(false)), Preferences::default());
+        Ok(())
+    }
+    #[test]
     fn tab_font_is_independent_and_saved_to_its_matching_rule() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
@@ -411,6 +451,8 @@ padding = 3
             "font_size=5",
             "font_size=nan",
             "font_size=41",
+            "sidebar_columns=11",
+            "sidebar_columns=65",
             "tab_font_size=8",
             "tab_font_size=nan",
             "tab_font_size=19",

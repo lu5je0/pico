@@ -156,6 +156,11 @@ impl Field {
         }
     }
 
+    pub fn name(value: String, placeholder: &str, cx: &mut Context<Self>) -> Self {
+        let mut field = Self::new(value, placeholder, cx);
+        field.editor.anchor = 0;
+        field
+    }
     pub fn password(cx: &mut Context<Self>) -> Self {
         let mut field = Self::new(String::new(), "留空保持原设置", cx);
         field.password = true;

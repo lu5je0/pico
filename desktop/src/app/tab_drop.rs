@@ -3,16 +3,27 @@
 use super::*;
 use std::time::Duration;
 
-#[derive(Default, Copy, Clone)]
+pub(super) struct SideRow {
+    pub top: f32,
+    pub index: usize,
+    pub group: usize,
+}
+
+#[derive(Default)]
 pub(super) struct Rail {
     inset: f32,
     width: f32,
     step: f32,
     start: usize,
     capacity: usize,
+    sidebar: Option<(f32, Vec<SideRow>)>,
 }
 
 impl Rail {
+    pub fn is_vertical(&self) -> bool {
+        self.sidebar.is_some()
+    }
+
     pub fn update(
         &mut self,
         viewport: Size<Pixels>,
@@ -27,12 +38,53 @@ impl Rail {
             step,
             start,
             capacity,
+            sidebar: None,
         };
+    }
+
+    pub fn vertical(&mut self, inset: f32, width: f32, height: f32, step: f32, rows: Vec<SideRow>) {
+        *self = Self {
+            inset,
+            width,
+            step,
+            sidebar: Some((height, rows)),
+            ..Self::default()
+        };
+    }
+
+    // Only rotate slots in the same group, even if the underlying tab indices
+    // are interleaved. A mouse gesture cannot change a session's host.
+    pub fn reorder<T>(&self, tabs: &mut [T], index: usize, point: Point<Pixels>) -> Option<usize> {
+        let (_, rows) = self.sidebar.as_ref()?;
+        let Some(from) = rows.iter().position(|r| r.index == index) else {
+            return Some(index);
+        };
+        let y = f32::from(point.y) - self.inset - chrome::BAR_HEIGHT;
+        let Some(to) = rows
+            .iter()
+            .position(|r| r.group == rows[from].group && (0. ..self.step).contains(&(y - r.top)))
+        else {
+            return Some(index);
+        };
+        // A background PTY can exit between the last layout and this event.
+        if rows.iter().any(|r| r.index >= tabs.len()) {
+            return Some(index);
+        }
+        let mut i = from;
+        while i != to {
+            let next = if i < to { i + 1 } else { i - 1 };
+            tabs.swap(rows[i].index, rows[next].index);
+            i = next;
+        }
+        Some(rows[to].index)
     }
 
     // Surface coordinates exclude the window's shadow. The first visible
     // tab may have a nonzero index when the strip has overflowed.
     pub(super) fn tab_left(&self, index: usize) -> f32 {
+        if self.sidebar.is_some() {
+            return self.width + 4.;
+        }
         super::chrome::RAIL_LEFT + index.saturating_sub(self.start) as f32 * self.step
     }
 
@@ -46,6 +98,10 @@ impl Rail {
         } else {
             (7., 7.)
         };
+        if let Some((height, _)) = &self.sidebar {
+            return (-edge..=chrome::BAR_HEIGHT + height + below).contains(&y)
+                && (-edge..self.width + edge).contains(&x);
+        }
         (-edge..=super::chrome::BAR_HEIGHT + below).contains(&y)
             && (-edge..self.width + edge).contains(&x)
     }
@@ -53,6 +109,13 @@ impl Rail {
     fn slot(&self, p: Point<Pixels>, count: usize) -> usize {
         if !self.inside(p) || self.step <= 0. {
             return count;
+        }
+        if let Some((_, rows)) = &self.sidebar {
+            let y = f32::from(p.y) - self.inset - chrome::BAR_HEIGHT;
+            return rows
+                .iter()
+                .find(|r| y < r.top + self.step / 2.)
+                .map_or(count, |r| r.index.min(count));
         }
         let x = f32::from(p.x) - self.inset - super::chrome::RAIL_LEFT;
         let offset = ((x / self.step).round() as usize).min(self.capacity);
@@ -122,8 +185,17 @@ impl Desktop {
                     let tab = s.tabs[i].clone();
                     let moved = if let Some((handle, position)) = destination {
                         handle.update(cx, |other, target, cx| {
-                            let index = position
-                                .map_or(other.tabs.len(), |p| other.rail.slot(p, other.tabs.len()));
+                            let mut tab = tab;
+                            let index = if let Some((name, slot)) =
+                                position.and_then(|p| other.sidebar_drop(p, None))
+                            {
+                                tab.sidebar_group = name;
+                                slot
+                            } else {
+                                position.map_or(other.tabs.len(), |p| {
+                                    other.rail.slot(p, other.tabs.len())
+                                })
+                            };
                             other.receive_tab(tab, index, target, cx);
                             target.activate_window();
                         })
@@ -260,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_menu_tracks_the_visible_slot_on_resize() {
+    fn keyboard_menu_tracks_the_visible_slot_on_resize() {
         let mut rail = Rail::default();
         let left = super::super::chrome::RAIL_LEFT;
         rail.update(size(px(1100.), px(700.)), 1098., 204., 0, 4);
@@ -268,6 +340,36 @@ mod tests {
         rail.update(size(px(640.), px(700.)), 494., 82.5, 3, 4);
         assert_eq!(rail.tab_left(3), left);
         assert_eq!(rail.tab_left(4), left + 82.5);
+    }
+
+    #[test]
+    fn vertical_drag_uses_visual_rows_and_preserves_other_hosts() {
+        let mut rail = Rail::default();
+        let y = 12. + super::chrome::BAR_HEIGHT;
+        let at = |row: usize| point(px(150.), px(y + 45. + row as f32 * 36.));
+        rail.vertical(
+            12.,
+            200.,
+            400.,
+            36.,
+            [0, 2, 3, 1]
+                .into_iter()
+                .enumerate()
+                .map(|(i, index)| super::SideRow {
+                    index,
+                    group: usize::from(i == 3),
+                    top: 35. + 36. * i as f32,
+                })
+                .collect(),
+        );
+        assert!(rail.inside(at(2)));
+        assert!(!rail.inside(point(px(260.), at(2).y)));
+        let mut tabs = ['a', 'x', 'b', 'c'];
+        assert_eq!(rail.reorder(&mut tabs, 0, at(2)), Some(3));
+        assert_eq!(tabs, ['b', 'x', 'c', 'a']);
+        assert_eq!(rail.reorder(&mut tabs, 3, at(3)), Some(3));
+        assert_eq!(rail.slot(at(1), 4), 2);
+        assert_eq!(rail.tab_left(3), 204.);
     }
 
     #[test]

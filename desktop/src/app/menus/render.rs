@@ -2,6 +2,23 @@
 use super::*;
 use crate::app::icons::icon;
 
+// Use the pane's route even if its saved profile changed after connecting.
+fn persistence_host(settings: &Settings, target: &Target) -> String {
+    let Target::Ssh { host, jump, .. } = target else {
+        return String::new();
+    };
+    let (role, owner) = match jump {
+        Some(gateway) => ("跳板机", gateway),
+        None => ("目标机", host),
+    };
+    let name = settings
+        .servers
+        .iter()
+        .find(|p| config::same_host(&p.address, owner))
+        .map_or(owner.host.as_str(), |p| p.name.as_str());
+    format!("持久化 · {role} {name}")
+}
+
 impl Desktop {
     pub(in crate::app) fn render_overlay(
         &mut self,
@@ -26,7 +43,19 @@ impl Desktop {
             Layer::Move => ("移到其他标签", 74., 300.),
             Layer::Swap => ("交换分屏", 74., 300.),
             Layer::Hints => ("选择路径", 74., 470.),
-            Layer::TabMenu => ("当前标签", stroke + self.rail.tab_left(self.tab), 265.),
+            Layer::Grouping => ("分组方式", 6., 246.),
+            Layer::MoveGroup(_) => ("移至分组", stroke + self.rail.tab_left(self.tab), 265.),
+            Layer::GroupMenu(..) => ("分组", 6., 240.),
+            Layer::Name(target, _) => (
+                match target {
+                    NameTarget::Tab(_) => "重命名标签",
+                    NameTarget::Group(..) => "重命名分组",
+                    NameTarget::NewGroup(_) => "新建分组",
+                },
+                6.,
+                268.,
+            ),
+            Layer::TabMenu(_) => ("当前标签", stroke + self.rail.tab_left(self.tab), 265.),
             Layer::Delete(_) => ("删除服务器", 5., 320.),
             Layer::Install(_) => ("安装 pico-server", 5., 365.),
             Layer::End(..) => ("结束会话", 5., 365.),
@@ -53,8 +82,30 @@ impl Desktop {
             Layer::Sessions if !rows.is_empty() => {
                 "加入后共享画面和输入。右侧 × 可结束会话。".to_string()
             }
-            Layer::Host if self.editor.as_ref().unwrap().profile.jump.is_some() => {
-                "持久化服务运行在跳板机上".into()
+            Layer::Name(NameTarget::Tab(_), _) => "留空可恢复自动标题".into(),
+            Layer::Name(NameTarget::NewGroup(_), _) if !self.settings.custom_tab_groups => {
+                "创建后切换到自定义分组，并移入此标签".into()
+            }
+            Layer::Name(NameTarget::NewGroup(_), _) => "创建后移入此标签".into(),
+            Layer::TabMenu(_) => {
+                let tab = &self.tabs[self.tab];
+                let pane = tab.active.read(cx);
+                let mut label = if pane.id.is_some() {
+                    persistence_host(&self.settings, &pane.target)
+                } else {
+                    String::new()
+                };
+                if !label.is_empty() && !matches!(tab.root, Node::Leaf(_)) {
+                    label.insert_str(0, "当前分屏 · ");
+                }
+                label
+            }
+            Layer::Host if self.editor.as_ref().unwrap().profile.persistent => {
+                let profile = &self.editor.as_ref().unwrap().profile;
+                match self.settings.via(profile) {
+                    Some(gateway) => format!("持久化将由跳板机 {} 托管", gateway.name),
+                    None => "持久化将由目标机托管".into(),
+                }
             }
             Layer::Install(id) => self
                 .settings
@@ -119,13 +170,26 @@ impl Desktop {
                 .child(icon(name, 15., 0xd1d1ce))
                 .on_click(cx.listener(move |s, _, w, cx| s.perform(op.clone(), w, cx)))
         };
+        // The mouse-down point is already in GPUI window coordinates.
+        // Keep it through submenus, even if selecting a tab scrolled the strip.
+        let anchor = match &self.overlay {
+            Layer::TabMenu(at) | Layer::MoveGroup(at) | Layer::Name(_, at) => *at,
+            Layer::GroupMenu(_, _, at) => Some(*at),
+            _ => None,
+        };
+        let footer = matches!(self.overlay, Layer::Grouping | Layer::Name(_, None));
         let mut menu = div()
             .id(ElementId::Name(SharedString::from(title)))
-            .absolute()
-            .left(px(x))
-            .top(px(crate::app::chrome::BAR_HEIGHT + 4.))
+            .when(anchor.is_none(), |d| {
+                let d = d.absolute().left(px(x));
+                if footer {
+                    d.bottom(px(45.))
+                } else {
+                    d.top(px(crate::app::chrome::BAR_HEIGHT + 4.))
+                }
+            })
             .w(px(size))
-            .max_h(px((height - 12.).max(52.)))
+            .max_h(px((height - if footer { 52. } else { 12. }).max(52.)))
             .flex()
             .flex_col()
             .occlude()
@@ -178,6 +242,15 @@ impl Desktop {
                         .child(msg),
                 )
             }
+        }
+        if let Some(field) = &self.name_field {
+            menu = menu.child(
+                div()
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .p(px(4.))
+                    .child(field.clone()),
+            );
         }
         if self.overlay == Layer::Host
             && let Some(editor) = &self.editor
@@ -377,6 +450,9 @@ impl Desktop {
             }
             menu = menu.child(strip);
         }
+        if let Some(at) = anchor {
+            return self.overlay_with_panel(anchored().position(at).child(menu), false, cx);
+        }
         self.overlay_with_panel(menu, false, cx)
     }
 
@@ -413,5 +489,38 @@ impl Desktop {
             )
             .child(panel)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Relay, Settings, persistence_host, transport};
+
+    #[test]
+    fn active_session_host_survives_route_edits() {
+        let mut settings = Settings::default();
+        settings.servers = serde_json::from_str(
+            r#"[
+            {"name":"gateway","id":"g","host":"gw"},
+            {"name":"box","id":"b","host":"target","jump":"g"}
+        ]"#,
+        )
+        .unwrap();
+        let route = |s: &Settings| {
+            s.target(&s.servers[1], Relay::Auto(transport::session_id()))
+                .unwrap()
+        };
+        let existing = route(&settings);
+        settings.servers[1].jump = None;
+        assert_eq!(
+            persistence_host(&settings, &existing),
+            "持久化 · 跳板机 gateway"
+        );
+        assert_eq!(
+            persistence_host(&settings, &route(&settings)),
+            "持久化 · 目标机 box"
+        );
+        settings.servers[0].address.host = "new".into();
+        assert_eq!(persistence_host(&settings, &existing), "持久化 · 跳板机 gw");
     }
 }

@@ -11,6 +11,7 @@ mod lifetime;
 pub(crate) use lifetime::OpenSessions;
 mod links;
 mod mouse;
+pub(crate) mod notify;
 mod paste;
 pub(crate) use paste::ImageFilter;
 mod program;
@@ -22,7 +23,7 @@ pub(crate) use vt::valid_image;
 
 use crate::{
     config::FONT,
-    transport::{Event, Pty, Relay, RemoteSession, Target},
+    transport::{Event, JumpLogin, Pty, Relay, RemoteSession, Target},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -83,6 +84,8 @@ impl Repaint {
 }
 
 pub enum Notice {
+    Notification(notify::Command),
+    Activate,
     ProgramChanged(Option<Program>),
     LaunchFailed,
     GroupInput,
@@ -113,6 +116,7 @@ pub struct Pane {
     transfer: Option<transfer::TransferCard>,
     paste_job: Option<paste::Job>,
     last_title: String,
+    last_directory: String,
     ssh_lease: Option<(
         crate::transport::mux::Mux,
         crate::transport::control::Response,
@@ -137,6 +141,7 @@ pub struct Pane {
     ime: Bounds<Pixels>,
     ime_focused: bool,
     ime_mode: ime::Ime,
+    notifications: notify::Decoder,
     frame: Option<Frame>,
     generation: u64,
     // Don't let the login shell draw its first prompt using provisional columns.
@@ -177,6 +182,7 @@ impl Pane {
             transfer: None,
             paste_job: None,
             last_title: String::new(),
+            last_directory: String::new(),
             ssh_lease: None,
             target,
             profile,
@@ -205,6 +211,7 @@ impl Pane {
             ime: Bounds::default(),
             ime_focused: false,
             ime_mode: ime::Ime::default(),
+            notifications: Default::default(),
             frame: None,
             generation: 0,
             initial_layout: None,
@@ -216,11 +223,13 @@ impl Pane {
     }
     fn start(&mut self, cx: &mut Context<Self>) {
         self.copy_mode = None;
+        self.notifications = Default::default();
         self.grouped = false;
         self.viewport = None;
         self.repaint = Repaint::default();
         self.echo = echo::Echo::default();
         self.last_title.clear();
+        self.last_directory.clear();
         self.ssh_lease = None;
         self.paste_job = None;
         self.multiplex = None;
@@ -266,6 +275,7 @@ impl Pane {
             self.raw(&keys);
         }
         cx.spawn(async move |this, cx| {
+            let mut login: Option<JumpLogin> = None;
             while let Ok(first) = rx.recv().await {
                 let mut interactive = None;
                 if this
@@ -290,6 +300,10 @@ impl Pane {
                         for event in std::iter::once(first).chain(remaining).take(32) {
                             match event {
                                 Event::Data(data) => {
+                                    if login.as_mut().is_some_and(|auth| !auth.feed(&data)) {
+                                        login = None;
+                                    }
+                                    p.observe_notifications(&data, cx);
                                     p.ime_mode.feed(&data);
                                     if p.ime_mode.bypass {
                                         p.preedit.clear();
@@ -356,6 +370,7 @@ impl Pane {
                                 }
                                 Event::SshReady(socket) => p.multiplex = Some(socket),
                                 Event::Persistent(id, mux) => {
+                                    login = JumpLogin::new(&p.target);
                                     p.multiplex = mux;
                                     p.id = Some(id);
                                     cx.emit(Notice::Changed);
@@ -371,7 +386,17 @@ impl Pane {
                                         job.response.error(&msg);
                                         cx.emit(Notice::LaunchFailed);
                                     } else {
+                                        let failure =
+                                            login.take().and_then(|auth| auth.failure(&msg));
                                         p.exit = Some(msg);
+                                        if let Some(reason) = failure {
+                                            // Release the ended session before replacing its status.
+                                            // Enter must re-read the profile and start a fresh login.
+                                            OpenSessions::release(cx.entity_id(), p, cx);
+                                            p.id = None;
+                                            p.multiplex = None;
+                                            p.exit = Some(reason);
+                                        }
                                         cx.emit(Notice::Closed);
                                     }
                                 }
@@ -442,7 +467,14 @@ impl Pane {
         self.frame = None;
         let layout = self.exit.is_some() || self.tracks_mouse() != self.drawn_mouse_mode;
         let title = self.vt.title();
-        if title != self.last_title {
+        // OSC 7 can change without an OSC title change. Keep layout independent
+        // of process inspection and avoid allocating a path on every repaint.
+        let mut buffer = [0; 4096];
+        let directory = self.vt.pwd_in(&mut buffer).unwrap_or_default();
+        if title != self.last_title || directory != self.last_directory {
+            if directory != self.last_directory {
+                directory.clone_into(&mut self.last_directory);
+            }
             self.last_title = title;
             cx.emit(Notice::TitleChanged);
         }
@@ -534,6 +566,7 @@ impl Pane {
         self.frame = None;
         self.repaint = Repaint::default();
         self.last_title.clear();
+        self.last_directory.clear();
         cx.emit(Notice::ProgramChanged(None));
         cx.emit(Notice::TitleChanged);
         cx.notify();
@@ -566,6 +599,9 @@ impl Pane {
         cx.emit(Notice::Changed);
         cx.notify()
     }
+    pub fn reported_directory(&self) -> &str {
+        &self.last_directory
+    }
     pub fn title(&self) -> String {
         let title = &self.last_title;
         if !title.trim().is_empty() {
@@ -584,16 +620,24 @@ impl Pane {
     ) {
         // Never let a previous shell's OSC 7 become the new host's cwd.
         self.vt.clear_pwd();
+        self.last_directory.clear();
         self.ssh_lease = Some((link, lease));
     }
 
+    pub fn ssh_link(&self) -> Option<&crate::transport::mux::Mux> {
+        match &self.target {
+            Target::Mux { link, .. } => Some(link),
+            _ => self
+                .ssh_lease
+                .as_ref()
+                .filter(|(_, lease)| !lease.disconnected())
+                .map(|(link, _)| link),
+        }
+    }
+
     pub fn ssh_split(&self) -> anyhow::Result<Option<(crate::transport::mux::Mux, PathBuf)>> {
-        let link = match &self.target {
-            Target::Mux { link, .. } => link,
-            _ => match &self.ssh_lease {
-                Some((link, lease)) if !lease.disconnected() => link,
-                _ => return Ok(None),
-            },
+        let Some(link) = self.ssh_link() else {
+            return Ok(None);
         };
         let cwd = self
             .vt

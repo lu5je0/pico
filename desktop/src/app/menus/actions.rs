@@ -18,6 +18,7 @@ impl Desktop {
         match op {
             Local(cwd) => self.local(cwd, None, w, cx),
             Back => match self.overlay {
+                Layer::MoveGroup(anchor) => self.popup(Layer::TabMenu(anchor), w, cx),
                 Layer::Gateways => self.popup(Layer::Host, w, cx),
                 Layer::Sessions | Layer::Hosts | Layer::Appearance => {
                     self.popup(Layer::Settings, w, cx)
@@ -117,9 +118,63 @@ impl Desktop {
                     self.connect(&p, Some(Relay::Install(transport::session_id())), w, cx)
                 }
             }
+            AssignGroup(name) => {
+                self.tabs[self.tab].sidebar_group = name;
+                self.dismiss(w, cx)
+            }
+            SaveName => {
+                let Layer::Name(target, _) = self.overlay.clone() else {
+                    return Ok(());
+                };
+                let name = self
+                    .name_field
+                    .as_ref()
+                    .context("请输入名称")?
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned();
+                if let NameTarget::Tab(key) = target {
+                    anyhow::ensure!(name.chars().count() <= 128, "标签名称不能超过 128 个字符");
+                    let tab = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.key == key)
+                        .context("标签已关闭")?;
+                    tab.custom_title = (!name.is_empty()).then_some(name);
+                } else {
+                    anyhow::ensure!(
+                        (1..=48).contains(&name.chars().count()) && name != "未分组",
+                        "请填写 1–48 个字符的名称，不能使用「未分组」"
+                    );
+                    match target {
+                        NameTarget::NewGroup(key) => {
+                            let i = self
+                                .tabs
+                                .iter()
+                                .position(|t| t.key == key)
+                                .context("标签已关闭")?;
+                            anyhow::ensure!(
+                                !self
+                                    .tabs
+                                    .iter()
+                                    .any(|t| t.sidebar_group.as_ref() == Some(&name)),
+                                "已有同名分组"
+                            );
+                            if !self.settings.custom_tab_groups {
+                                self.apply(CustomGroups(true), w, cx)?;
+                            }
+                            self.tabs[i].sidebar_group = Some(name);
+                        }
+                        NameTarget::Group(id, _) => self.rename_group(id, name, cx)?,
+                        NameTarget::Tab(_) => unreachable!(),
+                    }
+                }
+                self.dismiss(w, cx)
+            }
             Save(connect) => self.save_host(connect, w, cx)?,
-            Font(_) | TabFont(_) | Padding(_) | Inset(..) | ResetInsets | StepResize | Vsync
-            | LocalPersistence => {
+            Font(_) | TabFont(_) | Padding(_) | Inset(..) | ResetInsets | VerticalTabs
+            | CustomGroups(_) | SidebarWidth(_) | StepResize | Vsync | LocalPersistence => {
                 let mut s = self.settings.clone();
                 match op {
                     Font(d) => s.font_size = (s.font_size + d).clamp(6., 40.),
@@ -130,6 +185,9 @@ impl Desktop {
                         *edge = (*edge + delta).clamp(0., 160.);
                     }
                     ResetInsets => s.safe_area = config::Insets::default(),
+                    CustomGroups(custom) => s.custom_tab_groups = custom,
+                    VerticalTabs => s.vertical_tabs = !s.vertical_tabs,
+                    SidebarWidth(cols) => s.sidebar_columns = cols,
                     StepResize => s.step_resize = !s.step_resize,
                     Vsync => s.vsync = !s.vsync,
                     LocalPersistence => s.local_persistence = !s.local_persistence,
@@ -145,6 +203,9 @@ impl Desktop {
                 w.set_vsync(self.settings.vsync);
                 self.zoom(self.settings.font_size + delta, cx);
                 self.sync_layout(cx);
+                if matches!(op, CustomGroups(_)) {
+                    self.dismiss(w, cx);
+                }
                 if matches!(op, LocalPersistence) {
                     self.message = "仅影响新终端，原会话仍可恢复。".into();
                 }

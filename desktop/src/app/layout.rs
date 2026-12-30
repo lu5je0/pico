@@ -7,6 +7,9 @@ pub type Node = pico_core::splits::Node<View>;
 #[derive(Clone)]
 pub struct Tab {
     pub key: usize,
+    // UI grouping is independent of the persistent split layout ID.
+    pub custom_title: Option<String>,
+    pub sidebar_group: Option<String>,
     pub group: String,
     pub saved: Option<crate::transport::layouts::Snapshot>,
     pub writer: crate::transport::layouts::Writer,
@@ -18,6 +21,8 @@ impl Tab {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         Self {
+            custom_title: None,
+            sidebar_group: None,
             group: crate::transport::session_id(),
             saved: None,
             writer: Default::default(),
@@ -25,6 +30,11 @@ impl Tab {
             root: Node::Leaf(pane.clone()),
             active: pane,
         }
+    }
+    pub fn title(&self, cx: &gpui::App) -> String {
+        self.custom_title
+            .clone()
+            .unwrap_or_else(|| self.active.read(cx).title())
     }
     pub fn next(&self) -> View {
         let list = self.root.leaves();

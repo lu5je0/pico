@@ -482,11 +482,14 @@ impl Terminal {
     }
 
     pub fn reported_pwd(&self) -> Option<std::path::PathBuf> {
-        let mut bytes = [0; 4096];
+        self.pwd_in(&mut [0; 4096]).map(Into::into)
+    }
+
+    pub(super) fn pwd_in<'a>(&self, bytes: &'a mut [u8; 4096]) -> Option<&'a str> {
         // SAFETY: pico_cwd checks capacity and only writes into this buffer.
         let n = unsafe { paw_vt_pwd(self.native.as_ptr(), bytes.as_mut_ptr(), bytes.len()) };
         let path = std::str::from_utf8(&bytes[..n]).ok()?;
-        (!path.is_empty()).then(|| path.into())
+        (!path.is_empty()).then_some(path)
     }
 
     pub fn title(&self) -> String {

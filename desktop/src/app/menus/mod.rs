@@ -7,11 +7,17 @@ mod profiles;
 mod render;
 
 use super::*;
-use field::Field;
+pub(super) use field::Field;
 pub(super) use picker::Picker;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Layer {
+pub(super) enum NameTarget {
+    Tab(usize),
+    NewGroup(usize),
+    Group(chrome::Host, String),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Layer {
     None,
     Settings,
     Servers(i32),
@@ -21,7 +27,11 @@ pub enum Layer {
     Move,
     Swap,
     Hints,
-    TabMenu,
+    TabMenu(Option<Point<Pixels>>),
+    Grouping,
+    MoveGroup(Option<Point<Pixels>>),
+    GroupMenu(chrome::Host, String, Point<Pixels>),
+    Name(NameTarget, Option<Point<Pixels>>),
     Hosts,
     Host,
     Gateways,
@@ -80,6 +90,11 @@ enum Op {
     Padding(f32),
     Inset(Side, f32),
     ResetInsets,
+    VerticalTabs,
+    CustomGroups(bool),
+    AssignGroup(Option<String>),
+    SaveName,
+    SidebarWidth(u16),
     StepResize,
     Vsync,
     LocalPersistence,
@@ -129,6 +144,7 @@ impl Desktop {
         self.overlay = Layer::None;
         self.menu_keyboard = None;
         self.picker = None;
+        self.name_field = None;
         self.message.clear();
         self.editor = None;
         self.filter.clear();
@@ -139,6 +155,14 @@ impl Desktop {
             self.sync_ime(w, cx);
         }
         cx.notify()
+    }
+    pub(super) fn change_sidebar(&mut self, columns: u16, w: &mut Window, cx: &mut Context<Self>) {
+        self.perform(Op::SidebarWidth(columns), w, cx);
+        if !self.message.is_empty() {
+            let message = std::mem::take(&mut self.message);
+            self.popup(Layer::Appearance, w, cx);
+            self.message = message;
+        }
     }
     pub(super) fn popup(&mut self, layer: Layer, w: &mut Window, cx: &mut Context<Self>) {
         self.selected = 0;
@@ -151,12 +175,25 @@ impl Desktop {
             (&self.overlay, &layer),
             (Layer::Host, Layer::Gateways) | (Layer::Gateways, Layer::Host)
         );
+        self.name_field = match &layer {
+            Layer::Name(target, _) => {
+                let (initial, placeholder) = match target {
+                    NameTarget::Tab(_) => (self.tabs[self.tab].title(cx), "自动标题"),
+                    NameTarget::NewGroup(_) => (String::new(), "分组名称"),
+                    NameTarget::Group(_, name) => (name.clone(), "分组名称"),
+                };
+                Some(cx.new(|cx| Field::name(initial, placeholder, cx)))
+            }
+            _ => None,
+        };
         self.overlay = layer;
         if !keep_editor {
             self.editor = None;
         }
         self.picker = (self.overlay == Layer::NewTab).then(|| self.new_tab_picker(w, cx));
-        if self.picker.is_none() {
+        if let Some(field) = &self.name_field {
+            field.read(cx).focus_handle(cx).focus(w);
+        } else if self.picker.is_none() {
             self.focus.focus(w);
         }
         self.sync_ime(w, cx);
@@ -194,6 +231,13 @@ impl Desktop {
         if k.key == "escape" {
             self.perform(Op::Back, w, cx);
             return true;
+        }
+        if let Some(f) = &self.name_field {
+            if k.key == "enter" && !f.read(cx).composing() {
+                self.perform(Op::SaveName, w, cx);
+                return true;
+            }
+            return false;
         }
         if self.overlay == Layer::Host
             && let Some(e) = &self.editor

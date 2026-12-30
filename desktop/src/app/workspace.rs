@@ -22,6 +22,17 @@ impl Desktop {
         let subscription = cx.subscribe_in(p, w, |s, p, e, w, cx| {
             let Some(index) = s.find(p) else { return };
             match e {
+                Notice::Notification(cmd) => {
+                    terminal::notify::dispatch(cmd, p, index == s.tab, w, cx);
+                    return;
+                }
+                Notice::Activate => {
+                    s.tabs[index].active = p.clone();
+                    s.switch(index, w, cx);
+                    cx.activate(true);
+                    w.activate_window();
+                    return;
+                }
                 Notice::ProgramChanged(status) => {
                     if let Some(ext) = &s.extensions
                         && let Err(e) = ext.changed(p, status.as_ref(), cx)
@@ -300,7 +311,7 @@ impl Desktop {
         match self.ssh_split_view(&v, w, cx) {
             Ok(Some(view)) => return self.insert(view, axis, w, cx),
             Err(e) => {
-                self.popup(Layer::TabMenu, w, cx);
+                self.popup(Layer::TabMenu(None), w, cx);
                 self.message = e.to_string();
                 return;
             }

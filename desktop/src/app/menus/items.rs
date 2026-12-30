@@ -450,6 +450,16 @@ impl Desktop {
             }
             Layer::Appearance => {
                 rows.push(Item::new(
+                    "sidebar",
+                    "标签页布局",
+                    if self.settings.vertical_tabs {
+                        "垂直"
+                    } else {
+                        "水平"
+                    },
+                    VerticalTabs,
+                ));
+                rows.push(Item::new(
                     "plus",
                     "增大字号",
                     format!("{} pt", self.settings.font_size),
@@ -512,7 +522,103 @@ impl Desktop {
                 }
                 rows.push(Item::new("refresh", "四边清零", "", ResetInsets));
             }
-            Layer::TabMenu => {
+            Layer::Grouping => {
+                let custom = self.settings.custom_tab_groups;
+                rows.push(Item::new(
+                    if custom { "server" } else { "check" },
+                    "按主机",
+                    "",
+                    CustomGroups(false),
+                ));
+                rows.push(Item::new(
+                    if custom { "check" } else { "layers" },
+                    "自定义分组",
+                    "",
+                    CustomGroups(true),
+                ));
+            }
+            Layer::GroupMenu(id, name, at) => {
+                rows.push(Item::new(
+                    "edit",
+                    "重命名分组",
+                    name,
+                    Go(Layer::Name(
+                        NameTarget::Group(id.clone(), name.clone()),
+                        Some(*at),
+                    )),
+                ));
+                rows.push(Item::new(
+                    "plus",
+                    "新建分组",
+                    "移入当前标签",
+                    Go(Layer::Name(
+                        NameTarget::NewGroup(self.tabs[self.tab].key),
+                        Some(*at),
+                    )),
+                ));
+            }
+            Layer::MoveGroup(anchor) => {
+                let current = &self.tabs[self.tab].sidebar_group;
+                let mut names = std::collections::HashSet::new();
+                for name in self
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| tab.sidebar_group.as_ref())
+                {
+                    if names.insert(name) {
+                        rows.push(Item::new(
+                            if current.as_ref() == Some(name) {
+                                "check"
+                            } else {
+                                "folder"
+                            },
+                            name,
+                            "",
+                            AssignGroup(Some(name.clone())),
+                        ));
+                    }
+                }
+                rows.push(Item::new(
+                    if current.is_none() { "check" } else { "shell" },
+                    "未分组",
+                    "",
+                    AssignGroup(None),
+                ));
+                rows.push(Item::new(
+                    "plus",
+                    "新建分组",
+                    "",
+                    Go(Layer::Name(
+                        NameTarget::NewGroup(self.tabs[self.tab].key),
+                        *anchor,
+                    )),
+                ));
+            }
+            Layer::Name(..) => rows.push(Item::new("check", "确定", "Enter", SaveName)),
+            Layer::TabMenu(anchor) => {
+                let key = self.tabs[self.tab].key;
+                rows.push(Item::new(
+                    "edit",
+                    "重命名标签",
+                    "",
+                    Go(Layer::Name(NameTarget::Tab(key), *anchor)),
+                ));
+                if self.settings.vertical_tabs {
+                    rows.push(Item::new(
+                        "plus",
+                        "新建分组",
+                        "移入此标签",
+                        Go(Layer::Name(NameTarget::NewGroup(key), *anchor)),
+                    ));
+                }
+                if self.settings.vertical_tabs && self.settings.custom_tab_groups {
+                    rows.push(Item::new(
+                        "layers",
+                        "移至分组",
+                        "",
+                        Go(Layer::MoveGroup(*anchor)),
+                    ));
+                }
                 rows.push(Item::new("close", "关闭标签", "", Close));
                 if self.can_hide_tab(cx) {
                     rows.push(Item::new(
@@ -533,7 +639,7 @@ impl Desktop {
                     }
                     rows.push(Item::new(
                         if n == self.tab { "check" } else { "shell" },
-                        t.active.read(cx).title(),
+                        t.title(cx),
                         (n + 1).to_string(),
                         Tab(n),
                     ))

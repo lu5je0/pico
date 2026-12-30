@@ -20,17 +20,19 @@ pub const MAX_WIDTH: f32 = if cfg!(target_os = "macos") {
 };
 
 #[derive(Clone, Copy)]
-struct Tween {
+pub(super) struct Tween {
     from: f32,
     to: f32,
     start: Instant,
+    smooth: bool,
 }
 impl Tween {
-    fn new(value: f32, now: Instant) -> Self {
+    pub(super) fn new(value: f32, now: Instant) -> Self {
         Self {
             from: value,
             to: value,
             start: now,
+            smooth: false,
         }
     }
     fn at(&self, now: Instant) -> f32 {
@@ -40,21 +42,30 @@ impl Tween {
         let u = 1.
             - (now.saturating_duration_since(self.start).as_secs_f32() / DURATION.as_secs_f32())
                 .min(1.);
-        self.to + (self.from - self.to) * u * u * u
+        let weight = if self.smooth {
+            u * u * (3. - 2. * u)
+        } else {
+            u * u * u
+        };
+        self.to + (self.from - self.to) * weight
     }
-    fn update(&mut self, to: f32, now: Instant, snap: bool) -> f32 {
+    pub(super) fn update(&mut self, to: f32, now: Instant, snap: bool) -> f32 {
         if snap {
-            *self = Self::new(to, now)
+            *self = Self {
+                smooth: self.smooth,
+                ..Self::new(to, now)
+            }
         } else if self.to != to {
             *self = Self {
                 from: self.at(now),
                 to,
                 start: now,
+                smooth: self.smooth,
             }
         }
         self.at(now)
     }
-    fn running(&self, now: Instant) -> bool {
+    pub(super) fn running(&self, now: Instant) -> bool {
         self.from != self.to && now.saturating_duration_since(self.start) < DURATION
     }
 }
@@ -65,6 +76,49 @@ fn blend(a: u32, b: u32, t: f32) -> u32 {
         ((start + (end - start) * t).round() as u32) << s
     };
     channel(16) | channel(8) | channel(0)
+}
+
+// Both tab layouts share hover timing. Selection responds immediately, while
+// a pointer passing over several tabs should barely light the intermediate ones.
+pub(super) struct TabTint {
+    selection: Tween,
+    hover: Tween,
+}
+impl TabTint {
+    pub(super) fn new(active: bool, now: Instant) -> Self {
+        Self {
+            selection: Tween::new(active as u8 as f32, now),
+            hover: Tween {
+                smooth: true,
+                ..Tween::new(0., now)
+            },
+        }
+    }
+    pub(super) fn update(&mut self, active: bool, hovered: bool, now: Instant, snap: bool) {
+        self.selection.update(active as u8 as f32, now, snap);
+        self.hover.update(hovered as u8 as f32, now, snap);
+    }
+    pub(super) fn running(&self, now: Instant) -> bool {
+        self.selection.running(now) || self.hover.running(now)
+    }
+    pub(super) fn color(
+        &self,
+        now: Instant,
+        idle: u32,
+        hovered: u32,
+        active: u32,
+        active_hovered: u32,
+    ) -> u32 {
+        let h = self.hover.at(now);
+        blend(
+            blend(idle, hovered, h),
+            blend(active, active_hovered, h),
+            self.selection.at(now),
+        )
+    }
+    pub(super) fn close_opacity(&self, now: Instant) -> f32 {
+        1. - (1. - self.selection.at(now)) * (1. - self.hover.at(now))
+    }
 }
 
 #[derive(Clone)]
@@ -82,6 +136,7 @@ pub struct Chip {
     pub opacity: f32,
     pub fg: u32,
     pub bg: u32,
+    pub close_color: u32,
     pub closing: bool,
 }
 struct Slot {
@@ -89,8 +144,7 @@ struct Slot {
     x: Tween,
     width: Tween,
     opacity: Tween,
-    glow: Tween,
-    highlight: Tween,
+    tint: TabTint,
     closing: bool,
 }
 #[derive(Default)]
@@ -121,7 +175,7 @@ impl Motion {
         let mut old = std::mem::take(&mut self.slots);
         let mut target = 0.;
         for label in labels {
-            let active = label.active as u8 as f32;
+            let active = label.active;
             let mut slot = if let Some(i) = old.iter().position(|s| s.label.key == label.key) {
                 let mut slot = old.swap_remove(i);
                 slot.label = label;
@@ -132,8 +186,7 @@ impl Motion {
                     x: Tween::new(target, now),
                     width: Tween::new(tw, now),
                     opacity: Tween::new(0., now),
-                    glow: Tween::new(active, now),
-                    highlight: Tween::new(active, now),
+                    tint: TabTint::new(active, now),
                     closing: false,
                 }
             };
@@ -144,19 +197,7 @@ impl Motion {
             slot.width.update(tw, now, snap);
             slot.opacity.update(1., now, snap);
             let hovered = self.hover == Some(slot.label.key);
-            slot.glow.update(
-                if slot.label.active {
-                    1.
-                } else if hovered {
-                    0.45
-                } else {
-                    0.
-                },
-                now,
-                snap || (!slot.label.active && slot.highlight.to == 1.),
-            );
-            slot.highlight
-                .update(active, now, snap || !slot.label.active);
+            slot.tint.update(active, hovered, now, snap);
             self.slots.push(slot);
             target += tw + GAP;
         }
@@ -176,16 +217,16 @@ impl Motion {
         let mut moving = pos.running(now) || tint.running(now);
         let mut chips = Vec::with_capacity(self.slots.len());
         for s in &self.slots {
-            moving |= [s.x, s.width, s.opacity, s.glow, s.highlight]
-                .iter()
-                .any(|a| a.running(now));
+            moving |=
+                s.tint.running(now) || [s.x, s.width, s.opacity].iter().any(|a| a.running(now));
             chips.push(Chip {
                 label: s.label.clone(),
                 x: s.x.at(now),
                 width: s.width.at(now),
                 opacity: s.opacity.at(now),
-                bg: blend(0x48494c, 0x626366, s.glow.at(now)),
-                fg: blend(0xa9aaac, 0xf0f0f1, s.highlight.at(now)),
+                bg: s.tint.color(now, 0x48494c, 0x555659, 0x626366, 0x6a6b6e),
+                fg: s.tint.color(now, 0xa9aaac, 0xe0e1e2, 0xf0f0f1, 0xffffff),
+                close_color: s.tint.color(now, 0x909195, 0xc2c2c3, 0xc2c2c3, 0xe0e1e2),
                 closing: s.closing,
             })
         }
@@ -238,6 +279,22 @@ mod tests {
         assert!(!s.moving);
         assert_eq!(s.chips[0].width, 150.);
         assert_eq!(s.chips[0].x, 0.);
+    }
+    #[test]
+    fn hover_and_selection_fade_without_jumping_on_reversal() {
+        let mut tint = TabTint::new(false, Instant::now());
+        let start = Instant::now();
+        let half = start + DURATION / 2;
+        tint.update(false, true, start, false);
+        assert_eq!(tint.close_opacity(start), 0.);
+        assert_eq!(tint.close_opacity(half), 0.5);
+        tint.update(false, false, half, false);
+        assert_eq!(tint.close_opacity(half), 0.5);
+        assert_eq!(tint.close_opacity(half + DURATION), 0.);
+        assert!(!tint.running(half + DURATION));
+        tint.update(true, false, half + DURATION, false);
+        assert_eq!(tint.close_opacity(half + DURATION * 2), 1.);
+        assert!(!tint.running(half + DURATION * 2));
     }
     #[test]
     fn interrupted_motion_continues_from_last_pixel() {

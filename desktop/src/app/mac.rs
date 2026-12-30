@@ -9,6 +9,7 @@ use std::ffi::c_void;
 
 unsafe extern "C" {
     fn pico_window_prepare();
+    fn pico_notify_prepare();
     fn pico_window_style(view: *mut c_void, dx: f64, dy: f64);
     fn pico_tab_controls(view: *mut c_void, left: f64, right: f64, height: f64);
     fn pico_window_resizing(view: *mut c_void) -> bool;
@@ -75,7 +76,10 @@ pub(super) fn confirm_quit(_: &ConfirmQuit, w: &mut Window, cx: &mut App) {
 }
 
 pub(crate) fn prepare() {
-    unsafe { pico_window_prepare() }
+    unsafe {
+        pico_window_prepare();
+        pico_notify_prepare();
+    }
 }
 fn view(w: &Window) -> Option<*mut c_void> {
     match HasWindowHandle::window_handle(w).ok()?.as_raw() {

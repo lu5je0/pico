@@ -149,10 +149,13 @@ impl Element for Anchored {
             self.offset,
         );
 
+        // Client-side shadows are outside the content mask. Exclude them
+        // before choosing a corner, including on a Wayland floating window.
         let limits = Bounds {
             origin: Point::default(),
             size: window.viewport_size(),
-        };
+        }
+        .inset(window.client_inset.unwrap_or(px(0.)));
 
         if self.fit_mode == AnchoredFitMode::SwitchAnchor {
             let mut anchor_corner = self.anchor_corner;
@@ -181,12 +184,10 @@ impl Element for Anchored {
             }
         }
 
-        let client_inset = window.client_inset.unwrap_or(px(0.));
         let edges = match self.fit_mode {
             AnchoredFitMode::SnapToWindowWithMargin(edges) => edges,
             _ => Edges::default(),
-        }
-        .map(|edge| *edge + client_inset);
+        };
 
         // Snap the horizontal edges of the anchored element to the horizontal edges of the window if
         // its horizontal bounds overflow, aligning to the left if it is wider than the limits.

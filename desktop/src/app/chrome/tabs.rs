@@ -57,7 +57,6 @@ fn spinner(text: &str) -> Option<char> {
 
 // AppKit invalidates the mouse cursor when NSWindow's title changes.
 // Keep the animated cell in the tab strip and only publish its stable label.
-#[cfg(any(target_os = "macos", test))]
 pub(super) fn native_title(text: &str) -> &str {
     match spinner(text) {
         Some(ch) => text[ch.len_utf8()..].trim_start(),
@@ -82,7 +81,14 @@ mod title_tests {
 
 // At tab sizes some fonts draw the empty Braille cells almost as brightly
 // as the filled ones. Keep a stable advance and paint only the set dots.
-fn tab_title(w: &Window, mut text: String, width: f32, em: f32, color: u32) -> Div {
+pub(super) fn tab_title(
+    w: &Window,
+    mut text: String,
+    width: f32,
+    em: f32,
+    color: u32,
+    directory: Option<String>,
+) -> Div {
     let mask = spinner(&text);
     let mut title = div()
         .flex()
@@ -144,10 +150,113 @@ fn tab_title(w: &Window, mut text: String, width: f32, em: f32, color: u32) -> D
             text.push('…')
         }
     }
-    title.child(div().whitespace_nowrap().child(text))
+    title = title.child(div().whitespace_nowrap().child(text));
+    let remaining = px(available - 8.) - line.width;
+    if let Some(mut path) = directory
+        && remaining >= px(em)
+    {
+        let shaped = shape(&path);
+        if shaped.width > remaining {
+            // Keep the useful end of a long directory. Do not split a cluster.
+            let skip = shaped.width - remaining + shape("…").width;
+            let Some((cut, _)) = path
+                .grapheme_indices(true)
+                .find(|(index, _)| shaped.x_for_index(*index) >= skip)
+            else {
+                return title;
+            };
+            path.replace_range(..cut, "…");
+        }
+        title = title.child(
+            div()
+                .ml(px(6.))
+                .whitespace_nowrap()
+                .text_color(rgb(0xa69b87))
+                .child(path),
+        );
+    }
+    title
 }
 
 impl Desktop {
+    pub(super) fn tab_label(&self, i: usize, cx: &App) -> Label {
+        let tab = &self.tabs[i];
+        let p = tab.active.read(cx);
+        Label {
+            index: i,
+            key: tab.key,
+            title: if p.previewing() {
+                format!("{} · 预览", tab.title(cx))
+            } else {
+                tab.title(cx)
+            },
+            active: i == self.tab,
+            dot: if p.exit.is_some() {
+                Some(0xfe6142)
+            } else if p.id.is_some() {
+                Some(if p.is_local() {
+                    sessions::LOCAL_DOT
+                } else {
+                    sessions::REMOTE_DOT
+                })
+            } else {
+                None
+            },
+        }
+    }
+    pub(super) fn tab_events(
+        chip: Stateful<Div>,
+        i: usize,
+        key: usize,
+        x: f32,
+        step: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        chip.on_hover(cx.listener(move |s, over: &bool, _, cx| {
+            if *over {
+                s.motion.hover = Some(key)
+            } else if s.motion.hover == Some(key) {
+                s.motion.hover = None
+            }
+            cx.notify();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                s.switch(i, w, cx);
+                s.drag = Some(Drag::Tab {
+                    key,
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    preview: None,
+                    origin: x,
+                    press: e.position,
+                    start: i,
+                    width: step,
+                });
+                cx.stop_propagation()
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |s, _, w, cx| {
+                s.close_tab(i, w, cx);
+                cx.stop_propagation()
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                if s.settings.vertical_tabs {
+                    s.drag = Some(Drag::Right(sidebar::RightDrag::tab(key, e.position)));
+                    cx.notify();
+                } else {
+                    s.switch(i, w, cx);
+                    s.popup(Layer::TabMenu(Some(e.position)), w, cx);
+                }
+                cx.stop_propagation();
+            }),
+        )
+    }
     fn menu_button(lit: bool) -> Stateful<Div> {
         // Bare filenames can parse as URI authorities. Resolve the local asset explicitly.
         let cat = ImageSource::Resource(Resource::Embedded("panel.svg".into()));
@@ -169,35 +278,21 @@ impl Desktop {
     pub(super) fn bar(
         &mut self,
         width: f32,
+        side_width: f32,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let count = self.tabs.len();
-        let space = (width
-            - super::RAIL_LEFT
-            - PLUS_WIDTH
-            - if cfg!(target_os = "macos") { 12. } else { 98. })
-        .max(MIN_TAB);
-        let capacity = (((space + GAP) / (MIN_TAB + GAP)).floor() as usize)
-            .max(1)
-            .min(count);
-        let tw = ((space + GAP) / capacity as f32 - GAP).clamp(MIN_TAB, MAX_WIDTH);
-        if self.tab < self.tab_start {
-            self.tab_start = self.tab
-        }
-        if self.tab >= self.tab_start + capacity {
-            self.tab_start = self.tab + 1 - capacity
-        }
-        self.tab_start = self.tab_start.min(count - capacity);
-        self.rail
-            .update(w.viewport_size(), width, tw + GAP, self.tab_start, capacity);
-        let bg = if w.is_window_active() {
+        let bg = if self.settings.vertical_tabs {
+            sidebar::BACKGROUND
+        } else if w.is_window_active() {
             0x393a39
         } else {
             0x2c2c2c
         };
-        let mut bar = div()
+        let bar = div()
             .id("title")
+            .relative()
+            .overflow_hidden()
             .flex()
             .flex_shrink_0()
             .w_full()
@@ -206,6 +301,19 @@ impl Desktop {
             .pr(px(5.))
             .items_center()
             .bg(rgb(bg))
+            .when(self.settings.vertical_tabs, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px((side_width - 1.).max(0.)))
+                        .right_0()
+                        .border_l_1()
+                        .border_color(rgb(sidebar::DIVIDER))
+                        .bg(rgb(0x2c2e34)),
+                )
+            })
             .text_size(px(self.settings.tab_font_size))
             .line_height(px(20.))
             .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, w, cx| {
@@ -232,41 +340,81 @@ impl Desktop {
                     .on_click(cx.listener(|s, _, w, cx| s.popup(Layer::Settings, w, cx))),
             )
             .child(div().w(px(MENU_GAP)).flex_shrink_0());
-        let labels = (self.tab_start..self.tab_start + capacity)
-            .map(|i| {
-                let tab = &self.tabs[i];
-                let p = tab.active.read(cx);
-                Label {
-                    index: i,
-                    key: tab.key,
-                    title: if p.previewing() {
-                        format!("{} · 预览", p.title())
-                    } else {
-                        p.title()
-                    },
-                    active: i == self.tab,
-                    dot: if p.exit.is_some() {
-                        Some(0xfe6142)
-                    } else if p.id.is_some() {
-                        Some(if p.is_local() {
-                            sessions::LOCAL_DOT
-                        } else {
-                            sessions::REMOTE_DOT
-                        })
-                    } else {
-                        None
-                    },
+        let mut rail = div()
+            .relative()
+            .flex_1()
+            .h_full()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |e, w, _| {
+                if e.click_count == 2 {
+                    w.zoom_window()
+                } else {
+                    w.start_window_move()
                 }
             })
+            .on_mouse_down(MouseButton::Right, |e, w, _| w.show_window_menu(e.position));
+        if self.settings.vertical_tabs {
+            // Preserve the native traffic lights and the cat even at the
+            // narrowest sidebar width. The + remains a distinct hit target.
+            let edge = side_width.max(super::RAIL_LEFT + PLUS_WIDTH + 5.);
+            #[cfg(target_os = "macos")]
+            mac::tab_controls(
+                w,
+                super::RAIL_LEFT - MENU_WIDTH - MENU_GAP,
+                edge,
+                BAR_HEIGHT,
+            );
+            let room =
+                (width - edge - if MAC { 22. } else { 106. } - if self.prefix { 68. } else { 0. })
+                    .max(0.);
+            let label = self.side_label(self.tab, w, room, 0xefe1bf, cx);
+            let rail = rail
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(edge - super::RAIL_LEFT))
+                        .flex_shrink_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .pr(px(5.))
+                        .child(Self::add_button(cx, 0xcbbb99).hover(|d| d.bg(rgba(0xffffff1c)))),
+                )
+                .child(div().pl(px(12.)).min_w_0().overflow_hidden().child(label));
+            return self.finish_bar(bar.child(rail), cx);
+        }
+        let count = self.tabs.len();
+        let space = (width
+            - super::RAIL_LEFT
+            - PLUS_WIDTH
+            - if cfg!(target_os = "macos") { 12. } else { 98. })
+        .max(MIN_TAB);
+        let capacity = (((space + GAP) / (MIN_TAB + GAP)).floor() as usize)
+            .max(1)
+            .min(count);
+        let tw = ((space + GAP) / capacity as f32 - GAP).clamp(MIN_TAB, MAX_WIDTH);
+        if self.tab < self.tab_start {
+            self.tab_start = self.tab
+        }
+        if self.tab >= self.tab_start + capacity {
+            self.tab_start = self.tab + 1 - capacity
+        }
+        self.tab_start = self.tab_start.min(count - capacity);
+        self.rail
+            .update(w.viewport_size(), width, tw + GAP, self.tab_start, capacity);
+        let labels = (self.tab_start..self.tab_start + capacity)
+            .map(|i| self.tab_label(i, cx))
             .collect();
         let drag = match self.drag {
-            Some(Drag::Tab { origin, pos, .. })
+            Some(Drag::Tab { origin, press, .. })
                 if self.rail.inside(w.mouse_position())
-                    && (f32::from(w.mouse_position().x) - pos).abs() >= 4. =>
+                    && f32::from(w.mouse_position().x - press.x).abs() >= 4. =>
             {
                 Some((
                     self.tabs[self.tab].key,
-                    (origin + f32::from(w.mouse_position().x) - pos)
+                    (origin + f32::from(w.mouse_position().x - press.x))
                         .clamp(0., (space - tw).max(0.)),
                 ))
             }
@@ -289,23 +437,9 @@ impl Desktop {
         if strip.moving {
             w.request_animation_frame();
         }
-        let mut rail = div()
-            .relative()
-            .flex_1()
-            .h_full()
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |e, w, _| {
-                if e.click_count == 2 {
-                    w.zoom_window()
-                } else {
-                    w.start_window_move()
-                }
-            })
-            .on_mouse_down(MouseButton::Right, |e, w, _| w.show_window_menu(e.position));
         for tick in strip.chips {
             let i = tick.label.index;
             let key = tick.label.key;
-            let active = tick.label.active;
             let room = (tick.width - 34. - if tick.label.dot.is_some() { 12. } else { 0. }).max(0.);
             let title = tab_title(
                 w,
@@ -313,6 +447,7 @@ impl Desktop {
                 room,
                 self.settings.tab_font_size,
                 tick.fg,
+                None,
             );
             let x = tick.x;
             let chip = div()
@@ -331,45 +466,7 @@ impl Desktop {
                 .bg(rgb(tick.bg))
                 .text_color(rgb(tick.fg))
                 .when(!tick.closing, |chip| {
-                    chip.on_hover(cx.listener(move |s, over: &bool, _, cx| {
-                        if *over {
-                            s.motion.hover = Some(key)
-                        } else if s.motion.hover == Some(key) {
-                            s.motion.hover = None
-                        }
-                        cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                            s.switch(i, w, cx);
-                            s.drag = Some(Drag::Tab {
-                                key,
-                                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                                preview: None,
-                                origin: x,
-                                pos: f32::from(e.position.x),
-                                start: i,
-                                width: tw + GAP,
-                            });
-                            cx.stop_propagation()
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |s, _, w, cx| {
-                            s.close_tab(i, w, cx);
-                            cx.stop_propagation()
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |s, _, w, cx| {
-                            s.switch(i, w, cx);
-                            s.popup(Layer::TabMenu, w, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
+                    Self::tab_events(chip, i, key, x, tw + GAP, cx)
                 })
                 .child(
                     div()
@@ -415,16 +512,26 @@ impl Desktop {
                         .child(icon(
                             "close",
                             if MAC { 10. } else { 11.5 },
-                            if active { 0xc2c2c3 } else { 0x909195 },
+                            tick.close_color,
                         )),
                 );
             rail = rail.child(chip);
         }
-        let add = div()
-            .id("plus")
+        let add = Self::add_button(cx, 0xacadac)
             .absolute()
             .top(px((BAR_HEIGHT - H) * 0.5))
             .left(px(strip.plus))
+            .bg(rgba(0xffffff00 | (strip.tint * 31.) as u32))
+            .on_hover(cx.listener(|s, over: &bool, _, cx| {
+                s.motion.plus_hover = *over;
+                cx.notify()
+            }));
+        self.finish_bar(bar.child(rail.child(add)), cx)
+    }
+
+    fn add_button(cx: &mut Context<Self>, color: u32) -> Stateful<Div> {
+        div()
+            .id("plus")
             .w(px(PLUS_WIDTH))
             .h(px(H))
             .flex()
@@ -432,12 +539,7 @@ impl Desktop {
             .justify_center()
             .rounded(px(if MAC { 6. } else { 7. }))
             .cursor_pointer()
-            .bg(rgba(0xffffff00 | (strip.tint * 31.) as u32))
-            .child(icon("plus", if MAC { 16. } else { 20. }, 0xacadac))
-            .on_hover(cx.listener(|s, over: &bool, _, cx| {
-                s.motion.plus_hover = *over;
-                cx.notify()
-            }))
+            .child(icon("plus", if MAC { 16. } else { 20. }, color))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Right,
@@ -454,8 +556,10 @@ impl Desktop {
                     )
                 }),
             )
-            .on_click(cx.listener(|s, _, w, cx| s.local(s.active().read(cx).cwd(), None, w, cx)));
-        bar = bar.child(rail.child(add)).when(self.prefix, |d| {
+            .on_click(cx.listener(|s, _, w, cx| s.local(s.active().read(cx).cwd(), None, w, cx)))
+    }
+    fn finish_bar(&self, mut bar: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        bar = bar.when(self.prefix, |d| {
             d.child(
                 div()
                     .px_2()

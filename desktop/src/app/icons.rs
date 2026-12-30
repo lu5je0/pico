@@ -17,7 +17,9 @@ impl AssetSource for Icons {
             "history.svg" => "M3 5v6h6 M3 11a9 9 0 1 1 2 7 M12 7v5l4 2",
             "plus.svg" => "M5 12h14 M12 5v14",
             "search.svg" => "M17.5 10a7.5 7.5 0 1 0-15 0a7.5 7.5 0 0 0 15 0ZM15.5 15.5l6 6",
-            "local.svg" => "M4 4H20Q22 4 22 6V16Q22 18 20 18H4Q2 18 2 16V6Q2 4 4 4Z M8 21H16 M12 18V21 M6 8l3 3-3 3 M12 14h4",
+            "local.svg" => {
+                "M4 4H20Q22 4 22 6V16Q22 18 20 18H4Q2 18 2 16V6Q2 4 4 4Z M8 21H16 M12 18V21 M6 8l3 3-3 3 M12 14h4"
+            }
             "via.svg" => "M4 5v7a3 3 0 0 0 3 3h13m-5-5 5 5-5 5",
             "close.svg" => "M5 5l14 14 M5 19L19 5",
             "hide.svg" => "M12 3v11 M7 9l5 5 5-5 M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4",
@@ -28,6 +30,16 @@ impl AssetSource for Icons {
             "server.svg" => {
                 "M4 3h16a1 1 0 0 1 1 1v6H3V4a1 1 0 0 1 1-1Z M3 14h18v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z M7 6.5h1 M7 17.5h1"
             }
+            "sidebar.svg" => "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Z M9 4v16",
+            "nvim.svg" => return Ok(Some(Cow::Borrowed(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#70b6e0" d="M2 6 7 1v22l-5-5Z"/><path fill="#85bd71" d="M17 1l5 5v12l-5 5Z"/><path fill="#88c6b2" d="M7 1l10 16v6L7 7Z"/></svg>"##))),
+            "codex.svg" => "M8.5 19H7a5 5 0 0 1-2-9.6 7.3 7.3 0 0 1 14.1-.4 5.2 5.2 0 0 1-1.3 10H15M9 9.8l2.8 2.7L9 15.2 M14 15h2.4",
+            "layers.svg" => "M2 7l10-5 10 5-10 5z M2 12l10 5 10-5M2 17l10 5 10-5",
+            "chart.svg" => "M4 19v-6M9.3 19V4M14.7 19V9M20 19V6",
+            "folder.svg" => "M2 7V5a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z M2 9h20",
+            "build.svg" => "M12 2l9 5v10l-9 5-9-5V7z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5",
+            "git.svg" => "M12 2L2 12l10 10 10-10z M7 7l8 8m-5-5v6",
+            "code.svg" => "M7 7l-5 5 5 5 M17 7l5 5-5 5 M14 4l-4 16",
+            "spark.svg" => "M12 2Q13 11 22 12Q13 13 12 22Q11 13 2 12Q11 11 12 2Z",
             "split.svg" => "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Z M12 4v16",
             "shell.svg" => "M4 5l7 7-7 7 M13 19h7",
             "right.svg" => "M9 5l7 7-7 7",

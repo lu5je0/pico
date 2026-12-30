@@ -1,5 +1,7 @@
 //! Window frame, resize hit areas and drag gestures.
 mod resize;
+mod sidebar;
+pub(super) use sidebar::{Host, Sidebar};
 mod splits;
 mod tabs;
 
@@ -13,10 +15,11 @@ const KEY_SIGMA: f32 = 18.;
 const KEY_OFFSET: f32 = 18.;
 pub const SHADOW_MARGIN: f32 = KEY_OFFSET + 3. * KEY_SIGMA;
 pub enum Drag {
+    Right(sidebar::RightDrag),
     Tab {
         key: usize,
         origin: f32,
-        pos: f32,
+        press: Point<Pixels>,
         #[cfg(target_os = "macos")]
         preview: Option<mac::TabPreview>,
         #[cfg(target_os = "linux")]
@@ -24,6 +27,7 @@ pub enum Drag {
         start: usize,
         width: f32,
     },
+    Sidebar(sidebar::Resize),
     Divider {
         path: Vec<bool>,
         vertical: bool,
@@ -65,18 +69,42 @@ impl Desktop {
                         .text_color(rgb(0xeeeeee))
                         .text_size(px(14.))
                         .child("↗")
-                        .child(div().truncate().child(self.active().read(cx).title())),
+                        .child(div().truncate().child(self.tabs[self.tab].title(cx))),
                 )
             })
     }
     fn finish_drag(&mut self, e: &MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let right = matches!(self.drag, Some(Drag::Right(_)));
+        if e.button
+            != if right {
+                MouseButton::Right
+            } else {
+                MouseButton::Left
+            }
+        {
+            return;
+        }
         let Some(drag) = self.drag.take() else { return };
-        if let Drag::Tab { key, .. } = drag {
+        if let Drag::Right(gesture) = drag {
+            self.finish_right_drag(gesture, e.position, w, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if let Drag::Sidebar(resize) = &drag
+            && resize.cols != resize.initial
+            && self.settings.vertical_tabs
+        {
+            self.change_sidebar(resize.cols, w, cx);
+        }
+        if let Drag::Tab { key, press, .. } = drag {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             drop(drag);
             self.motion.hover = None;
             if !self.rail.inside(e.position) {
                 self.drop_tab(key, e.position, w, cx);
+            } else if self.rail.is_vertical() && sidebar::dragged(press, e.position) {
+                self.move_to_sidebar_group(key, e.position);
             }
         }
         cx.stop_propagation();
@@ -91,18 +119,27 @@ impl Desktop {
         if self.drag.is_none() {
             return;
         }
-        if !e.dragging() {
+        let button = if matches!(self.drag, Some(Drag::Right(_))) {
+            MouseButton::Right
+        } else {
+            MouseButton::Left
+        };
+        if e.pressed_button != Some(button) {
             self.drag = None;
             cx.notify();
             return;
         }
         cx.stop_propagation();
         match &mut self.drag {
+            Some(Drag::Right(gesture)) => {
+                gesture.update(e.position);
+                cx.notify();
+            }
             Some(Drag::Tab {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 preview,
                 key,
-                pos,
+                press,
                 start,
                 width,
                 ..
@@ -118,7 +155,7 @@ impl Desktop {
                         if preview.is_some() {
                             return;
                         }
-                        let title = self.tabs[self.tab].active.read(cx).title();
+                        let title = self.tabs[self.tab].title(cx);
                         match tabs::drag_cursor(_w, cx, &title) {
                             Ok(cursor) => *preview = Some(cursor),
                             Err(error) => {
@@ -131,17 +168,20 @@ impl Desktop {
                     }
                     #[cfg(target_os = "macos")]
                     preview
-                        .get_or_insert_with(|| {
-                            mac::TabPreview::new(&self.tabs[self.tab].active.read(cx).title())
-                        })
+                        .get_or_insert_with(|| mac::TabPreview::new(&self.tabs[self.tab].title(cx)))
                         .move_to(_w, e.position);
                     cx.notify();
                     return;
                 }
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 preview.take();
+                if let Some(new) = self.rail.reorder(&mut self.tabs, self.tab, e.position) {
+                    self.tab = new;
+                    cx.notify();
+                    return;
+                }
                 let new = (*start as i32
-                    + ((f32::from(e.position.x) - *pos) / *width).round() as i32)
+                    + (f32::from(e.position.x - press.x) / *width).round() as i32)
                     .clamp(0, self.tabs.len() as i32 - 1) as usize;
                 if self.tab != new {
                     let t = self.tabs.remove(self.tab);
@@ -149,6 +189,11 @@ impl Desktop {
                     self.tab = new;
                 }
                 cx.notify()
+            }
+            Some(Drag::Sidebar(resize)) => {
+                if resize.adjust(f32::from(e.position.x)) {
+                    cx.notify()
+                }
             }
             Some(Drag::Divider {
                 path,
@@ -250,7 +295,7 @@ impl Render for Desktop {
         if self.tabs.is_empty() {
             return div().id("desktop");
         }
-        let title = self.active().read(cx).title();
+        let title = self.tabs[self.tab].title(cx);
         #[cfg(target_os = "macos")]
         let title = tabs::native_title(&title);
         #[cfg(not(target_os = "macos"))]
@@ -263,13 +308,23 @@ impl Render for Desktop {
             }
             self.window_title = Some(title.to_owned());
         }
+        if self.settings.vertical_tabs != self.rail.is_vertical() {
+            self.motion = motion::Motion::default();
+        }
+        let (side, side_width) = if self.settings.vertical_tabs {
+            let (side, width) = self.vertical_sidebar(safe_width, height, inset + stroke, w, cx);
+            (Some(side), width)
+        } else {
+            self.sidebar.reset_selection();
+            (None, 0.)
+        };
         let bar = self
-            .bar(width, w, cx)
+            .bar(width, side_width, w, cx)
             .rounded_t(px((radius - 1.0_f32).max(0.)));
         let deck = self.paint_tree(
             &self.tabs[self.tab].root,
             vec![],
-            safe_width,
+            (safe_width - side_width).max(1.),
             safe_height,
             cx,
         );
@@ -288,17 +343,25 @@ impl Render for Desktop {
             .child(bar)
             .child(
                 div()
-                    .relative()
+                    .flex()
+                    .w_full()
+                    .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .flex_1()
-                    .w_full()
-                    .pt(px(safe.top))
-                    .pr(px(safe.right))
-                    .pb(px(safe.bottom))
-                    .pl(px(safe.left))
-                    .overflow_hidden()
-                    .child(deck),
+                    .children(side)
+                    .child(
+                        div()
+                            .relative()
+                            .min_h_0()
+                            .min_w_0()
+                            .flex_1()
+                            .pt(px(safe.top))
+                            .pr(px(safe.right))
+                            .pb(px(safe.bottom))
+                            .pl(px(safe.left))
+                            .overflow_hidden()
+                            .child(deck),
+                    ),
             );
         if self.overlay != Layer::None {
             surface = surface.child(self.render_overlay(width, height, stroke, cx));
@@ -316,7 +379,7 @@ impl Render for Desktop {
                 #[cfg(target_os = "macos")]
                 let d = d
                     .on_action(mac::confirm_quit)
-                    .when(self.editor.is_none(), |d| {
+                    .when(self.editor.is_none() && self.name_field.is_none(), |d| {
                         d.on_action(cx.listener(Self::global_command))
                     });
                 d
@@ -342,7 +405,9 @@ impl Render for Desktop {
                             }
                         });
                         w.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
-                            if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                            if phase == DispatchPhase::Capture
+                                && matches!(e.button, MouseButton::Left | MouseButton::Right)
+                            {
                                 release(e, w, cx);
                             }
                         });
@@ -448,12 +513,25 @@ impl Render for Desktop {
                 // Keep the cursor stable even if a fast drag outruns layout
                 // or crosses another divider. Don't send motion to a PTY.
                 Some(Drag::Tab { .. }) => d.child(self.drag_layer(w, cx)),
-                Some(Drag::Divider { vertical, .. }) => d.child(
+                Some(Drag::Right(ref gesture)) if gesture.moving => d.child(
                     div()
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .cursor(splits::divider_cursor(vertical)),
+                        .cursor(CursorStyle::ClosedHand),
+                ),
+                Some(Drag::Sidebar(_)) | Some(Drag::Divider { .. }) => d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .cursor(splits::divider_cursor(!matches!(
+                            self.drag,
+                            Some(Drag::Divider {
+                                vertical: false,
+                                ..
+                            })
+                        ))),
                 ),
                 _ => d,
             })

@@ -16,11 +16,15 @@ fn main() {
             .file("native/browser_macos.c")
             .compile("pico_browser");
         println!("cargo:rerun-if-changed=native/window.m");
+        println!("cargo:rerun-if-changed=native/notifications.m");
         cc::Build::new()
             .file("native/window.m")
+            .file("native/notifications.m")
             .flag("-fobjc-arc")
+            .flag("-fblocks")
             .compile("pico_window");
         println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=UserNotifications");
     }
     let desktop = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let ghostty = desktop.join("../third_party/ghostty");
