@@ -251,9 +251,17 @@ impl Render for Desktop {
             return div().id("desktop");
         }
         let title = self.active().read(cx).title();
-        if self.window_title.as_ref() != Some(&title) {
-            w.set_window_title(&format!("{title} — pico"));
-            self.window_title = Some(title);
+        #[cfg(target_os = "macos")]
+        let title = tabs::native_title(&title);
+        #[cfg(not(target_os = "macos"))]
+        let title = title.as_str();
+        if self.window_title.as_deref() != Some(title) {
+            if title.is_empty() {
+                w.set_window_title("pico");
+            } else {
+                w.set_window_title(&format!("{title} — pico"));
+            }
+            self.window_title = Some(title.to_owned());
         }
         let bar = self
             .bar(width, w, cx)

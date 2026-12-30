@@ -49,13 +49,41 @@ mod drag_tests {
     }
 }
 
+fn spinner(text: &str) -> Option<char> {
+    text.chars()
+        .next()
+        .filter(|ch| ('\u{2800}'..='\u{28ff}').contains(ch))
+}
+
+// AppKit invalidates the mouse cursor when NSWindow's title changes.
+// Keep the animated cell in the tab strip and only publish its stable label.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn native_title(text: &str) -> &str {
+    match spinner(text) {
+        Some(ch) => text[ch.len_utf8()..].trim_start(),
+        None => text,
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::native_title;
+    #[test]
+    fn native_title_ignores_animation_but_tracks_real_changes() {
+        for frame in ["⠋ Codex", "⠙ Codex", "⠹Codex", "⠸ Codex", "Codex"] {
+            assert_eq!(native_title(frame), "Codex");
+        }
+        assert_eq!(native_title("⠇  审查代码"), "审查代码");
+        assert_eq!(native_title("zsh"), "zsh");
+        assert_eq!(native_title("build ⠙"), "build ⠙");
+        assert_eq!(native_title("⠁"), "");
+    }
+}
+
 // At tab sizes some fonts draw the empty Braille cells almost as brightly
 // as the filled ones. Keep a stable advance and paint only the set dots.
 fn tab_title(w: &Window, mut text: String, width: f32, em: f32, color: u32) -> Div {
-    let mask = text
-        .chars()
-        .next()
-        .filter(|ch| ('\u{2800}'..='\u{28ff}').contains(ch));
+    let mask = spinner(&text);
     let mut title = div()
         .flex()
         .items_center()
