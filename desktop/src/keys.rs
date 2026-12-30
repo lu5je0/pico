@@ -1,66 +1,73 @@
 //! Kitty-style shortcut sequences and terminal keyboard input.
 //! Configuration is data: only the explicitly listed actions are recognized.
+use anyhow::{Context, Result as AnyResult, bail};
 use gpui::{Keystroke, Modifiers};
 use std::collections::HashMap;
+use toml_edit::Item;
 
-pub const DEFAULT_MAPS: &str = r#"map command+n send_text all \033n
-map shift+command+t new_os_window
-map ctrl+b>ctrl+b send_text all \x02
-map ctrl+b>c new_tab
-map ctrl+b>escape copy_mode
-map ctrl+b>g new_tab_picker
-map alt+t new_tab
-map ctrl+b>x close_window
-map ctrl+b>n next_tab
-map ctrl+b>ctrl+n next_tab
-map ctrl+b>p previous_tab
-map ctrl+b>ctrl+p previous_tab
-map ctrl+b>w combine : kitten tabpick_collect.py : kitten tabpick.py
-map ctrl+b>1 goto_tab 1
-map ctrl+b>2 goto_tab 2
-map ctrl+b>3 goto_tab 3
-map ctrl+b>4 goto_tab 4
-map ctrl+b>5 goto_tab 5
-map ctrl+b>6 goto_tab 6
-map ctrl+b>7 goto_tab 7
-map ctrl+b>8 goto_tab 8
-map ctrl+b>9 goto_tab 9
-map ctrl+b>o next_window
-map ctrl+b>ctrl+o next_window
-map ctrl+b>u move_window_forward
-map ctrl+b>shift+u swap_with_window
-map ctrl+b>q detach_window new-tab
-map ctrl+b>shift+q detach_window
-map ctrl+b>r load_config_file
-map ctrl+b>= reset_window_sizes
-map ctrl+b>m detach_window ask
-map ctrl+b>h kitten hints --type path --alphabet qfjdkslaureitywovmcxzpq --program "-"
-map ctrl+b>shift+h goto_tab 1
-map ctrl+b>shift+l goto_tab -1
-map ctrl+b>i enable_ime
-map ctrl+b>% launch --location=split --cwd=current
-map ctrl+b>" launch --location=hsplit --cwd=current
-
-map ctrl+shift+c copy_to_clipboard
-map ctrl+shift+v paste_from_clipboard
-map ctrl+shift+t new_tab
-map ctrl+shift+w close_window
-map ctrl+shift+plus change_font_size all +1.0
-map ctrl+shift+minus change_font_size all -1.0
-map ctrl+shift+0 change_font_size all 0
-map ctrl+, settings
-"#;
+const DEFAULT_MAPS: &[(&str, &str)] = &[
+    ("command+n", "send_text all \\033n"),
+    ("shift+command+t", "new_os_window"),
+    ("ctrl+b>ctrl+b", "send_text all \\x02"),
+    ("ctrl+b>c", "new_tab"),
+    ("ctrl+b>escape", "copy_mode"),
+    ("ctrl+b>g", "new_tab_picker"),
+    ("alt+t", "new_tab"),
+    ("ctrl+b>x", "close_window"),
+    ("ctrl+b>n", "next_tab"),
+    ("ctrl+b>ctrl+n", "next_tab"),
+    ("ctrl+b>p", "previous_tab"),
+    ("ctrl+b>ctrl+p", "previous_tab"),
+    ("ctrl+b>w", "tab_picker"),
+    ("ctrl+b>1", "goto_tab 1"),
+    ("ctrl+b>2", "goto_tab 2"),
+    ("ctrl+b>3", "goto_tab 3"),
+    ("ctrl+b>4", "goto_tab 4"),
+    ("ctrl+b>5", "goto_tab 5"),
+    ("ctrl+b>6", "goto_tab 6"),
+    ("ctrl+b>7", "goto_tab 7"),
+    ("ctrl+b>8", "goto_tab 8"),
+    ("ctrl+b>9", "goto_tab 9"),
+    ("ctrl+b>o", "next_window"),
+    ("ctrl+b>ctrl+o", "next_window"),
+    ("ctrl+b>u", "move_window_forward"),
+    ("ctrl+b>shift+u", "swap_with_window"),
+    ("ctrl+b>q", "detach_window new-tab"),
+    ("ctrl+b>shift+q", "detach_window"),
+    ("ctrl+b>r", "load_config_file"),
+    ("ctrl+b>=", "reset_window_sizes"),
+    ("ctrl+b>m", "detach_window ask"),
+    ("ctrl+b>h", "hints"),
+    ("ctrl+b>shift+h", "goto_tab 1"),
+    ("ctrl+b>shift+l", "goto_tab -1"),
+    ("ctrl+b>i", "enable_ime"),
+    ("ctrl+b>%", "split_vertical"),
+    ("ctrl+b>\"", "split_horizontal"),
+    ("ctrl+shift+c", "copy_to_clipboard"),
+    ("ctrl+shift+v", "paste_from_clipboard"),
+    ("ctrl+shift+t", "new_tab"),
+    ("ctrl+shift+w", "close_window"),
+    ("ctrl+shift+plus", "change_font_size all +1.0"),
+    ("ctrl+shift+minus", "change_font_size all -1.0"),
+    ("ctrl+shift+0", "change_font_size all 0"),
+    ("ctrl+,", "settings"),
+];
 
 #[cfg(target_os = "macos")]
-const PLATFORM_MAPS: &str = "map command+c copy_to_clipboard\nmap command+v paste_from_clipboard
-map command+equal increase_font_size
-map command+plus increase_font_size
-map command+minus decrease_font_size
-map command+0 reset_font_size";
+const PLATFORM_MAPS: &[(&str, &str)] = &[
+    ("command+c", "copy_to_clipboard"),
+    ("command+v", "paste_from_clipboard"),
+    ("command+equal", "increase_font_size"),
+    ("command+plus", "increase_font_size"),
+    ("command+minus", "decrease_font_size"),
+    ("command+0", "reset_font_size"),
+];
 #[cfg(not(target_os = "macos"))]
-const PLATFORM_MAPS: &str = "map ctrl+equal increase_font_size
-map ctrl+minus decrease_font_size
-map ctrl+0 reset_font_size";
+const PLATFORM_MAPS: &[(&str, &str)] = &[
+    ("ctrl+equal", "increase_font_size"),
+    ("ctrl+minus", "decrease_font_size"),
+    ("ctrl+0", "reset_font_size"),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -240,12 +247,6 @@ fn parse_action(words: &[&str]) -> Result<Option<Action>, String> {
     Ok(Some(action))
 }
 
-enum Rule {
-    Clear,
-    Bind(Vec<Keystroke>, Option<Action>),
-    CopyMap(Keystroke, Keystroke),
-}
-
 // In copy mode Vim distinguishes H from h. Ordinary shortcut names keep
 // their existing case-insensitive spelling, including Ctrl+B sequences.
 fn copy_stroke(name: &str) -> Result<Keystroke, String> {
@@ -256,64 +257,32 @@ fn copy_stroke(name: &str) -> Result<Keystroke, String> {
     }
 }
 
-fn parse_line(line: &str) -> Result<Option<Rule>, String> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return Ok(None);
-    }
-    let words: Vec<_> = line.split_whitespace().collect();
-    match words.as_slice() {
-        ["clear_all_shortcuts", "yes"] => Ok(Some(Rule::Clear)),
-        ["clear_all_shortcuts", "no"] => Ok(None),
-        ["map", "--mode", "copy", from, to] => {
-            Ok(Some(Rule::CopyMap(copy_stroke(from)?, copy_stroke(to)?)))
-        }
-        ["map", "--mode", ..] => Err("复制模式映射请使用 map --mode copy 源键 目标键".into()),
-        ["map", keys, action @ ..] => {
-            let sequence = keys.split('>').map(parse_key).collect::<Result<_, _>>()?;
-            Ok(Some(Rule::Bind(sequence, parse_action(action)?)))
-        }
-        _ => Err("请使用 map 按键 操作 或 clear_all_shortcuts yes".into()),
-    }
-}
-
-pub fn validate(config: &str) -> Result<(), String> {
-    for (i, line) in config.lines().enumerate() {
-        parse_line(line).map_err(|error| format!("第 {} 行，{}", i + 1, error))?;
-    }
-    Ok(())
-}
-
-#[derive(Default)]
+#[derive(Default, Clone, Debug)]
 struct Bindings {
     normal: HashMap<Vec<Keystroke>, Action>,
     copy: HashMap<Keystroke, Keystroke>,
 }
 
-fn bindings(config: &str) -> Bindings {
-    let mut bindings = Bindings::default();
-    for line in DEFAULT_MAPS
-        .lines()
-        .chain(PLATFORM_MAPS.lines())
-        .chain(config.lines())
-    {
-        match parse_line(line) {
-            Ok(Some(Rule::Clear)) => bindings = Bindings::default(),
-            Ok(Some(Rule::CopyMap(from, to))) => {
-                bindings.copy.insert(from, to);
-            }
-            Ok(Some(Rule::Bind(keys, action))) => {
-                bindings.normal.retain(|old, _| {
-                    !old.starts_with(&keys) && !(action.is_some() && keys.starts_with(old))
-                });
-                if let Some(action) = action {
-                    bindings.normal.insert(keys, action);
-                }
-            }
-            _ => {}
+impl Bindings {
+    fn bind(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let keys = name
+            .split('>')
+            .map(parse_key)
+            .collect::<Result<Vec<_>, _>>()?;
+        let action = parse_action(&value.split_whitespace().collect::<Vec<_>>())?;
+        self.normal.retain(|old, _| {
+            !old.starts_with(&keys) && !(action.is_some() && keys.starts_with(old))
+        });
+        if let Some(action) = action {
+            self.normal.insert(keys, action);
         }
+        Ok(())
     }
-    bindings
+
+    fn bind_copy(&mut self, from: &str, to: &str) -> Result<(), String> {
+        self.copy.insert(copy_stroke(from)?, copy_stroke(to)?);
+        Ok(())
+    }
 }
 
 pub(crate) fn normalized(event: &Keystroke) -> Keystroke {
@@ -329,6 +298,7 @@ pub(crate) fn normalized(event: &Keystroke) -> Keystroke {
     stroke(event.modifiers, key)
 }
 
+#[derive(Clone, Debug)]
 pub struct KeyMap {
     bindings: Bindings,
     pending: Vec<Keystroke>,
@@ -336,13 +306,52 @@ pub struct KeyMap {
 
 impl Default for KeyMap {
     fn default() -> Self {
-        Self::from_config("")
+        Self::from_table(None).expect("invalid built-in shortcuts")
     }
 }
 
 impl KeyMap {
-    pub fn from_config(config: &str) -> Self {
-        let mut bindings = bindings(config);
+    pub fn from_table(item: Option<&Item>) -> AnyResult<Self> {
+        let table = item
+            .map(|i| i.as_table_like().context("keys 必须是表"))
+            .transpose()?;
+        let clear = table
+            .and_then(|t| t.get("clear_defaults"))
+            .map(|v| v.as_bool().context("keys.clear_defaults 必须是布尔值"))
+            .transpose()?
+            .unwrap_or(false);
+        let mut bindings = Bindings::default();
+        if !clear {
+            for &(name, action) in DEFAULT_MAPS.iter().chain(PLATFORM_MAPS) {
+                bindings.bind(name, action).map_err(anyhow::Error::msg)?;
+            }
+        }
+        if let Some(table) = table {
+            for (mode, item) in table.iter() {
+                match mode {
+                    "clear_defaults" => continue,
+                    "normal" | "copy" => {}
+                    _ => bail!("未知的快捷键配置 keys.{mode}"),
+                }
+                let entries = item
+                    .as_table_like()
+                    .with_context(|| format!("keys.{mode} 必须是表"))?;
+                for (key, item) in entries.iter() {
+                    let value = item
+                        .as_str()
+                        .with_context(|| format!("keys.{mode} 的 {key} 必须是字符串"))?;
+                    let result = if mode == "copy" {
+                        bindings.bind_copy(key, value)
+                    } else {
+                        bindings.bind(key, value)
+                    };
+                    result
+                        .map_err(anyhow::Error::msg)
+                        .with_context(|| format!("keys.{mode} 的 {key}"))?;
+                }
+            }
+        }
+        // Build prefixes after every override so removing a sequence never leaves a dead prefix.
         let prefixes: Vec<_> = bindings
             .normal
             .keys()
@@ -351,10 +360,16 @@ impl KeyMap {
         for keys in prefixes {
             bindings.normal.insert(keys, Action::Prefix);
         }
-        Self {
+        Ok(Self {
             bindings,
             pending: Vec::new(),
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_toml(text: &str) -> AnyResult<Self> {
+        let doc = text.parse::<toml_edit::DocumentMut>()?;
+        Self::from_table(doc.get("keys"))
     }
 
     /// Apply at most one translation, even when two mappings form a cycle.
@@ -556,7 +571,6 @@ mod tests {
 
     #[test]
     fn platform_clipboard_respects_overrides_and_preserves_terminal_control_keys() {
-        validate(PLATFORM_MAPS).unwrap();
         let mut keys = KeyMap::default();
         for (binding, action) in [("cmd-c", Copy), ("cmd-v", Paste)] {
             assert_eq!(
@@ -568,18 +582,20 @@ mod tests {
             assert_eq!(keys.press(&key(binding)), None);
             assert_eq!(encode(&key(binding), false, false), vec![byte]);
         }
-        let mut custom = KeyMap::from_config("map cmd+c new_tab\nmap command+v no_op");
+        let mut custom =
+            KeyMap::from_toml("[keys.normal]\n'cmd+c'='new_tab'\n'command+v'='no_op'").unwrap();
         assert_eq!(custom.press(&key("cmd-c")), Some(NewTab));
         assert_eq!(custom.press(&key("cmd-v")), None);
         assert_eq!(
-            KeyMap::from_config("clear_all_shortcuts yes").press(&key("cmd-c")),
+            KeyMap::from_toml("[keys]\nclear_defaults = true")
+                .unwrap()
+                .press(&key("cmd-c")),
             None
         );
     }
 
     #[test]
     fn kitty_default_sequences_and_tab_numbers() {
-        validate(DEFAULT_MAPS).unwrap();
         let mut keys = KeyMap::default();
         for (binding, action) in [
             ("alt-t", NewTab),
@@ -656,35 +672,40 @@ mod tests {
     fn reload_replaces_mappings_and_clears_pending_prefix() {
         let mut keys = KeyMap::default();
         assert_eq!(keys.press(&key("ctrl-b")), Some(Prefix));
-        keys = KeyMap::from_config("clear_all_shortcuts yes\nmap alt+t next_tab");
+        keys = KeyMap::from_toml("[keys]\nclear_defaults=true\n[keys.normal]\n'alt+t'='next_tab'")
+            .unwrap();
         assert_eq!(keys.press(&key("c")), None);
         assert_eq!(keys.press(&key("ctrl-b")), None);
         assert_eq!(keys.press(&key("alt-t")), Some(NextTab));
     }
     #[test]
     fn override_remove_and_reset() {
-        let mut keys = KeyMap::from_config(
-            "# custom\nmap ctrl+b>c next_tab\nmap alt+t no_op\nmap alt+v>n>1 goto_tab 2",
-        );
+        let mut keys = KeyMap::from_toml(
+            "[keys.normal]\n'ctrl+b>c'='next_tab'\n'alt+t'='no_op'\n'alt+v>n>1'='goto_tab 2'",
+        )
+        .unwrap();
         assert_eq!(keys.press(&key("alt-t")), None);
         assert_eq!(keys.press(&key("ctrl-b")), Some(Prefix));
         assert_eq!(keys.press(&key("c")), Some(NextTab));
         assert_eq!(keys.press(&key("alt-v")), Some(Prefix));
         assert_eq!(keys.press(&key("n")), Some(Prefix));
         assert_eq!(keys.press(&key("1")), Some(GotoTab(2)));
-        let mut keys = KeyMap::from_config("map ctrl+b no_op");
+        let mut keys = KeyMap::from_toml("[keys.normal]\n'ctrl+b'='no_op'").unwrap();
         assert_eq!(keys.press(&key("ctrl-b")), None);
         assert_eq!(keys.press(&key("alt-t")), Some(NewTab));
-        let mut keys = KeyMap::from_config("clear_all_shortcuts yes\nmap ctrl++ settings");
+        let mut keys =
+            KeyMap::from_toml("[keys]\nclear_defaults=true\n[keys.normal]\n'ctrl++'='settings'")
+                .unwrap();
         assert_eq!(keys.press(&key("alt-t")), None);
         assert_eq!(keys.press(&key("ctrl-+")), Some(Settings));
     }
 
     #[test]
     fn copy_mappings_are_case_sensitive_and_separate_from_shortcuts() {
-        let config = "map shift+h new_tab\nmap --mode copy H ^\nmap --mode copy L $\nmap --mode copy j K\nmap --mode copy K j";
-        validate(config).unwrap();
-        let mut map = KeyMap::from_config(config);
+        let mut map = KeyMap::from_toml(
+            "[keys.normal]\n'shift+h'='new_tab'\n[keys.copy]\nH='^'\nL='$'\nj='K'\nK='j'",
+        )
+        .unwrap();
         assert_eq!(map.press(&key("shift-h")), Some(NewTab));
         assert_eq!(map.press(&key("shift-l")), None);
         assert_eq!(map.copy_command(&key("shift-h")), &key("^"));
@@ -692,49 +713,37 @@ mod tests {
         assert_eq!(map.copy_command(&key("h")), &key("h"));
         assert_eq!(map.copy_command(&key("j")), &key("shift-k"));
         assert_eq!(map.copy_command(&key("shift-k")), &key("j"));
-        let map = KeyMap::from_config(
-            "map --mode copy H ^\nclear_all_shortcuts yes\nmap --mode copy L $\nmap --mode copy L ^",
-        );
-        assert_eq!(map.copy_command(&key("shift-h")), &key("shift-h"));
-        assert_eq!(map.copy_command(&key("shift-l")), &key("^"));
-        assert!(validate("map --mode copy ctrl+b>H ^").is_err());
     }
 
     #[test]
     fn copy_mappings_require_an_explicit_mode() {
-        for line in [
-            "map H ^",
-            "map L $",
-            "map --mode normal H ^",
-            "map --mode copy H",
-            "map --mode copy H new_tab",
-        ] {
-            assert!(validate(line).is_err(), "{line}");
-        }
-        let mut map = KeyMap::from_config("map --mode copy H ^\nmap --mode copy L $");
+        let mut map = KeyMap::from_toml("[keys.copy]\nH='^'\nL='$'").unwrap();
         for key_name in ["h", "l", "shift-h", "shift-l"] {
             assert_eq!(map.press(&key(key_name)), None, "{key_name}");
         }
     }
 
     #[test]
-    fn unsupported_commands_do_not_override_or_execute() {
+    fn invalid_mappings_reject_the_whole_table() {
         for bad in [
-            "map ctrl+ new_tab",
-            "map ctrl+b> new_tab",
-            "map ctrl++t next_tab",
-            "map alt+t goto_tab 0",
-            "map alt+t kitten shell.py",
-            "map alt+t launch --location=split --cwd=current sh",
-            "map alt+t combine : run script",
-            "map alt+t send_text all command",
+            "keys = 1",
+            "keys.clear_defaults = 'yes'",
+            "keys.unknown = {}",
+            "keys.copy = []",
+            "keys.normal.H = '^'",
+            "keys.copy.H = 'new_tab'",
+            "keys.copy.'ctrl+b>H' = '^'",
+            "keys.normal.'ctrl+' = 'new_tab'",
+            "keys.normal.'ctrl+b>' = 'new_tab'",
+            "keys.normal.'ctrl++t' = 'next_tab'",
+            "keys.normal.'alt+t' = 3",
+            "keys.normal.'alt+t' = 'goto_tab 0'",
+            "keys.normal.'alt+t' = 'kitten shell.py'",
+            "keys.normal.'alt+t' = 'launch --location=split --cwd=current sh'",
+            "keys.normal.'alt+t' = 'combine : run script'",
+            "keys.normal.'alt+t' = 'send_text all command'",
         ] {
-            let config = format!("# test\n\n{bad}");
-            assert!(validate(&config).unwrap_err().contains("第 3 行"));
-            assert_eq!(
-                KeyMap::from_config(&config).press(&key("alt-t")),
-                Some(NewTab)
-            );
+            assert!(KeyMap::from_toml(bad).is_err(), "{bad}");
         }
     }
 

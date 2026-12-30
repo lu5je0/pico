@@ -68,7 +68,7 @@ pico ls
 
 ## 窗口缩放和输入法
 
-macOS 用 `⌘+`、`⌘-` 和 `⌘0`，Linux 用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。等号键也能放大。缩放只影响当前窗口的标签和分屏，按 0 组合键恢复配置字号。使用 `clear_all_shortcuts yes` 的自定义键表需要自行绑定 `increase_font_size`、`decrease_font_size` 和 `reset_font_size`。
+macOS 用 `⌘+`、`⌘-` 和 `⌘0`，Linux 用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0`。等号键也能放大。缩放只影响当前窗口的标签和分屏，按 0 组合键恢复配置字号。启用 `keys.clear_defaults` 后需要自行绑定 `increase_font_size`、`decrease_font_size` 和 `reset_font_size`。
 
 新终端通过 `TERM=xterm-pico` 识别。桌面端在本地或 SSH 认证成功后自动检查 terminfo，缺少时用 `tic` 将继承 `xterm-256color` 的条目安装到当前用户的 `~/.terminfo`。不需要 root，不替换已有文件。若无编译工具、无写权限或验证失败，本次使用 `xterm-256color`。普通 SSH 使用同一条认证连接，不依赖 sshd 接收 `TERM_PROGRAM`。本机后台与远端服务需要运行新版才支持这一行为，已启动的 Shell 保持原环境。详见 [持久连接的处理](../server/README.md#终端类型)。
 
@@ -118,7 +118,7 @@ pico.on("program_changed", function(pane, program)
 end)
 ```
 
-- 每个分屏独立跟踪 OSC 7501。条件 `app` 匹配根记录的程序名，省略则适用于所有程序。同一按键由最后一个匹配的绑定处理。返回 `pico.pass` 继续匹配 `keys.conf`。菜单和已经开始的组合键优先。
+- 每个分屏独立跟踪 OSC 7501。条件 `app` 匹配根记录的程序名，省略则适用于所有程序。同一按键由最后一个匹配的绑定处理。返回 `pico.pass` 继续匹配 `[keys.normal]`。菜单和已经开始的组合键优先。
 - `pane:program()` 返回根记录或 `nil`。记录包含 `app`、`state`、`kind`、`progress`、`title`、`message`。程序自行上报状态，不能用它验证身份。清除子记录不影响根记录。根记录清除、回到 Shell 提示符或终端重置后，应用专属绑定失效。
 - `pane:id()`、`pane:title()`、`pane:is_ssh()`、`pane:hostname()`、`pane:is_persistent()` 和 `pane:paste_events()` 查询当前分屏。手动运行 `ssh` 时，分屏仍属于本地终端。
 - 仅按键回调可使用 `pico.clipboard.text()`、`has_text()`、`has_image()`、`has_files()` 和 `mime_types()` 读取剪贴板。每次回调最多执行一次操作，可选 `pane:prepare_files(complete, options)`、`pane:paste(text)`、`pane:paste_image()`、`pane:send_key(key)` 或 `pane:send_text(text)`。多行粘贴需要程序开启括号粘贴。`pane:paste_image()` 需要程序开启 DEC 5522，收到粘贴事件后自行请求图片数据。
@@ -171,7 +171,7 @@ pico --local-server stop --all
 
 ## 快捷键
 
-沿用 Kitty 的 `map` 语法。前缀 `Ctrl+B` 松开后再按下一键。支持的操作和出厂映射见 [keys.rs](src/keys.rs)。快捷键只通过 `~/.config/pico/keys.conf` 配置。保存后按 `Ctrl+B` 再按 `R`，或点击猫脸菜单中的「重新加载配置」。
+在 `~/.config/pico/config.toml` 中设置快捷键。用 `+` 表示同时按下，用 `>` 表示依次按下，例如 `ctrl+b>c` 表示先按 `Ctrl+B`，松开后再按 `C`。保存后按 `Ctrl+B R` 或在猫脸菜单选择「重新加载配置」。重载失败时当前窗口保留原配置。支持的操作和出厂映射见 [keys.rs](src/keys.rs)。
 
 | 按键 | 操作 |
 | --- | --- |
@@ -188,19 +188,29 @@ pico --local-server stop --all
 | Ctrl+Shift+加号 / 减号 / 0 | 临时调节或重置字号 |
 | `Ctrl+,` 或 macOS 的 `⌘,` | 打开当前窗口的设置，也可从 macOS 菜单栏选择 **pico → 设置…** |
 
-选择器默认选中本地终端，接着按保存顺序列出主机。输入名称、地址或用户名可模糊搜索。用方向键或 Tab 切换，回车打开，Esc 取消，也可以直接点击列表项。使用 `clear_all_shortcuts yes` 时，需在它之后加上 `map ctrl+b>g new_tab_picker`。
+选择器默认选中本地终端，接着按保存顺序列出主机。输入名称、地址或用户名可模糊搜索。用方向键或 Tab 切换，回车打开，Esc 取消，也可以直接点击列表项。
 
-```conf
-map alt+j new_tab
-map ctrl+b>z next_tab
-map alt+t no_op
+```toml
+[keys]
+clear_defaults = false
+
+[keys.normal]
+"alt+j" = "new_tab"
+"ctrl+b>z" = "next_tab"
+"ctrl+b>1" = "goto_tab 1"
+"ctrl+b>%" = "split_vertical"
+'ctrl+b>"' = "split_horizontal"
+"ctrl+b>ctrl+b" = 'send_text all \x02'
+"alt+t" = "no_op"
 ```
 
-后面的映射优先，`no_op` 取消映射。只接受内置命令，不会执行外部 Kitty 插件。默认按 XDG 规范分开存放。运行 pico --help 可以确认实际位置。
+默认保留出厂映射。`no_op` 取消指定键或整个前缀。将 `clear_defaults` 设为 `true` 可清空出厂快捷键，Lua 回调仍然有效。此时需要在 `[keys.normal]` 里自行绑定常用操作，如 `"ctrl+b>r" = "load_config_file"` 和 `"ctrl+b>g" = "new_tab_picker"`。反斜杠转义序列用 TOML 单引号保留原文。快捷键全局生效，不放在 `[[rules]]` 里。
+
+配置、数据和状态按 XDG 规范分开存放。运行 `pico --help` 可以确认实际位置。
 
 | 用途 | 默认路径 | 环境变量 |
 | --- | --- | --- |
-| 外观与快捷键 | ~/.config/pico/config.toml 和 keys.conf | XDG_CONFIG_HOME |
+| 外观与快捷键 | ~/.config/pico/config.toml | XDG_CONFIG_HOME |
 | 服务器与密钥环引用 | ~/.local/share/pico/servers.json | XDG_DATA_HOME |
 | 本机恢复记录 | ~/.local/state/pico/sessions.json | XDG_STATE_HOME |
 
@@ -222,16 +232,17 @@ map alt+t no_op
 | `y`、`yy`、`yiw`、`yiW`、`y$` | 复制选区、当前行、单词、空白分隔的片段、到行尾 |
 | `i`、`Esc`、`q`、`Ctrl+C` | NORMAL 下按 `i` 返回终端。`Esc` 先取消选区或搜索，普通模式下退出。`q` 或 `Ctrl+C` 退出 |
 
-这是内置的 Vim 风格快捷键子集。快照包含当前画面和可用的滚动历史，最多保留 1,048,576 个单元格。宽字符按完整字形移动，复制跨行文本时会合并终端自动折行。若 `keys.conf` 使用了 `clear_all_shortcuts yes`，请显式加入 `map ctrl+b>escape copy_mode`。
+这是内置的 Vim 风格快捷键子集。快照包含当前画面和可用的滚动历史，最多保留 1,048,576 个单元格。宽字符按完整字形移动，复制跨行文本时会合并终端自动折行。清空出厂快捷键后，请在 `[keys.normal]` 里加上 `"ctrl+b>escape" = "copy_mode"`。
 
-可以在同一份 `~/.config/pico/keys.conf` 里为复制模式配置单键映射。例如把 `H` 和 `L` 改成跳到本行首个非空字符和行尾：
+在同一份 TOML 中用 `[keys.copy]` 为复制模式配置单键映射。例如把 `H` 和 `L` 改成跳到本行首个非空字符和行尾。
 
-```text
-map --mode copy H ^
-map --mode copy L $
+```toml
+[keys.copy]
+H = "^"
+L = "$"
 ```
 
-`--mode copy` 必须显式指定。映射仅在只读复制模式的 NORMAL 和 VISUAL 命令里生效，区分大小写，只替换一层。上面的配置也支持 `vL` 和 `yL`，不会改写搜索文本、`f/F/t/T` 后的目标字符，也不影响 Shell 或 Neovim 收到的按键。未指定模式的 `map` 仍需填写 `new_tab` 等操作名。若有 `clear_all_shortcuts yes`，请把映射写在它后面。退出复制模式后按 `Ctrl+B` 再按 `R` 重载配置。
+复制模式映射仅在 NORMAL 和 VISUAL 命令里生效，区分大小写，只替换一层。上面的配置也支持 `vL` 和 `yL`，不会改写搜索文本、`f/F/t/T` 后的目标字符，也不影响 Shell 或 Neovim 收到的按键。退出复制模式后按 `Ctrl+B R` 重载配置。
 
 ## 桌面全局菜单
 
@@ -254,7 +265,7 @@ Linux 通过会话总线为每个窗口单独导出 `com.canonical.dbusmenu`。X
 
 ### 按主机和屏幕配置
 
-编辑 `~/.config/pico/config.toml`，按 `Ctrl+B` 后再按 `R` 重载。首次运行时，若只有旧版的 `settings.json` 或 `local.conf`，pico 会一次性导入，原本的本机设置转为按当前主机名匹配的规则。创建 TOML 后只读取 TOML，格式错误时会报告错误。服务器和快捷键仍独立存放。
+编辑 `~/.config/pico/config.toml`，按 `Ctrl+B` 后再按 `R` 重载。首次运行时，若只有旧版的 `settings.json` 或 `local.conf`，pico 会一次性导入，原本的本机设置转为按当前主机名匹配的规则。创建 TOML 后只读取 TOML，格式错误时会报告错误。服务器仍独立存放，外观与快捷键共用这份 TOML。
 
 ```toml
 font_size = 12.5
@@ -274,7 +285,7 @@ font_size = 13
 vsync = true
 ```
 
-- 全局项放在第一条 `[[rules]]` 前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
+- 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
 - 同一条规则的条件需全部满足。省略的条件不限，数组内任意值匹配即可。`host` 匹配本机短主机名，忽略大小写，与 SSH 目标无关。`os` 可选 `linux` 或 `macos`。
 - `screen = "main"` 指内置屏，`"external"` 指外接屏，和主屏幕设置无关。macOS 使用系统的内置标记，Linux 将 eDP、LVDS、DSI 接口识别为内置屏。无法获得屏幕信息时仅匹配不限制屏幕的规则。Wayland 跨屏时，在窗口完全离开原屏幕后切换。
 - 每个配置项从上到下取首条匹配且包含该项的规则，未覆盖的项使用全局值。`safe_area` 整体匹配，四边以逻辑像素为单位。将更具体的规则排在前面。

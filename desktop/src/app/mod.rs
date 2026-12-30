@@ -127,10 +127,6 @@ impl Desktop {
         let mut message = String::new();
         settings.select_display(w);
         w.set_vsync(settings.vsync);
-        let key_text = config::shortcuts().unwrap_or_else(|e| {
-            message = e.to_string();
-            String::new()
-        });
         let extensions = Extensions::load(&config::directory()).unwrap_or_else(|e| {
             message = format!("{e:#}");
             None
@@ -140,9 +136,9 @@ impl Desktop {
             tab: 0,
             subscriptions: HashMap::new(),
             pt: settings.font_size,
+            keys: settings.layout.keys.clone(),
             settings,
             extensions,
-            keys: KeyMap::from_config(&key_text),
             overlay: Layer::None,
             expanded_group: None,
             window_ime: None,

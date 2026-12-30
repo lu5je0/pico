@@ -1,7 +1,4 @@
-use crate::{
-    keys,
-    transport::{Relay, SshHost, Target},
-};
+use crate::transport::{Relay, SshHost, Target};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -137,12 +134,6 @@ fn read_or(path: &Path, fallback: &str) -> Result<String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(fallback.to_owned()),
         Err(e) => Err(e.into()),
     }
-}
-
-pub fn shortcuts() -> Result<String> {
-    let text = read_or(&directory().join("keys.conf"), "")?;
-    keys::validate(&text).map_err(anyhow::Error::msg)?;
-    Ok(text)
 }
 
 pub fn same_host(a: &SshHost, b: &SshHost) -> bool {

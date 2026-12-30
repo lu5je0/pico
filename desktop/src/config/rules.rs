@@ -1,6 +1,7 @@
 //! Resolve preferences per window. Keep the source so a menu edit can update
 //! just the winning key without serializing resolved values into the defaults.
 use super::{DEFAULT_PT, Insets, atomic, read_or};
+use crate::keys::KeyMap;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{
@@ -136,6 +137,7 @@ pub(super) fn hostname() -> Result<String> {
 #[derive(Default, Debug)]
 pub(crate) struct Rules {
     source: String,
+    pub keys: KeyMap,
     // No output reported, built-in panel, external display.
     resolved: [Preferences; 3],
     // Original array indices, in priority order.
@@ -187,7 +189,10 @@ impl Rules {
         let mut doc = source.parse::<DocumentMut>()?;
         let mut out = Self {
             source,
-            ..Default::default()
+            keys: KeyMap::from_table(doc.remove("keys").as_ref())?,
+            matching: Default::default(),
+            resolved: Default::default(),
+            uses_screen: false,
         };
         let mut tables = [Table::new(), Table::new(), Table::new()];
         if let Some(item) = doc.remove("rules") {
@@ -424,6 +429,55 @@ padding = 3
             assert!(Rules::parse(bad.into(), "host", "linux").is_err(), "{bad}");
         }
     }
+    #[test]
+    fn shortcuts_survive_display_edits_and_reload_without_pending_input() -> Result<()> {
+        use crate::keys::{Action, parse_key};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let source = r#"font_size = 12
+[[rules]]
+when = { screen = "main" }
+font_size = 14
+
+[keys]
+clear_defaults = true
+[keys.normal]
+"ctrl+b>escape" = "copy_mode"
+'ctrl+b>"' = "split_horizontal"
+"ctrl+b>ctrl+b" = 'send_text all \x02'
+[keys.copy]
+H = "^" # first non-blank
+"#;
+        fs::write(&path, source)?;
+        let layout = Rules::load(dir.path())?;
+        let mut prefs = layout.resolve(Some(true));
+        prefs.font_size = 16.;
+        let saved = layout.save(dir.path(), Some(true), &prefs)?;
+        assert_eq!(fs::read_to_string(&path)?, source.replace("= 14", "= 16.0"));
+        let key = |s| parse_key(s).unwrap();
+        let mut keys = saved.keys.clone();
+        assert_eq!(keys.press_normalized(key("alt+t")), None);
+        assert_eq!(keys.copy_command(&key("shift+h")), &key("^"));
+        for (suffix, action) in [
+            ("escape", Action::CopyMode),
+            ("quotedbl", Action::SplitHorizontal),
+            ("ctrl+b", Action::Send(vec![2])),
+        ] {
+            assert_eq!(keys.press_normalized(key("ctrl+b")), Some(Action::Prefix));
+            assert_eq!(keys.press_normalized(key(suffix)), Some(action));
+        }
+        assert_eq!(keys.press_normalized(key("ctrl+b")), Some(Action::Prefix));
+        fs::write(&path, "[keys.normal]\n'ctrl+b>escape' = 'unknown'")?;
+        assert!(Rules::load(dir.path()).is_err());
+        assert_eq!(keys.press_normalized(key("escape")), Some(Action::CopyMode));
+        fs::write(&path, source.replace("copy_mode", "new_tab"))?;
+        let mut next = Rules::load(dir.path())?.keys.clone();
+        assert_eq!(next.press_normalized(key("escape")), None);
+        assert_eq!(next.press_normalized(key("ctrl+b")), Some(Action::Prefix));
+        assert_eq!(next.press_normalized(key("escape")), Some(Action::NewTab));
+        Ok(())
+    }
+
     #[test]
     fn edit_only_the_winning_rule_preserves_other_values_and_comments() -> Result<()> {
         let dir = tempfile::tempdir()?;

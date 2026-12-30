@@ -29,9 +29,9 @@ impl Desktop {
     pub(super) fn reload(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let mut next = Settings::load()?;
         next.select_display(w);
-        let keys = KeyMap::from_config(&config::shortcuts()?);
         self.extensions = Extensions::load(&config::directory())?;
-        self.keys = keys;
+        self.keys = next.layout.keys.clone();
+        self.prefix = false;
         self.settings = next;
         w.set_vsync(self.settings.vsync);
         self.sync_layout(cx);
