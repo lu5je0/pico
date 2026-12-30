@@ -11,6 +11,7 @@ pub(crate) use lifetime::OpenSessions;
 mod links;
 mod mouse;
 mod paste;
+pub(crate) use paste::ImageFilter;
 mod program;
 pub(crate) use program::{Program, Programs};
 mod render;

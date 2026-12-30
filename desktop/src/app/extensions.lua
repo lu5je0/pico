@@ -58,10 +58,25 @@ function Pane:paste_image()
 end
 
 -- Completion is scoped to the original pane and may only paste text.
-function Pane:prepare_files(complete)
+function Pane:prepare_files(complete, options)
     assert(type(complete) == "function", "expected completion callback")
+    if options ~= nil then
+        assert(type(options) == "table", "expected prepare_files options")
+        for key, value in pairs(options) do
+            assert(key == "image_filter", "unknown prepare_files option: " .. tostring(key))
+            assert(type(value) == "function", "image_filter must be a function")
+        end
+    end
     assert(pico.clipboard.has_files() or pico.clipboard.has_image(), "clipboard has no files")
     effect(self, "prepare")
+    if options and options.image_filter and pico.clipboard.has_image() then
+        local plan = options.image_filter(clipboard().mime)
+        if plan ~= nil then
+            assert(type(plan) == "table" and type(plan.mime) == "string" and type(plan.command) == "table",
+                "image_filter must return nil or { mime = ..., command = {...} }")
+            active.image_filter = plan
+        end
+    end
     active.complete = function(paths)
         local ctx = { pane = self, read = function() error("clipboard snapshot expired") end }
         active = ctx
@@ -81,7 +96,7 @@ local function dispatch(fn, data, program, read)
     active = nil
     if not ok then error(result, 0) end
     if result == pico.pass then return "pass" end
-    return ctx.effect or "consume", ctx.arg, ctx.complete
+    return ctx.effect or "consume", ctx.arg, ctx.complete, ctx.image_filter
 end
 
 function pico.clipboard.paste_image() return active.pane:paste_image() end

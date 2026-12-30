@@ -27,7 +27,11 @@ pub(super) enum Effect {
     Send(Vec<u8>),
     Key(Keystroke),
     Image(&'static str),
-    Prepare(ClipboardItem, Function),
+    Prepare {
+        item: ClipboardItem,
+        complete: Function,
+        image_filter: Option<crate::terminal::ImageFilter>,
+    },
 }
 
 fn status(lua: &Lua, program: Option<&Program>) -> mlua::Result<Option<Table>> {
@@ -153,33 +157,35 @@ impl Extensions {
         let mut image_mime = None;
         let mut snapshot = None;
         let mut read = Some(read);
-        let (action, arg, complete): (String, Option<String>, Option<Function>) =
-            self.lua.scope(|scope| {
-                let clipboard = scope.create_function_mut(|_, ()| {
-                    snapshot = read.take().and_then(|f| f());
-                    if matches!(
-                        snapshot
-                            .as_ref()
-                            .and_then(|item| item.metadata())
-                            .map(String::as_str),
-                        Some("text/uri-list" | "application/x-finder-paths")
-                    ) {
-                        return Ok((Some("text/uri-list"), None));
+        let (action, arg, complete, plan): (
+            String,
+            Option<String>,
+            Option<Function>,
+            Option<Table>,
+        ) = self.lua.scope(|scope| {
+            let clipboard = scope.create_function_mut(|_, ()| {
+                snapshot = read.take().and_then(|f| f());
+                if matches!(
+                    snapshot
+                        .as_ref()
+                        .and_then(|item| item.metadata())
+                        .map(String::as_str),
+                    Some("text/uri-list" | "application/x-finder-paths")
+                ) {
+                    return Ok((Some("text/uri-list"), None));
+                }
+                Ok(match snapshot.as_ref().and_then(|i| i.entries().first()) {
+                    Some(ClipboardEntry::Image(i)) => {
+                        image_mime = Some(i.format.mime_type());
+                        (image_mime, None)
                     }
-                    Ok(match snapshot.as_ref().and_then(|i| i.entries().first()) {
-                        Some(ClipboardEntry::Image(i)) => {
-                            image_mime = Some(i.format.mime_type());
-                            (image_mime, None)
-                        }
-                        Some(ClipboardEntry::String(s)) => {
-                            (Some("text/plain"), Some(s.text().clone()))
-                        }
-                        None => (None, None),
-                    })
-                })?;
-                self.dispatch
-                    .call((binding.callback.clone(), pane, mlua::Value::Nil, clipboard))
+                    Some(ClipboardEntry::String(s)) => (Some("text/plain"), Some(s.text().clone())),
+                    None => (None, None),
+                })
             })?;
+            self.dispatch
+                .call((binding.callback.clone(), pane, mlua::Value::Nil, clipboard))
+        })?;
         Ok(match action.as_str() {
             "pass" => Effect::Pass,
             "consume" => Effect::Consume,
@@ -190,10 +196,17 @@ impl Extensions {
                     .map_err(anyhow::Error::msg)?;
                 Effect::Key(key)
             }
-            "prepare" => Effect::Prepare(
-                snapshot.context("剪贴板没有文件")?,
-                complete.context("缺少粘贴回调")?,
-            ),
+            "prepare" => Effect::Prepare {
+                item: snapshot.context("剪贴板没有文件")?,
+                complete: complete.context("缺少粘贴回调")?,
+                image_filter: plan
+                    .map(|plan| -> Result<_> {
+                        let mime = plan.get::<String>("mime")?;
+                        let command = plan.get::<Vec<String>>("command")?;
+                        crate::terminal::ImageFilter::new(&mime, command)
+                    })
+                    .transpose()?,
+            },
             "image" => Effect::Image(image_mime.context("剪贴板没有图片")?),
             _ => bail!("未知的 Lua 操作 {action}"),
         })
@@ -282,10 +295,65 @@ mod tests {
                 "text/uri-list".into(),
             ))
         })?;
-        let Effect::Prepare(_, complete) = effect else {
+        let Effect::Prepare {
+            complete,
+            image_filter: None,
+            ..
+        } = effect
+        else {
             panic!("missing completion")
         };
         assert_eq!(complete.call::<String>("/tmp/path")?, "/tmp/path");
+        Ok(())
+    }
+
+    #[test]
+    fn image_filter_is_opt_in_and_never_runs_on_file_lists() -> Result<()> {
+        let script = r#"
+            local pico=require("pico")
+            pico.keymap.set("ctrl+v",function(pane)
+                return pane:prepare_files(function(path) pane:paste(path) end, {
+                    image_filter = function(mime)
+                        assert(mime == "image/tiff" or mime == "image/png")
+                        if mime == "image/tiff" then
+                            return { mime = "image/png", command = {"/usr/bin/demo","{input}","{output}"} }
+                        end
+                    end
+                })
+            end)
+        "#;
+        let ext = Extensions::compile(Path::new("."), script)?;
+        let key = keys::parse_key("ctrl+v").unwrap();
+        let binding = ext.binding(&key, None).unwrap();
+        for (clip, enabled) in [
+            (
+                ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Tiff, vec![1])),
+                true,
+            ),
+            (
+                ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, vec![2])),
+                false,
+            ),
+            (
+                ClipboardItem::new_string_with_metadata(
+                    "file:///tmp/image.tiff".into(),
+                    "text/uri-list".into(),
+                ),
+                false,
+            ),
+        ] {
+            let result = ext.invoke(binding, ext.lua.create_table()?, || Some(clip))?;
+            let Effect::Prepare {
+                complete,
+                image_filter,
+                ..
+            } = result
+            else {
+                panic!("missing prepare")
+            };
+            assert_eq!(image_filter.is_some(), enabled);
+            assert_eq!(complete.call::<String>("/tmp/demo.png")?, "/tmp/demo.png");
+        }
         Ok(())
     }
 

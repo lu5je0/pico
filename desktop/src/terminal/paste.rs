@@ -152,27 +152,132 @@ fn file_list(clip: &ClipboardItem) -> Result<Vec<String>> {
     Ok(paths)
 }
 
-fn run(clip: ClipboardItem, route: Route, mut input: Input) -> Result<String> {
+fn extension(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
+        ImageFormat::Svg => "svg",
+    }
+}
+
+/// Only the trusted Lua key handler can supply a command. Never interpolate
+/// pasted text, filenames or remote metadata into a shell command.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ImageFilter {
+    format: ImageFormat,
+    command: Vec<String>,
+}
+impl ImageFilter {
+    pub(crate) fn new(mime: &str, command: Vec<String>) -> Result<Self> {
+        let format = ImageFormat::from_mime_type(mime)
+            .filter(|f| *f != ImageFormat::Svg)
+            .context("图片转换需要受支持的位图 MIME 类型")?;
+        ensure!(
+            command
+                .first()
+                .is_some_and(|s| std::path::Path::new(s).is_absolute())
+                && ["{input}", "{output}"]
+                    .iter()
+                    .all(|key| command.iter().any(|a| a == key)),
+            "图片转换命令需要绝对路径和独立的 {{input}}、{{output}} 参数"
+        );
+        Ok(Self { format, command })
+    }
+
+    fn apply(
+        &self,
+        format: ImageFormat,
+        bytes: &[u8],
+        input: &Input,
+    ) -> Result<(io::BufReader<File>, u64)> {
+        use std::{os::unix::fs::PermissionsExt, process::Command};
+        let dir = tempfile::Builder::new()
+            .prefix("pico-filter-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let source = dir.path().join(format!("input.{}", extension(format)));
+        let output = dir
+            .path()
+            .join(format!("output.{}", extension(self.format)));
+        std::fs::write(&source, bytes)?;
+        ensure!(!input.cancelled(), "已取消粘贴");
+        let mut cmd = Command::new(&self.command[0]);
+        for arg in &self.command[1..] {
+            match arg.as_str() {
+                "{input}" => cmd.arg(&source),
+                "{output}" => cmd.arg(&output),
+                _ => cmd.arg(arg),
+            };
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("无法启动本机图片转换命令")?;
+        loop {
+            if input.cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("已取消粘贴");
+            }
+            if let Some(status) = child.try_wait()? {
+                ensure!(status.success(), "本机图片转换失败 · {status}");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(output)
+            .context("转换命令未生成图片")?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file() && meta.len() > 0, "转换结果不是有效文件");
+        let mut reader = io::BufReader::new(file);
+        let actual = image::guess_format(io::BufRead::fill_buf(&mut reader)?)
+            .context("无法识别转换后的图片")?;
+        ensure!(
+            actual.to_mime_type() == self.format.mime_type(),
+            "转换后的图片格式与声明不一致"
+        );
+        // On Unix the open file stays readable after TempDir removes both paths.
+        Ok((reader, meta.len()))
+    }
+}
+
+fn run(
+    clip: ClipboardItem,
+    route: Route,
+    mut input: Input,
+    image_filter: Option<ImageFilter>,
+) -> Result<String> {
     let mut items = Vec::new();
     if matches!(clip.entries().first(), Some(ClipboardEntry::Image(_))) {
         let Some(ClipboardEntry::Image(image)) = clip.into_entries().next() else {
             unreachable!()
         };
-        let ext = match image.format {
-            ImageFormat::Png => "png",
-            ImageFormat::Jpeg => "jpg",
-            ImageFormat::Webp => "webp",
-            ImageFormat::Gif => "gif",
-            ImageFormat::Bmp => "bmp",
-            ImageFormat::Tiff => "tiff",
-            ImageFormat::Svg => "svg",
-        };
+        ensure!(!input.cancelled(), "已取消粘贴");
         ensure!(!image.bytes.is_empty(), "剪贴板图片为空");
+        let (format, size, reader): (_, _, Box<dyn Read>) = if let Some(filter) = image_filter {
+            let (reader, size) = filter.apply(image.format, &image.bytes, &input)?;
+            (filter.format, size, Box::new(reader))
+        } else {
+            (
+                image.format,
+                image.bytes.len() as u64,
+                Box::new(Cursor::new(image.bytes)),
+            )
+        };
         items.push(Item {
-            name: format!("clipboard.{ext}"),
-            size: Some(image.bytes.len() as u64),
+            name: format!("clipboard.{}", extension(format)),
+            size: Some(size),
         });
-        input.files.push(Box::new(Cursor::new(image.bytes)));
+        input.files.push(reader);
     } else {
         let paths = file_list(&clip)?;
         if route == Route::Local {
@@ -237,6 +342,7 @@ impl Pane {
         &mut self,
         clip: ClipboardItem,
         complete: mlua::Function,
+        image_filter: Option<ImageFilter>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         ensure!(
@@ -260,7 +366,7 @@ impl Pane {
                     files: vec![],
                     names: vec![],
                 };
-                let result = run(clip, target, input);
+                let result = run(clip, target, input, image_filter);
                 let _ = tx.send_blocking(Update::Done(result));
             })?;
         self.paste_job = Some(Job {
@@ -328,7 +434,7 @@ impl Pane {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClipboardItem,file_list};
+    use super::{ClipboardItem, file_list};
     #[test]
     fn only_native_file_lists_select_files() {
         let url = "file:///tmp/one%20two\r\nfile:///tmp/%E4%B8%AD\r\n";
@@ -343,5 +449,76 @@ mod tests {
         ] {
             assert!(file_list(&list(bad)).is_err());
         }
+    }
+
+    fn job() -> (super::Input, async_channel::Receiver<super::Update>) {
+        let (updates, rx) = async_channel::unbounded();
+        (
+            super::Input {
+                id: 1,
+                cancel: Default::default(),
+                updates,
+                files: vec![],
+                names: vec![],
+            },
+            rx,
+        )
+    }
+
+    fn copy_filter(mime: &str) -> super::ImageFilter {
+        let cp = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|p| p.join("cp"))
+            .find(|p| p.is_file())
+            .unwrap();
+        super::ImageFilter::new(
+            mime,
+            vec![
+                cp.to_str().unwrap().into(),
+                "{input}".into(),
+                "{output}".into(),
+            ],
+        )
+        .unwrap()
+    }
+    #[test]
+    fn invalid_conversion_fails_before_opening_ssh() {
+        let clip = ClipboardItem::new_image(&gpui::Image::from_bytes(
+            gpui::ImageFormat::Tiff,
+            b"bad image".to_vec(),
+        ));
+        let (task, _rx) = job();
+        let result = super::run(
+            clip,
+            super::Route::Sftp("/nonexistent".into(), None),
+            task,
+            Some(copy_filter("image/png")),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("无法识别转换后的图片")
+        );
+    }
+    #[test]
+    fn image_filter_controls_extension_and_progress() {
+        use super::{Route, Transfer, Update, run};
+        use gpui::{Image, ImageFormat};
+        use std::{fs, path::Path};
+        // A copy command isolates the transport from platform-specific converters.
+        let bytes = include_bytes!("../../../branding/pico-256.png");
+        let (task, rx) = job();
+        let clip = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Tiff, bytes.to_vec()));
+        let result = run(clip, Route::Local, task, Some(copy_filter("image/png"))).unwrap();
+        let path = Path::new(&result);
+        assert!(path.ends_with("clipboard.png"));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        let frames: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            matches!(frames.last(),Some(Update::Tick(Transfer::Progress{name,done,total,..}))
+            if name=="clipboard.png" && *done==bytes.len() as u64 && done==total)
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 }
