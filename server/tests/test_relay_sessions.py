@@ -1142,6 +1142,26 @@ os.read(0, 1)
         finally:
             term.detach()
 
+    @unittest.skipUnless(shutil.which("zsh"), "Zsh required for saved-host integration")
+    def test_zsh_reports_paste_binding_on_attach_and_resume(self):
+        # Ctrl+V is scoped to the foreground app. A title alone does not bind it.
+        self.env['SHELL']=shutil.which('zsh')
+        (self.base/'.zshrc').write_text("PROMPT='READY> '\n")
+        self.start()
+        status=b'\x1b]7501;state=idle:app=zsh'
+        first=Terminal(self.env)
+        try:
+            first.until(status)
+        finally:
+            first.detach()
+        resumed=Terminal(self.env,op='resume')
+        try:
+            resumed.until(status)
+            resumed.send(b'cat')
+            resumed.until(b'\x1b]7501;state=clear')
+        finally:
+            resumed.detach()
+
     def test_replay_current_input_modes_and_disable_transitions(self):
         self.start()
         self.assertEqual(self.command("modes-status").returncode,0)
