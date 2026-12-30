@@ -287,9 +287,6 @@ Linux 通过会话总线为每个窗口单独导出 `com.canonical.dbusmenu`。X
 ```toml
 font_size = 12.5
 tab_font_size = 14
-vertical_tabs = false
-sidebar_columns = 22
-custom_tab_groups = false
 padding = 0
 step_resize = true
 safe_area = { top = 0, right = 0, bottom = 0, left = 0 }
