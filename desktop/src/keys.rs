@@ -265,9 +265,10 @@ fn parse_line(line: &str) -> Result<Option<Rule>, String> {
     match words.as_slice() {
         ["clear_all_shortcuts", "yes"] => Ok(Some(Rule::Clear)),
         ["clear_all_shortcuts", "no"] => Ok(None),
-        ["map", from, to] if to.chars().count() == 1 => {
+        ["map", "--mode", "copy", from, to] => {
             Ok(Some(Rule::CopyMap(copy_stroke(from)?, copy_stroke(to)?)))
         }
+        ["map", "--mode", ..] => Err("复制模式映射请使用 map --mode copy 源键 目标键".into()),
         ["map", keys, action @ ..] => {
             let sequence = keys.split('>').map(parse_key).collect::<Result<_, _>>()?;
             Ok(Some(Rule::Bind(sequence, parse_action(action)?)))
@@ -681,7 +682,7 @@ mod tests {
 
     #[test]
     fn copy_mappings_are_case_sensitive_and_separate_from_shortcuts() {
-        let config = "map shift+h new_tab\nmap H ^\nmap L $\nmap j K\nmap K j";
+        let config = "map shift+h new_tab\nmap --mode copy H ^\nmap --mode copy L $\nmap --mode copy j K\nmap --mode copy K j";
         validate(config).unwrap();
         let mut map = KeyMap::from_config(config);
         assert_eq!(map.press(&key("shift-h")), Some(NewTab));
@@ -691,10 +692,29 @@ mod tests {
         assert_eq!(map.copy_command(&key("h")), &key("h"));
         assert_eq!(map.copy_command(&key("j")), &key("shift-k"));
         assert_eq!(map.copy_command(&key("shift-k")), &key("j"));
-        let map = KeyMap::from_config("map H ^\nclear_all_shortcuts yes\nmap L $\nmap L ^");
+        let map = KeyMap::from_config(
+            "map --mode copy H ^\nclear_all_shortcuts yes\nmap --mode copy L $\nmap --mode copy L ^",
+        );
         assert_eq!(map.copy_command(&key("shift-h")), &key("shift-h"));
         assert_eq!(map.copy_command(&key("shift-l")), &key("^"));
-        assert!(validate("map ctrl+b>H ^").is_err());
+        assert!(validate("map --mode copy ctrl+b>H ^").is_err());
+    }
+
+    #[test]
+    fn copy_mappings_require_an_explicit_mode() {
+        for line in [
+            "map H ^",
+            "map L $",
+            "map --mode normal H ^",
+            "map --mode copy H",
+            "map --mode copy H new_tab",
+        ] {
+            assert!(validate(line).is_err(), "{line}");
+        }
+        let mut map = KeyMap::from_config("map --mode copy H ^\nmap --mode copy L $");
+        for key_name in ["h", "l", "shift-h", "shift-l"] {
+            assert_eq!(map.press(&key(key_name)), None, "{key_name}");
+        }
     }
 
     #[test]

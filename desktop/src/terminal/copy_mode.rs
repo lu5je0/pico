@@ -733,7 +733,7 @@ mod tests {
     fn mapped_line_edges_work_during_selection_and_yank() {
         let mut vt = Terminal::new(24, 4);
         vt.write("   中文 one\r\n  next".as_bytes());
-        let map = KeyMap::from_config("map H ^\nmap L $");
+        let map = KeyMap::from_config("map --mode copy H ^\nmap --mode copy L $");
         let mut m = CopyMode::capture(&mut vt);
         assert_eq!(
             feed_mapped(&mut m, &map, "g g shift+h v shift+l y").unwrap(),
@@ -755,7 +755,7 @@ mod tests {
         let mut vt = Terminal::new(24, 3);
         vt.write(b"Hx LHi");
         let mut mode = CopyMode::capture(&mut vt);
-        let map = KeyMap::from_config("map H ^\nmap L $");
+        let map = KeyMap::from_config("map --mode copy H ^\nmap --mode copy L $");
         feed_mapped(&mut mode, &map, "0 f shift+l");
         assert_eq!(mode.cursor, 3);
         feed_mapped(&mut mode, &map, "/ shift+h i enter");

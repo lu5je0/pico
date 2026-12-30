@@ -227,11 +227,11 @@ map alt+t no_op
 可以在同一份 `~/.config/pico/keys.conf` 里为复制模式配置单键映射。例如把 `H` 和 `L` 改成跳到本行首个非空字符和行尾：
 
 ```text
-map H ^
-map L $
+map --mode copy H ^
+map --mode copy L $
 ```
 
-右侧是单个字符时，映射只在复制模式的命令中生效，区分大小写，按一次只替换一层。上面的配置也支持 `vL` 和 `yL`，不会改写搜索文本或 `f/F/t/T` 后的目标字符。右侧是 `new_tab` 等操作名时，仍按常规快捷键处理。若有 `clear_all_shortcuts yes`，请把映射写在它后面。退出复制模式后按 `Ctrl+B` 再按 `R` 重载配置。
+`--mode copy` 必须显式指定。映射仅在只读复制模式的 NORMAL 和 VISUAL 命令里生效，区分大小写，只替换一层。上面的配置也支持 `vL` 和 `yL`，不会改写搜索文本、`f/F/t/T` 后的目标字符，也不影响 Shell 或 Neovim 收到的按键。未指定模式的 `map` 仍需填写 `new_tab` 等操作名。若有 `clear_all_shortcuts yes`，请把映射写在它后面。退出复制模式后按 `Ctrl+B` 再按 `R` 重载配置。
 
 ## 桌面全局菜单
 
