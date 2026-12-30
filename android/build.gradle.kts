@@ -6,9 +6,8 @@ plugins {
 
 apply(from = "native.gradle.kts")
 
-val releaseFiles = rootProject.file("releases/android")
 val signingDirectory = rootProject.file(".signing")
-val repository = releaseFiles.resolve("repository.txt").readText().trim()
+val repository = file("repository.txt").readText().trim()
 require(repository.matches(Regex("[A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*")))
 val releases = "https://github.com/$repository/releases"
 

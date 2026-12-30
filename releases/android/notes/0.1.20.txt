@@ -1,1 +1,0 @@
-授权后服务器列表首行自动显示 Termux。点名称返回已有本机终端，点右侧＋新开独立标签。支持 Termux 未运行时从 pico 直接打开本机终端。关闭标签时优先返回已打开的会话，不再误连挂起的 SSH。首次使用请在 Termux 设置 allow-external-apps = true，运行 termux-reload-settings，再从服务器页右上角选择「本机 · Termux」并授权。

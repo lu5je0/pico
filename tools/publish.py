@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 
-from release import ANDROID_RELEASES, GRADLE, PACKAGE, ROOT, make_release, write_manifest
+from release import ANDROID_REPOSITORY, GRADLE, PACKAGE, ROOT, make_release, write_manifest
 
 MAX_MANIFEST = 64 * 1024
 MAX_APK = 128 * 1024 * 1024
@@ -29,9 +29,11 @@ def build_tools(root):
 
 def stage(root, directory):
     tools = build_tools(root)
-    current = make_release(root, tools / "aapt")
-    check_version(current, current)
     local = json.loads((root / "dist" / "latest.json").read_bytes())
+    if not isinstance(local, dict):
+        raise ValueError("无效的本地更新清单")
+    current = make_release(root, tools / "aapt", notes=local.get("notes", ""))
+    check_version(current, current)
     if local != current:
         raise ValueError("本地清单与当前版本或 APK 不一致，请重新构建")
     apk = directory / current["filename"]
@@ -77,7 +79,7 @@ class GitHub:
     """All commands target one validated repository. Never infer absence from a CLI error."""
 
     def __init__(self, root):
-        lines = (root / ANDROID_RELEASES / "repository.txt").read_text(encoding="utf-8").splitlines()
+        lines = (root / ANDROID_REPOSITORY).read_text(encoding="utf-8").splitlines()
         if (len(lines) != 1 or not re.fullmatch(
                 r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}", lines[0])
                 or lines[0].endswith((".git", "."))):

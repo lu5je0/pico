@@ -18,7 +18,7 @@ Gradle 直接使用本次构建生成的原生库。构建脚本在生成更新�
 
 ## 发布 Android APK
 
-1. 递增 `android/build.gradle.kts` 中的 `versionCode` 和 `versionName`，在 `releases/android/notes/<versionName>.txt` 写中文更新说明。
+1. 递增 `android/build.gradle.kts` 中的 `versionCode` 和 `versionName`。如需更新说明，在本次构建时设置 `PICO_RELEASE_NOTES`，内容只随更新清单分发。
 2. 运行上面的签名构建命令，同时生成 `dist/latest.json`。运行 `python3 -B -m unittest discover -s tools -p 'test_*.py'` 检查清单和发布逻辑。
 3. 默认只更新 transfer 的签名 APK 和 `pico.json`。发布时将本地清单映射为这个文件名。未配置或校验失败时停止，不会改发 GitHub。
 
@@ -34,7 +34,7 @@ nix develop ./tools/android -c python3 -B tools/publish.py
 
 ### 单独发布到 GitHub Releases
 
-仅在明确要求发布 GitHub 时，确认 [repository.txt](../releases/android/repository.txt) 指向目标仓库，代码已经推送，使用已登录的 `gh` 和以下命令。此命令不更新 transfer。
+仅在明确要求发布 GitHub 时，确认 [repository.txt](../android/repository.txt) 指向目标仓库，代码已经推送，使用已登录的 `gh` 和以下命令。此命令不更新 transfer。
 
 ```sh
 nix develop ./tools/android -c python3 -B tools/publish.py --github

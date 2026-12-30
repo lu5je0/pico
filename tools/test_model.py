@@ -18,8 +18,8 @@ from test_publish import FakeGitHub
 class ModelTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (self.root / "releases/android").mkdir(parents=True)
-        (self.root / "releases/android/repository.txt").write_text("owner/pico\n")
+        (self.root / "android").mkdir()
+        (self.root / "android/repository.txt").write_text("owner/pico\n")
         self.source = self.root / "source.gram"
         self.notice = self.root / "notice.md"
         self.notice.write_text("模型授权说明\n", encoding="utf-8")

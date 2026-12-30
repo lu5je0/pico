@@ -34,3 +34,6 @@ __pycache__/
 
 # Android native libraries are built from source by Gradle.
 /android/src/main/jniLibs/
+
+# Release notes belong to build artifacts only.
+/releases/

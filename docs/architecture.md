@@ -17,7 +17,7 @@
 | 桌面本机服务与管理命令 | [Unix 客户端](../desktop/src/transport/local.rs)、[本地入口](../desktop/native/local_server.c)、[共享 PTY 主机](../server/src/host.inc) | [本机隔离回归](../desktop/tests/local_sessions.py) |
 | 常驻进程、快照、共享输入、认证 | [server/src](../server/src/) | [server/tests](../server/tests/) |
 | 安装模板、能力探测、部署单元 | [server/assets/relay](../server/assets/relay/) | 安装测试与客户端兼容性 |
-| 版本说明、下载位置 | [releases/android](../releases/android/) | 发布脚本单测 |
+| Android 发布目标 | [android/repository.txt](../android/repository.txt) | 发布脚本单测 |
 | 会话发现与恢复校验、视口、ZMODEM 协议 | [shared/pico-core](../shared/pico-core/) | Rust 单测、JNI 回环与双端联调 |
 | 跨端字体及其许可 | [shared/assets](../shared/assets/) | 成品资源校验 |
 

@@ -1,1 +1,0 @@
-关闭本机 Termux 或 SSH 标签时，优先回到其他已打开的标签。如果只剩挂起的 SSH 会话，就返回服务器列表，避免意外重连。首次使用本机终端请在 Termux 启用 allow-external-apps，并授予 pico 运行命令的权限。

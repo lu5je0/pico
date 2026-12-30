@@ -27,7 +27,7 @@ nix develop --offline ./tools/android -c bash tools/build.sh --offline --max-wor
 
 [构建脚本](../tools/build.sh) 使用根目录的 Gradle Wrapper 和 `.signing/`，从 `android/build/outputs/apk/release/` 读取签名包，验证签名后生成 `dist/pico-<版本>.apk` 和 `dist/latest.json`。构建不会上传文件。已安装应用的覆盖升级需要原签名，迁移开发环境时请保留完整的 `.signing/`。
 
-在 [build.gradle.kts](build.gradle.kts) 中维护版本号、SDK 版本和依赖。GitHub 发布仓库名和各版本说明位于 [releases/android](../releases/android/)。APK、服务端和离线词典的日常构建互相独立。
+在 [build.gradle.kts](build.gradle.kts) 中维护版本号、SDK 版本和依赖。GitHub 发布仓库名由 [repository.txt](repository.txt) 指定。APK、服务端和离线词典的日常构建互相独立。
 
 ## 代码入口
 

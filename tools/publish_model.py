@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 from publish import GitHub, check_initial
-from release import ANDROID_RELEASES, ROOT, write_manifest
+from release import ANDROID_REPOSITORY, ROOT, write_manifest
 
 TAG = "wanxiang"
 LIMIT = 512 * 1024 * 1024
@@ -100,7 +100,7 @@ def check_version(root, current, previous):
 
 def publish(source, code, version, notice, create=False, root=ROOT):
     github = GitHub(root)
-    with (root / ANDROID_RELEASES / "repository.txt").open(encoding="utf-8") as lock, tempfile.TemporaryDirectory() as tmp:
+    with (root / ANDROID_REPOSITORY).open(encoding="utf-8") as lock, tempfile.TemporaryDirectory() as tmp:
         fcntl.flock(lock, fcntl.LOCK_EX)
         directory = Path(tmp)
         current = stage(root, directory, source, code, version, notice)

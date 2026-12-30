@@ -79,8 +79,7 @@ class PublishTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "android").mkdir()
-        (self.root / "releases/android").mkdir(parents=True)
-        self.config = self.root / "releases/android/repository.txt"
+        self.config = self.root / "android/repository.txt"
         self.config.write_text("owner/pico\n")
         (self.root / "android/build.gradle.kts").write_text('buildToolsVersion = "36.0.0"')
         self.dist = self.root / "dist"
