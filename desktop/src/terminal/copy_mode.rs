@@ -4,6 +4,7 @@ use super::{
     Notice, Pane, Terminal,
     vt::{Cell, Frame},
 };
+use crate::keys::KeyMap;
 use gpui::{ClipboardItem, Context, Keystroke};
 use std::sync::Arc;
 
@@ -289,7 +290,13 @@ impl CopyMode {
         Result::Yank(text)
     }
 
-    fn key(&mut self, k: &Keystroke) -> Result {
+    fn key(&mut self, key: &Keystroke, keys: &KeyMap) -> Result {
+        // A search string or the argument of a character find is literal.
+        let k = if self.input.is_some() || matches!(self.pending, Some('f' | 'F' | 't' | 'T')) {
+            key
+        } else {
+            keys.copy_command(key)
+        };
         let m = k.modifiers;
         let key = if m.shift {
             k.key.to_uppercase()
@@ -398,6 +405,7 @@ impl CopyMode {
         };
         match motion {
             "q" => return Result::Exit,
+            "i" if pending.is_none() && self.anchor.is_none() => return Result::Exit,
             "f" | "F" | "t" | "T" => {
                 self.count = count;
                 self.pending = key.chars().next();
@@ -619,11 +627,11 @@ impl Pane {
         cx.emit(Notice::ImeChanged);
         cx.notify()
     }
-    pub fn copy_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
+    pub fn copy_key(&mut self, key: &Keystroke, keys: &KeyMap, cx: &mut Context<Self>) {
         let Some(mode) = self.copy_mode.as_mut() else {
             return;
         };
-        let outcome = mode.key(key);
+        let outcome = mode.key(key, keys);
         if !matches!(outcome, Result::Stay) {
             if let Result::Yank(text) = outcome
                 && !text.is_empty()
@@ -649,8 +657,11 @@ impl Pane {
 mod tests {
     use super::*;
     fn feed(mode: &mut CopyMode, keys: &str) -> Option<String> {
+        feed_mapped(mode, &KeyMap::default(), keys)
+    }
+    fn feed_mapped(mode: &mut CopyMode, map: &KeyMap, keys: &str) -> Option<String> {
         for key in keys.split_whitespace() {
-            match mode.key(&crate::keys::parse_key(key).unwrap()) {
+            match mode.key(&crate::keys::parse_key(key).unwrap(), map) {
                 Result::Yank(text) => return Some(text),
                 Result::Exit => panic!("unexpected exit"),
                 Result::Stay => {}
@@ -719,11 +730,46 @@ mod tests {
     }
 
     #[test]
+    fn mapped_line_edges_work_during_selection_and_yank() {
+        let mut vt = Terminal::new(24, 4);
+        vt.write("   中文 one\r\n  next".as_bytes());
+        let map = KeyMap::from_config("map H ^\nmap L $");
+        let mut m = CopyMode::capture(&mut vt);
+        assert_eq!(
+            feed_mapped(&mut m, &map, "g g shift+h v shift+l y").unwrap(),
+            "中文 one"
+        );
+        let mut m = CopyMode::capture(&mut vt);
+        assert_eq!(
+            feed_mapped(&mut m, &map, "shift+h y shift+l").unwrap(),
+            "next"
+        );
+        assert!(matches!(
+            m.key(&crate::keys::parse_key("i").unwrap(), &map),
+            Result::Exit
+        ));
+    }
+
+    #[test]
+    fn mapped_letters_stay_literal_in_search_and_find() {
+        let mut vt = Terminal::new(24, 3);
+        vt.write(b"Hx LHi");
+        let mut mode = CopyMode::capture(&mut vt);
+        let map = KeyMap::from_config("map H ^\nmap L $");
+        feed_mapped(&mut mode, &map, "0 f shift+l");
+        assert_eq!(mode.cursor, 3);
+        feed_mapped(&mut mode, &map, "/ shift+h i enter");
+        assert_eq!(mode.query, "Hi");
+        assert_eq!(mode.cursor, 4);
+        assert_eq!(feed_mapped(&mut mode, &map, "v i w y").unwrap(), "LHi");
+    }
+
+    #[test]
     fn block_and_read_only_keys() {
         let mut vt = Terminal::new(12, 3);
         vt.write(b"one\r\ntwo\r\nthree");
         let mut m = CopyMode::capture(&mut vt);
-        assert_eq!(feed(&mut m, "i d x p g g ctrl+v j l y").unwrap(), "on\ntw");
+        assert_eq!(feed(&mut m, "d x p g g ctrl+v j l y").unwrap(), "on\ntw");
         feed(&mut m, "escape shift+g");
         let frame = m.frame(3, 2);
         assert_eq!(frame.cursor, Some((0, 1, 0)));

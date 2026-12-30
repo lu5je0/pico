@@ -56,7 +56,7 @@ impl Desktop {
         let normalized = keys::normalized(key);
         if v.read(cx).copying() {
             cx.stop_propagation();
-            v.update(cx, |p, cx| p.copy_key(&normalized, cx));
+            v.update(cx, |p, cx| p.copy_key(&normalized, &self.keys, cx));
             return;
         }
         if !had_prefix && let Some(ext) = &self.extensions {

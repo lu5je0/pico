@@ -243,6 +243,17 @@ fn parse_action(words: &[&str]) -> Result<Option<Action>, String> {
 enum Rule {
     Clear,
     Bind(Vec<Keystroke>, Option<Action>),
+    CopyMap(Keystroke, Keystroke),
+}
+
+// In copy mode Vim distinguishes H from h. Ordinary shortcut names keep
+// their existing case-insensitive spelling, including Ctrl+B sequences.
+fn copy_stroke(name: &str) -> Result<Keystroke, String> {
+    if name.len() == 1 && name.as_bytes()[0].is_ascii_uppercase() {
+        parse_key(&format!("shift+{name}"))
+    } else {
+        parse_key(name)
+    }
 }
 
 fn parse_line(line: &str) -> Result<Option<Rule>, String> {
@@ -254,6 +265,9 @@ fn parse_line(line: &str) -> Result<Option<Rule>, String> {
     match words.as_slice() {
         ["clear_all_shortcuts", "yes"] => Ok(Some(Rule::Clear)),
         ["clear_all_shortcuts", "no"] => Ok(None),
+        ["map", from, to] if to.chars().count() == 1 => {
+            Ok(Some(Rule::CopyMap(copy_stroke(from)?, copy_stroke(to)?)))
+        }
         ["map", keys, action @ ..] => {
             let sequence = keys.split('>').map(parse_key).collect::<Result<_, _>>()?;
             Ok(Some(Rule::Bind(sequence, parse_action(action)?)))
@@ -269,21 +283,30 @@ pub fn validate(config: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn bindings(config: &str) -> HashMap<Vec<Keystroke>, Action> {
-    let mut bindings = HashMap::<Vec<Keystroke>, Action>::new();
+#[derive(Default)]
+struct Bindings {
+    normal: HashMap<Vec<Keystroke>, Action>,
+    copy: HashMap<Keystroke, Keystroke>,
+}
+
+fn bindings(config: &str) -> Bindings {
+    let mut bindings = Bindings::default();
     for line in DEFAULT_MAPS
         .lines()
         .chain(PLATFORM_MAPS.lines())
         .chain(config.lines())
     {
         match parse_line(line) {
-            Ok(Some(Rule::Clear)) => bindings.clear(),
+            Ok(Some(Rule::Clear)) => bindings = Bindings::default(),
+            Ok(Some(Rule::CopyMap(from, to))) => {
+                bindings.copy.insert(from, to);
+            }
             Ok(Some(Rule::Bind(keys, action))) => {
-                bindings.retain(|old, _| {
+                bindings.normal.retain(|old, _| {
                     !old.starts_with(&keys) && !(action.is_some() && keys.starts_with(old))
                 });
                 if let Some(action) = action {
-                    bindings.insert(keys, action);
+                    bindings.normal.insert(keys, action);
                 }
             }
             _ => {}
@@ -306,7 +329,7 @@ pub(crate) fn normalized(event: &Keystroke) -> Keystroke {
 }
 
 pub struct KeyMap {
-    bindings: HashMap<Vec<Keystroke>, Action>,
+    bindings: Bindings,
     pending: Vec<Keystroke>,
 }
 
@@ -320,16 +343,22 @@ impl KeyMap {
     pub fn from_config(config: &str) -> Self {
         let mut bindings = bindings(config);
         let prefixes: Vec<_> = bindings
+            .normal
             .keys()
             .flat_map(|keys| (1..keys.len()).map(|n| keys[..n].to_vec()))
             .collect();
         for keys in prefixes {
-            bindings.insert(keys, Action::Prefix);
+            bindings.normal.insert(keys, Action::Prefix);
         }
         Self {
             bindings,
             pending: Vec::new(),
         }
+    }
+
+    /// Apply at most one translation, even when two mappings form a cycle.
+    pub(crate) fn copy_command<'a>(&'a self, key: &'a Keystroke) -> &'a Keystroke {
+        self.bindings.copy.get(key).unwrap_or(key)
     }
 
     pub fn reset(&mut self) {
@@ -346,7 +375,7 @@ impl KeyMap {
     pub fn press_normalized(&mut self, event: Keystroke) -> Option<Action> {
         let prefixed = !self.pending.is_empty();
         self.pending.push(event);
-        let action = self.bindings.get(&self.pending).cloned();
+        let action = self.bindings.normal.get(&self.pending).cloned();
         if action != Some(Action::Prefix) {
             self.reset();
         }
@@ -648,6 +677,24 @@ mod tests {
         let mut keys = KeyMap::from_config("clear_all_shortcuts yes\nmap ctrl++ settings");
         assert_eq!(keys.press(&key("alt-t")), None);
         assert_eq!(keys.press(&key("ctrl-+")), Some(Settings));
+    }
+
+    #[test]
+    fn copy_mappings_are_case_sensitive_and_separate_from_shortcuts() {
+        let config = "map shift+h new_tab\nmap H ^\nmap L $\nmap j K\nmap K j";
+        validate(config).unwrap();
+        let mut map = KeyMap::from_config(config);
+        assert_eq!(map.press(&key("shift-h")), Some(NewTab));
+        assert_eq!(map.press(&key("shift-l")), None);
+        assert_eq!(map.copy_command(&key("shift-h")), &key("^"));
+        assert_eq!(map.copy_command(&key("shift-l")), &key("$"));
+        assert_eq!(map.copy_command(&key("h")), &key("h"));
+        assert_eq!(map.copy_command(&key("j")), &key("shift-k"));
+        assert_eq!(map.copy_command(&key("shift-k")), &key("j"));
+        let map = KeyMap::from_config("map H ^\nclear_all_shortcuts yes\nmap L $\nmap L ^");
+        assert_eq!(map.copy_command(&key("shift-h")), &key("shift-h"));
+        assert_eq!(map.copy_command(&key("shift-l")), &key("^"));
+        assert!(validate("map ctrl+b>H ^").is_err());
     }
 
     #[test]
