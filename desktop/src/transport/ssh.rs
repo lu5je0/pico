@@ -266,27 +266,25 @@ impl Control {
         verify_gateway: bool,
     ) -> Result<Terminal> {
         if !host.credential.is_empty() {
-            let secret = credentials::lookup(worker, host);
-            let result = secret.and_then(|password| {
-                credentials::authenticate(
+            let reason = match credentials::lookup(worker, host) {
+                Ok(password) => match credentials::authenticate(
                     worker,
                     self.master(host, Login::Password, via),
                     &self.socket,
                     &self.dir.join("askpass"),
                     password,
-                )
-            });
-            match result {
-                Ok(tty) => {
-                    credentials::authenticated(host);
-                    return Ok(tty);
-                }
-                Err(_) => worker.emit(Event::Data(
-                    "\r\n密钥环或已存密码不可用，或主机尚未受信任。请通过 SSH 交互登录。\r\n"
-                        .as_bytes()
-                        .to_vec(),
-                ))?,
-            }
+                ) {
+                    Ok(tty) => {
+                        credentials::authenticated(host);
+                        return Ok(tty);
+                    }
+                    Err(_) => "已读取保存的密码，但 SSH 自动登录失败，请核对主机指纹和密码",
+                },
+                Err(_) => "未能从系统凭据库读取此主机的密码",
+            };
+            worker.emit(Event::Data(
+                format!("\r\n{} · {reason}。请通过 SSH 交互登录。\r\n", host.host).into_bytes(),
+            ))?;
         }
         let login = if verify_gateway {
             Login::VerifyGateway
@@ -307,18 +305,20 @@ impl Control {
         route: &str,
         shared: bool,
     ) -> Result<()> {
-        if shared {
+        let reason = if shared {
             let command = format!(r#"exec "$HOME/.local/bin/pico-server" prepare-jump {route}"#);
-            let prepared = credentials::jump_password(worker, target)
-                .and_then(|password| self.request(worker, &command, &password.0));
-            if prepared.is_ok_and(|reply| reply.is_empty()) {
-                return Ok(());
+            match credentials::jump_password(worker, target) {
+                Ok(password) => match self.request(worker, &command, &password.0) {
+                    Ok(reply) if reply.is_empty() => return Ok(()),
+                    _ => "跳板机未能接收目标密码",
+                },
+                Err(_) => "未能从系统凭据库读取目标密码",
             }
-        }
+        } else {
+            "跳板机服务不支持转交目标密码"
+        };
         worker.emit(Event::Data(
-            "\r\n无法为本次跳板连接提供已存密码，请在终端登录。\r\n"
-                .as_bytes()
-                .to_vec(),
+            format!("\r\n{} · {reason}，请在终端登录。\r\n", target.host).into_bytes(),
         ))
     }
 

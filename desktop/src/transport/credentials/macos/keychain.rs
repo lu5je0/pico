@@ -122,14 +122,19 @@ pub(super) fn store(record: &str, input: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn read(record: &str, silent: bool) -> Result<Vec<u8>> {
+pub(super) enum Access {
+    Login,
+    Discovery,
+}
+
+pub(super) fn read(record: &str, access: Access) -> Result<Vec<u8>> {
     let dict = query(record)?;
     let mut result = ptr::null();
     // Apply the UI policy only to this query. A global interaction switch
     // would race an explicit save or login elsewhere in the same process.
     unsafe {
         CFDictionarySetValue(dict.0.cast_mut(), kSecReturnData, kCFBooleanTrue);
-        if silent {
+        if matches!(access, Access::Discovery) {
             CFDictionarySetValue(
                 dict.0.cast_mut(),
                 kSecUseAuthenticationUI,

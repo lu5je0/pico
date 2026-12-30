@@ -118,6 +118,8 @@ pub(super) fn lookup(worker: &Worker, host: &SshHost) -> Result<Password> {
         &reference(host, &host.credential)?,
         &[],
     )?);
+    // A local authorization sheet can outlive the tab which requested it.
+    worker.running()?;
     if value.0.last() == Some(&b'\n') {
         value.0.pop();
     }
@@ -140,6 +142,9 @@ pub(super) fn silent(host: &SshHost, deadline: Instant) -> Option<Password> {
         }
         retry.insert(key.clone(), now + Duration::from_secs(30));
     }
+    #[cfg(target_os = "macos")]
+    let secret = unlocked(&key, deadline)?;
+    #[cfg(target_os = "linux")]
     let secret = unlocked(None, &key, deadline)?;
     RETRY
         .lock()
@@ -148,6 +153,12 @@ pub(super) fn silent(host: &SshHost, deadline: Instant) -> Option<Password> {
     Some(secret)
 }
 
+// A new jump login is a foreground request. On macOS, allow Keychain UI
+// and keep the authorized result even when unlocking takes several seconds.
+#[cfg(target_os = "macos")]
+pub(super) use lookup as jump_password;
+
+#[cfg(target_os = "linux")]
 pub(super) fn jump_password(worker: &Worker, host: &SshHost) -> Result<Password> {
     let key = reference(host, &host.credential)?;
     unlocked(Some(worker), &key, Instant::now() + Duration::from_secs(2)).context("目标密码不可用")

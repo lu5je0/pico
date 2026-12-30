@@ -1,4 +1,5 @@
 //! Darwin's Unix socket peer credentials and local Keychain backend.
+use self::keychain::Access;
 use super::{Password, Worker};
 use anyhow::{Result, bail, ensure};
 use std::{
@@ -21,23 +22,17 @@ pub(super) fn keyring(
     match action {
         "store" => keychain::store(record, input)?,
         "clear" => keychain::clear(record)?,
-        "lookup" => return keychain::read(record, false),
+        "lookup" => return keychain::read(record, Access::Login),
         _ => bail!("无效的钥匙串操作"),
     }
     Ok(Vec::new())
 }
 
-pub(super) fn unlocked(owner: Option<&Worker>, key: &str, deadline: Instant) -> Option<Password> {
+pub(super) fn unlocked(key: &str, deadline: Instant) -> Option<Password> {
     if Instant::now() >= deadline {
         return None;
     }
-    if let Some(worker) = owner {
-        worker.running().ok()?;
-    }
-    let value = Password(keychain::read(key, true).ok()?);
-    if let Some(worker) = owner {
-        worker.running().ok()?;
-    }
+    let value = Password(keychain::read(key, Access::Discovery).ok()?);
     (Instant::now() < deadline).then_some(value)
 }
 
@@ -138,11 +133,11 @@ mod tests {
         let sample = "  临时 test  ";
         host.credential = save_password(&host, sample).unwrap();
         let key = reference(&host, &host.credential).unwrap();
-        let explicit = keychain::read(&key, false).map(Password);
-        let silent = keychain::read(&key, true).map(Password);
+        let explicit = keychain::read(&key, Access::Login).map(Password);
+        let silent = keychain::read(&key, Access::Discovery).map(Password);
         clear_password(&host).unwrap();
         assert!(explicit.unwrap().0 == sample.as_bytes());
         assert!(silent.unwrap().0 == sample.as_bytes());
-        assert!(keychain::read(&key, true).is_err());
+        assert!(keychain::read(&key, Access::Discovery).is_err());
     }
 }
