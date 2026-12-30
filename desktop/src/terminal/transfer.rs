@@ -42,6 +42,23 @@ fn basename(name: &str) -> &str {
 }
 
 impl Pane {
+    pub(super) fn transfer_busy(&self) -> bool {
+        self.transfer.as_ref().is_some_and(|t| !t.finished)
+    }
+
+    pub(super) fn begin_paste(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.transfer = Some(TransferCard {
+            id,
+            label: "准备文件".into(),
+            detail: "正在准备粘贴…".into(),
+            progress: None,
+            average: None,
+            finished: false,
+            failed: false,
+        });
+        cx.notify();
+    }
+
     pub(super) fn transfer_event(&mut self, event: Transfer, cx: &mut Context<Self>) {
         match event {
             Transfer::Pick {
@@ -243,6 +260,8 @@ impl Pane {
                                     {
                                         if t.finished {
                                             p.transfer = None
+                                        } else if let Some(job) = &p.paste_job {
+                                            job.cancel();
                                         } else if let Some(pty) = &p.pty {
                                             pty.cancel_transfer(id)
                                         }

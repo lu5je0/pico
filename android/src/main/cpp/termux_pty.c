@@ -201,6 +201,54 @@ static void reap(pid_t pid) {
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
+// Independent authenticated stream, no bytes are interpreted by the shell.
+// A batch is private until the client commits with an empty name.
+static int get_chunk(int sock,unsigned char *buf,unsigned limit) {
+    unsigned char header[2];
+    if (!exchange(sock,header,2,0)) return -1;
+    unsigned n=header[0]*256u+header[1];
+    if (n>limit || !exchange(sock,buf,n,0)) return -1;
+    return (int)n;
+}
+
+static int receive_files(int sock,const char *prefix) {
+    char path[PATH_MAX];
+    if (snprintf(path,sizeof(path),"%s/tmp/pico-XXXXXX",prefix)>=(int)sizeof(path) ||
+        !mkdtemp(path)) return 1;
+    int dir=open(path,O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    unsigned char buf[32768], names[64][256], ack='K';
+    size_t len=strlen(path);
+    unsigned char header[2]={(unsigned char)(len>>8),(unsigned char)len};
+    unsigned count=0;
+    int file=-1;
+    if (dir<0 || !exchange(sock,header,2,1) || !exchange(sock,(unsigned char *)path,len,1)) goto fail;
+    for (;;) {
+        int n=get_chunk(sock,buf,255);
+        if (n<0) goto fail;
+        if (n==0) {
+            if (!count || !exchange(sock,&ack,1,1)) goto fail;
+            close(dir);
+            return 0;
+        }
+        if (count>=64 || memchr(buf,0,n) || memchr(buf,'/',n)) goto fail;
+        buf[n]=0;
+        file=openat(dir,(char *)buf,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+        if (file<0) goto fail;
+        memcpy(names[count++],buf,n+1);
+        while ((n=get_chunk(sock,buf,sizeof(buf)))>0)
+            if (!exchange(file,buf,n,1)) goto fail;
+        int status=close(file);
+        file=-1;
+        if (n<0 || status || !exchange(sock,&ack,1,1)) goto fail;
+    }
+fail:
+    if (file>=0) close(file);
+    while (count) unlinkat(dir,(char *)names[--count],0);
+    if (dir>=0) close(dir);
+    rmdir(path);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     const char *prefix = getenv("PREFIX");
     if (argc != 2 || !app_user(prefix) || !*argv[1] || strlen(argv[1]) > 5) return 1;
@@ -221,8 +269,9 @@ int main(int argc, char **argv) {
     int sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     unsigned char first[9];
     struct winsize ws;
-    if (sock < 0 || !authenticate(sock, port) || !exchange(sock, first, sizeof(first), 0)
-        || !dimensions(first, &ws)) return 1;
+    if (sock < 0 || !authenticate(sock, port) || !exchange(sock, first, sizeof(first), 0)) return 1;
+    if (first[0]=='P') return receive_files(sock,prefix);
+    if (!dimensions(first, &ws)) return 1;
 
     int status[2], tty;
     if (pipe2(status, O_CLOEXEC)) return 1;

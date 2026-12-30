@@ -34,6 +34,10 @@ class Echo(asyncssh.SSHServerSession):
         self.events.append((self.role, 'shell'))
         return self.role == 'target'
 
+    def subsystem_requested(self, subsystem):
+        self.events.append((self.role, subsystem))
+        return self.role == 'target' and subsystem == 'sftp' and self.banner is None
+
     def exec_requested(self, command):
         # No shell or actual relay is run. Non-PTY channels return synthetic
         # probe results; the two PTY commands use the same echo/resize fixture.
@@ -43,7 +47,7 @@ class Echo(asyncssh.SSHServerSession):
             return command == 'sh -s' and self.banner is None
         if self.banner is not None:
             return command.startswith((RELAY + 'jump ', RELAY + 'resume '))
-        return command in ('uname -sm', 'sh -s', RELAY + 'end ' + SID)
+        return command in ('uname -sm', 'sh -s', RELAY + 'end ' + SID, RELAY + 'sftp ' + SID)
 
     def session_started(self):
         if self.banner is not None:
@@ -118,10 +122,10 @@ def verify_routes(events, port):
     # install on the target during a persistent jump must fail this check.
     probe = [('gateway', 'connect'), ('gateway', 'uname -sm'), ('gateway', 'sh -s')]
     ordinary = [('gateway', 'direct-tcpip', LOOPBACK, port),
-                ('target', 'connect'), ('target', 'sh -s'), ('target', 'shell')]
+                ('target', 'connect'), ('target', 'sh -s'), ('target', 'shell'), ('target', 'sftp')]
     expected = (probe + ordinary
-                + probe + [('gateway', RELAY + f'jump {SID} {LOOPBACK} {port} test')]
-                + probe + [('gateway', RELAY + 'resume ' + SID), ('gateway', RELAY + 'end ' + SID)]
+                + probe + [('gateway', RELAY + f'jump {SID} {LOOPBACK} {port} test'), ('gateway', RELAY + 'sftp ' + SID)]
+                + probe + [('gateway', RELAY + 'resume ' + SID), ('gateway', RELAY + 'sftp ' + SID), ('gateway', RELAY + 'end ' + SID)]
                 + probe * 6)  # unavailable resume, cancelled login, four invalid endpoints
     if events != expected:
         raise AssertionError(f'unexpected SSH route: {events!r}')
@@ -143,7 +147,7 @@ async def main(out, classpath):
                     events.clear()
                     proc = await asyncio.create_subprocess_exec(
                         'java', '-Djdk.util.jar.enableMultiRelease=' + mr,
-                        '-cp', str(out) + os.pathsep + classpath, 'SshTest', str(server.get_port()),
+                        '-cp', str(out) + os.pathsep + classpath, 'io.pico.android.SshTest', str(server.get_port()),
                         str(gateway.get_port()), base64.b64encode(target_key.public_data).decode(),
                         base64.b64encode(jump_key.public_data).decode(), str(key_file), mode, cwd=ROOT)
                     if await asyncio.wait_for(proc.wait(), 60):

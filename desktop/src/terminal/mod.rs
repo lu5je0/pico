@@ -10,6 +10,7 @@ mod lifetime;
 pub(crate) use lifetime::OpenSessions;
 mod links;
 mod mouse;
+mod paste;
 mod program;
 pub(crate) use program::{Program, Programs};
 mod render;
@@ -108,6 +109,7 @@ pub struct Pane {
     pixels: Entity<()>,
     drawn_mouse_mode: bool,
     transfer: Option<transfer::TransferCard>,
+    paste_job: Option<paste::Job>,
     last_title: String,
     ssh_lease: Option<(
         crate::transport::mux::Mux,
@@ -170,6 +172,7 @@ impl Pane {
             pixels: cx.new(|_| ()),
             drawn_mouse_mode: false,
             transfer: None,
+            paste_job: None,
             last_title: String::new(),
             ssh_lease: None,
             target,
@@ -214,6 +217,8 @@ impl Pane {
         self.echo = echo::Echo::default();
         self.last_title.clear();
         self.ssh_lease = None;
+        self.paste_job = None;
+        self.multiplex = None;
         self.transfer = None;
         self.generation += 1;
         let generation = self.generation;
@@ -338,7 +343,13 @@ impl Pane {
                                         }
                                     }
                                 }
-                                Event::Transfer(event) => p.transfer_event(event, cx),
+                                Event::Transfer(event) => {
+                                    if matches!(event, crate::transport::Transfer::Pick { .. }) {
+                                        p.paste_job = None;
+                                    }
+                                    p.transfer_event(event, cx)
+                                }
+                                Event::SshReady(socket) => p.multiplex = Some(socket),
                                 Event::Persistent(id, mux) => {
                                     p.multiplex = mux;
                                     p.id = Some(id);
@@ -346,6 +357,7 @@ impl Pane {
                                 }
                                 Event::Sessions(list) => cx.emit(Notice::Found(list)),
                                 Event::Exit(msg) => {
+                                    p.paste_job = None;
                                     p.vt.programs.clear();
                                     p.transfer = None;
                                     force = true;
@@ -555,7 +567,10 @@ impl Pane {
                 _ => return Ok(None),
             },
         };
-        let cwd = self.vt.reported_pwd().ok_or_else(|| anyhow::anyhow!("未收到有效的远端目录，请在 Shell 提示符出现后重试"))?;
+        let cwd = self
+            .vt
+            .reported_pwd()
+            .ok_or_else(|| anyhow::anyhow!("未收到有效的远端目录，请在 Shell 提示符出现后重试"))?;
         Ok(Some((link.clone(), cwd)))
     }
 

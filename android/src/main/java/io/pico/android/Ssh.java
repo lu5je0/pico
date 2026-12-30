@@ -4,6 +4,7 @@ import com.jcraft.jsch.Channel;
 import com.jcraft.jsch.ChannelExec;
 import com.jcraft.jsch.ChannelDirectTCPIP;
 import com.jcraft.jsch.ChannelShell;
+import com.jcraft.jsch.ChannelSubsystem;
 import com.jcraft.jsch.HostKey;
 import com.jcraft.jsch.HostKeyRepository;
 import com.jcraft.jsch.JSch;
@@ -396,6 +397,24 @@ public final class Ssh implements AutoCloseable {
             disconnect();
             listener.ended(failure == null ? reason : failure);
         }
+    }
+
+    Channel pasteChannel(String jumpSession) throws Exception {
+        Session target=destination;
+        if(closed.get() || target==null || !target.isConnected() || shell==null || !shell.isConnected())
+            throw new IOException("SSH 已断开");
+        if(jumpSession!=null) {
+            if(legacyPath)throw new IOException("请先升级跳板机的 pico-server");
+            ChannelExec exec=(ChannelExec)target.openChannel("exec");
+            exec.setPty(false);
+            exec.setCommand(relayCommand("sftp",jumpSession));
+            return exec;
+        }
+        ChannelSubsystem files=(ChannelSubsystem)target.openChannel("subsystem");
+        files.setPty(false);
+        files.setWantReply(true);
+        files.setSubsystem("sftp");
+        return files;
     }
 
     private static String relayCommand(String verb,String id){

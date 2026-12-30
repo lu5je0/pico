@@ -23,7 +23,7 @@ use cocoa::{
     },
     base::{BOOL, NO, YES, id, nil, selector},
     foundation::{
-        NSArray, NSAutoreleasePool, NSBundle, NSData, NSInteger, NSProcessInfo, NSRange, NSString,
+        NSArray, NSAutoreleasePool, NSBundle, NSData, NSFastEnumeration, NSInteger, NSProcessInfo, NSRange, NSString,
         NSUInteger, NSURL,
     },
 };
@@ -1103,8 +1103,22 @@ impl Platform for MacPlatform {
         let state = self.0.lock();
         let pasteboard = state.pasteboard;
 
-        // First, see if it's a string.
+        // Finder can advertise both file paths and a plain-text description.
         unsafe {
+            let names = NSPasteboard::propertyListForType(pasteboard, cocoa::appkit::NSFilenamesPboardType);
+            if names != nil {
+                let mut paths = Vec::new();
+                for name in names.iter() {
+                    let ptr = NSString::UTF8String(name);
+                    if ptr.is_null() { return None; }
+                    let path = std::ffi::CStr::from_ptr(ptr).to_str().ok()?;
+                    if path.contains(['\r','\n']) { return None; }
+                    paths.push(path.to_owned());
+                }
+                if !paths.is_empty() {
+                    return Some(ClipboardItem::new_string_with_metadata(paths.join("\n"), "application/x-finder-paths".into()));
+                }
+            }
             let types: id = pasteboard.types();
             let string_type: id = ns_string("public.utf8-plain-text");
 

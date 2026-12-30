@@ -35,13 +35,6 @@ public class Activity extends android.content.Context {
     }
 }
 """,
-    "SystemClock.java": """
-package android.os;
-public class SystemClock {
-    public static long now=1;
-    public static long elapsedRealtime(){return now;}
-}
-""",
     "Base64.java": """
 package android.util;
 public class Base64 {
@@ -61,7 +54,6 @@ public class JSONObject {
     "SessionDirectoryTest.java": """
 package io.pico.android;
 import android.app.Activity;
-import android.os.SystemClock;
 import org.json.JSONObject;
 import java.util.concurrent.*;
 
@@ -103,45 +95,54 @@ public class SessionDirectoryTest {
     public static void main(String[] args) throws Exception{
         Activity screen=new Activity();
         JSONObject host=new JSONObject();
-        var stale=RelayInstaller.State.UNAVAILABLE;
         Ssh first=new Ssh(),next=new Ssh();
         try(var d=new SessionDirectory(screen,new Profiles(),new NativePrompts(),()->{})){
-            d.request(host,first,stale,false);
+            d.request(host,first);
             screen.complete();
             assert first.probes==1 && first.lists==1 && d.get(host).sessions!=null;
-            d.request(host,first,stale,false);
-            assert !d.get(host).busy;
-            first.status="RELAY_INSTALL";
-            d.request(host,first,RelayInstaller.State.READY,true);
+            // No cooldown and no rows from the previous request during refresh.
+            d.request(host,first);
+            assert d.get(host).busy && d.get(host).sessions==null;
             screen.complete();
-            assert first.probes==2 && first.lists==1 && d.get(host).note.contains("请先检查客户端更新");
+            assert first.probes==2 && first.lists==2;
+            first.status="RELAY_INSTALL";
+            d.request(host,first);
+            screen.complete();
+            assert first.probes==3 && first.lists==2 && d.get(host).sessions==null;
+            assert d.get(host).note.contains("请先检查客户端更新");
 
             // Hold UI completion to make every click land during the same scan.
-            d.request(host,first,stale,true);
-            for(int i=0;i<50;i++)d.request(host,first,stale,true);
+            d.request(host,first);
+            for(int i=0;i<50;i++)d.request(host,first);
             next.status="RELAY_SHARED";
-            d.request(host,next,stale,true);
-            screen.complete();
-            assert d.get(host).busy;
-            screen.complete();
-            assert first.probes==3 && next.probes==1 && next.lists==1;
-            assert !d.get(host).busy && d.get(host).sessions!=null;
-
-            // An invalidated login may finish late, but cannot overwrite its successor.
-            d.request(host,first,stale,true);
-            d.invalidate(host);
-            d.request(host,next,stale,true);
+            d.request(host,next);
             screen.complete();
             assert d.get(host).busy && d.get(host).sessions==null;
             screen.complete();
-            assert next.probes==2 && next.lists==2 && d.get(host).sessions!=null;
-            SystemClock.now+=60_001;
-            d.request(host,first,RelayInstaller.State.LEGACY,false);
+            assert first.probes==4 && next.probes==1 && next.lists==1;
+            assert !d.get(host).busy && d.get(host).sessions!=null;
+            d.clear();
+            assert d.get(host)==null;
+
+            // A closed sheet and a superseded login cannot publish stale entries.
+            d.request(host,next);
+            d.clear();
             screen.complete();
-            assert first.probes==5 && first.lists==1;
-            assert screen.ui.isEmpty() && !d.get(host).busy;
+            assert d.get(host)==null;
+            d.request(host,first);
+            d.invalidate(host);
+            d.request(host,next);
+            screen.complete();
+            assert d.get(host).busy && d.get(host).sessions==null;
+            screen.complete();
+            assert next.probes==3 && next.lists==3 && d.get(host).sessions!=null;
+            next.status=null;
+            d.request(host,next);
+            screen.complete();
+            assert d.get(host).sessions==null && d.get(host).note.contains("查询失败");
+            assert screen.ui.isEmpty();
         }
-        System.out.println("SessionDirectory: fresh probe, cooldown, coalescing and invalidation passed");
+        System.out.println("SessionDirectory: remote only, fresh probe, coalescing and invalidation passed");
     }
 }
 """,

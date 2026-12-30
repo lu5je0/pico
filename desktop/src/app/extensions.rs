@@ -27,6 +27,7 @@ pub(super) enum Effect {
     Send(Vec<u8>),
     Key(Keystroke),
     Image(&'static str),
+    Prepare(ClipboardItem, Function),
 }
 
 fn status(lua: &Lua, program: Option<&Program>) -> mlua::Result<Option<Table>> {
@@ -150,22 +151,35 @@ impl Extensions {
     ) -> Result<Effect> {
         // A single snapshot for MIME inspection and text. Lua never gets image bytes.
         let mut image_mime = None;
+        let mut snapshot = None;
         let mut read = Some(read);
-        let (action, arg): (String, Option<String>) = self.lua.scope(|scope| {
-            let clipboard = scope.create_function_mut(|_, ()| {
-                let item = read.take().and_then(|f| f());
-                Ok(match item.as_ref().and_then(|i| i.entries().first()) {
-                    Some(ClipboardEntry::Image(i)) => {
-                        image_mime = Some(i.format.mime_type());
-                        (image_mime, None)
+        let (action, arg, complete): (String, Option<String>, Option<Function>) =
+            self.lua.scope(|scope| {
+                let clipboard = scope.create_function_mut(|_, ()| {
+                    snapshot = read.take().and_then(|f| f());
+                    if matches!(
+                        snapshot
+                            .as_ref()
+                            .and_then(|item| item.metadata())
+                            .map(String::as_str),
+                        Some("text/uri-list" | "application/x-finder-paths")
+                    ) {
+                        return Ok((Some("text/uri-list"), None));
                     }
-                    Some(ClipboardEntry::String(s)) => (Some("text/plain"), Some(s.text().clone())),
-                    None => (None, None),
-                })
+                    Ok(match snapshot.as_ref().and_then(|i| i.entries().first()) {
+                        Some(ClipboardEntry::Image(i)) => {
+                            image_mime = Some(i.format.mime_type());
+                            (image_mime, None)
+                        }
+                        Some(ClipboardEntry::String(s)) => {
+                            (Some("text/plain"), Some(s.text().clone()))
+                        }
+                        None => (None, None),
+                    })
+                })?;
+                self.dispatch
+                    .call((binding.callback.clone(), pane, mlua::Value::Nil, clipboard))
             })?;
-            self.dispatch
-                .call((binding.callback.clone(), pane, mlua::Value::Nil, clipboard))
-        })?;
         Ok(match action.as_str() {
             "pass" => Effect::Pass,
             "consume" => Effect::Consume,
@@ -176,6 +190,10 @@ impl Extensions {
                     .map_err(anyhow::Error::msg)?;
                 Effect::Key(key)
             }
+            "prepare" => Effect::Prepare(
+                snapshot.context("剪贴板没有文件")?,
+                complete.context("缺少粘贴回调")?,
+            ),
             "image" => Effect::Image(image_mime.context("剪贴板没有图片")?),
             _ => bail!("未知的 Lua 操作 {action}"),
         })
@@ -238,6 +256,36 @@ mod tests {
             Effect::Image("image/png")
         );
         assert_eq!(ext.invoke(binding, data, || None)?, Effect::Pass);
+        Ok(())
+    }
+
+    #[test]
+    fn file_completion_is_scoped_to_text_on_the_originating_pane() -> Result<()> {
+        let ext = Extensions::compile(
+            Path::new("."),
+            r#"
+            local pico = require("pico")
+            pico.keymap.set("ctrl+v", function(pane)
+                assert(pico.clipboard.has_files() and not pico.clipboard.has_text())
+                return pane:prepare_files(function(paths)
+                    assert(not pcall(pico.clipboard.text))
+                    pane:paste(paths)
+                end)
+            end)
+        "#,
+        )?;
+        let key = keys::parse_key("ctrl+v").unwrap();
+        let binding = ext.binding(&key, None).unwrap();
+        let effect = ext.invoke(binding, ext.lua.create_table()?, || {
+            Some(ClipboardItem::new_string_with_metadata(
+                "file:///tmp/native".into(),
+                "text/uri-list".into(),
+            ))
+        })?;
+        let Effect::Prepare(_, complete) = effect else {
+            panic!("missing completion")
+        };
+        assert_eq!(complete.call::<String>("/tmp/path")?, "/tmp/path");
         Ok(())
     }
 

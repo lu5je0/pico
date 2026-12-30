@@ -9,6 +9,7 @@ static void usage(FILE *out) {
           "       pico-server stop PREFIX | stop --all  (keep the service running)\n"
           "       pico-server prepare-jump ID HOST PORT USER  (password via non-tty stdin)\n"
           "       pico-server jump ID HOST PORT USER  (start SSH on this gateway; resume with resume ID)\n"
+          "       pico-server sftp ID  (binary subsystem on an active jump session)\n"
           "       pico-server split NEW_ID SOURCE_ID  (new PTY, same connection and directory)\n"
           "       pico-server attach ID | resume ID | end ID | serve | version\n"
           "       pico-server status | color-status | resize-status | modes-status | frames-status | utf8-status\n"
@@ -25,7 +26,7 @@ int main(int argc,char **argv) {
         close(dir);
         return result;
     }
-    if (argc==2 && !strcmp(argv[1],"version")) { puts("pico-server 1.3.12"); return 0; }
+    if (argc==2 && !strcmp(argv[1],"version")) { puts("pico-server 1.3.13"); return 0; }
     if (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) { usage(stdout); return 0; }
     bool serving=argc==2 && !strcmp(argv[1],"serve");
     char op=0;
@@ -54,6 +55,7 @@ int main(int argc,char **argv) {
             if (!strcmp(argv[1],"stop")) op='T';
             if (strlen(id)==IDLEN && !strcmp(argv[1],"attach")) op='A';
             if (strlen(id)==IDLEN && !strcmp(argv[1],"resume")) op='R';
+            if (strlen(id)==IDLEN && !strcmp(argv[1],"sftp")) op='Z';
             if (strlen(id)==IDLEN && !strcmp(argv[1],"end")) op='E';
         }
     }

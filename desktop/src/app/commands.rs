@@ -67,6 +67,7 @@ impl Desktop {
                         Effect::Key(k) => {
                             p.send(&keys::encode(&k, p.app_cursor(), p.kitty_keyboard()), cx)
                         }
+                        Effect::Prepare(item, complete) => p.prepare_paste(item, complete, cx)?,
                         Effect::Image(mime) => p.send_paste_event(mime, cx)?,
                     }
                     Ok(())

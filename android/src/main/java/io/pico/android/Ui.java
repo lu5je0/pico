@@ -52,22 +52,10 @@ abstract class Ui extends Activity {
         setContentView(root);
     }
     void imeVisibility(boolean visible){}
-    void statusArea(boolean terminal,boolean hidden){
+    void statusArea(boolean terminal){
         statusColor=terminal?TAB_BG:BG;
         root.invalidate();
-        Window window=getWindow();
-        if(Build.VERSION.SDK_INT>=30){
-            WindowInsetsController bars=window.getInsetsController();
-            if(bars==null)return;
-            if(terminal&&hidden){
-                bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-                bars.hide(WindowInsets.Type.statusBars());
-            }else bars.show(WindowInsets.Type.statusBars());
-        }else{
-            window.setStatusBarColor(statusColor);
-            if(terminal&&hidden)window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            else window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        }
+        if(Build.VERSION.SDK_INT<30)getWindow().setStatusBarColor(statusColor);
     }
     LinearLayout layout(boolean vertical){
         LinearLayout l=new LinearLayout(this);
@@ -235,10 +223,11 @@ abstract class Ui extends Activity {
         enter(content,top?-22:22,170);
         enter(dim,0,150);
     }
-    void choice(String sym,int color,String label,String desc,Runnable tap){
+    View choice(String sym,int color,String label,String desc,Runnable tap){
         LinearLayout option=option(sym,color,label,desc,()->{hideSheet();tap.run();});
         option.setBackground(rounded(0xff333330,12));
         add(sheetBody,option,-1,desc==null?54:66);gap(sheetBody,5);
+        return option;
     }
     class Waves extends View {
         final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);

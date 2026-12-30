@@ -96,6 +96,14 @@ static int client_with_parent(char op,const char *id,const struct destination *t
     if (send(fd,command,len,MSG_NOSIGNAL)==(ssize_t)len) {
         ssize_t n=recv(fd,response,sizeof(response),MSG_TRUNC);
         if (guard>=0) close(guard);
+        if (op=='Z' && n>1 && n<=(ssize_t)sizeof(addr.sun_path) && response[0]=='K' && response[1]=='/') {
+            response[n]=0;
+            close(fd);
+            // Consume the authenticated master only. Never dial another host.
+            execlp("ssh","ssh","-F","/dev/null","-S",response+1,"-oControlMaster=no",
+                   "-oProxyCommand=false","-oBatchMode=yes","-T","-s","--","pico","sftp",(char*)NULL);
+            return 1;
+        }
         if (n>1 && n<=(ssize_t)sizeof(response) && listing && response[0]=='K') {
             if (fwrite(response+1,1,n-1,stdout)==(size_t)n-1 && !fflush(stdout)) result=0;
         } else if (n==1 && response[0]=='K' && !listing) {

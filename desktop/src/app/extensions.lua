@@ -28,6 +28,7 @@ local function clipboard()
 end
 
 function pico.clipboard.has_image() return (clipboard().mime or ""):sub(1,6) == "image/" end
+function pico.clipboard.has_files() return clipboard().mime == "text/uri-list" end
 function pico.clipboard.has_text() return clipboard().text ~= nil end
 function pico.clipboard.text() return clipboard().text end
 function pico.clipboard.mime_types() return { clipboard().mime } end
@@ -35,7 +36,7 @@ function pico.clipboard.mime_types() return { clipboard().mime } end
 local function effect(pane, name, arg)
     assert(active and active.read and pane == active.pane, "inactive pane")
     assert(not active.effect, "only one action per shortcut")
-    assert(name == "image" or type(arg) == "string", "expected a string")
+    assert(name == "image" or name == "prepare" or type(arg) == "string", "expected a string")
     active.effect, active.arg = name, arg
 end
 
@@ -56,6 +57,22 @@ function Pane:paste_image()
     effect(self, "image")
 end
 
+-- Completion is scoped to the original pane and may only paste text.
+function Pane:prepare_files(complete)
+    assert(type(complete) == "function", "expected completion callback")
+    assert(pico.clipboard.has_files() or pico.clipboard.has_image(), "clipboard has no files")
+    effect(self, "prepare")
+    active.complete = function(paths)
+        local ctx = { pane = self, read = function() error("clipboard snapshot expired") end }
+        active = ctx
+        local ok, err = pcall(complete, paths)
+        active = nil
+        if not ok then error(err, 0) end
+        assert(ctx.effect == "paste", "complete with pane:paste(text)")
+        return ctx.arg
+    end
+end
+
 local function dispatch(fn, data, program, read)
     local pane = setmetatable({data = data}, Pane)
     local ctx = { pane = pane, read = read }
@@ -64,7 +81,7 @@ local function dispatch(fn, data, program, read)
     active = nil
     if not ok then error(result, 0) end
     if result == pico.pass then return "pass" end
-    return ctx.effect or "consume", ctx.arg
+    return ctx.effect or "consume", ctx.arg, ctx.complete
 end
 
 function pico.clipboard.paste_image() return active.pane:paste_image() end

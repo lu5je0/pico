@@ -43,7 +43,7 @@ val ime = shellLibrary("buildPicoIme", "picoime", "tools/build-rime-jni.sh",
     "android/native/build-jni.sh", "$cpp/rime_bridge.c", "android/native/rime/include")
 val termux = shellLibrary("buildPicoTermux", "picotermux", "tools/build-termux.sh", "$cpp/termux_pty.c")
 val core = shellLibrary("buildPicoCore", "picocore", "tools/build-core.sh",
-    "$cpp/pico_core.c", "$cpp/core_sessions.inc", "$cpp/core_viewport.inc", "$cpp/core_zmodem.inc",
+    "$cpp/pico_core.c", "$cpp/core_sessions.inc", "$cpp/core_viewport.inc", "$cpp/core_zmodem.inc", "$cpp/core_paste.inc",
     "shared/pico-core/Cargo.toml", "shared/pico-core/Cargo.lock", "shared/pico-core/src")
 val gpui = shellLibrary("buildPicoGpui", "pico_gpui", "tools/build-gpui.sh",
     "android/gpui/Cargo.toml", "android/gpui/Cargo.lock", "android/gpui/src",

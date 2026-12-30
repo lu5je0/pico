@@ -106,6 +106,22 @@ static void stop_session(int p,const char *prefix,size_t len) {
 
 static void request(int p,const char *buf,ssize_t n) {
 #ifndef PICO_LOCAL
+    // Z is never attached to the PTY. Only an existing jump session
+    // can supply a destination. The peer is the same authenticated uid.
+    if (buf[0]=='Z' && n==1+IDLEN && valid_prefix(buf+1,IDLEN)) {
+        for (int i=0;i<SLOTS;i++) {
+            struct session *s=&sessions[i];
+            if (!active(s) || s->exited || !s->to.host[0] || !s->master[0] ||
+                memcmp(s->id,buf+1,IDLEN)) continue;
+            char response[1+sizeof(s->master)]={'K'};
+            size_t length=strlen(s->master);
+            memcpy(response+1,s->master,length);
+            send(peers[p].fd,response,1+length,MSG_NOSIGNAL);
+            detach(p);
+            return;
+        }
+        reply(p,'N'); return;
+    }
     if (buf[0]=='U') { askpass_request(p,buf+1,n-1); return; }
     if (n==1 && (buf[0]=='S' || buf[0]=='C' || buf[0]=='V' || buf[0]=='Y' || buf[0]=='M' || buf[0]=='F' || buf[0]=='H' || buf[0]=='O' || buf[0]=='G')) {
         reply(p,'K'); return;

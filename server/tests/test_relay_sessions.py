@@ -115,7 +115,7 @@ class RelayTests(unittest.TestCase):
         self.p.wait(timeout=4)
 
     def test_host_isolation(self):
-        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.12\n')
+        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.13\n')
         help_text=self.command('--help')
         self.assertEqual(help_text.returncode,0)
         for token in (b'list',b'--json',b'stop --all',b'resume',b'jump ID HOST PORT USER'):
@@ -509,7 +509,7 @@ os.write(1,b'\\r\\nSTREAM-FINISHED\\r\\n')
         async def run_server():
             key=asyncssh.generate_private_key('ssh-ed25519')
             return await asyncssh.create_server(Auth,'127.0.0.1',0,server_host_keys=[key],
-                                                process_factory=client)
+                                                process_factory=client,sftp_factory=asyncssh.SFTPServer)
         loop=asyncio.new_event_loop()
         server=loop.run_until_complete(run_server())
         thread=threading.Thread(target=loop.run_forever,daemon=True)
@@ -536,6 +536,15 @@ os.write(1,b'\\r\\nSTREAM-FINISHED\\r\\n')
                         visible=term.until(b'REAL-SSH-READY')
                         self.assertNotIn(password.encode(),visible)
                         self.assertEqual(attempts,[True])
+                        # SFTP version negotiation travels on its own channel,
+                        # over the same authenticated gateway master.
+                        probe=subprocess.run([SERVER,'sftp',sid],env=self.env,timeout=5,
+                                             input=struct.pack('>IBI',5,1,3),capture_output=True)
+                        # AsyncSSH closes its SFTP channel without an exit-status.
+                        self.assertEqual(len(probe.stdout),4+struct.unpack(">I",probe.stdout[:4])[0])
+                        self.assertEqual(probe.stdout[4:9],struct.pack('>BI',2,3))
+                        self.assertEqual(attempts,[True])
+                        self.assertNotEqual(self.command('sftp','0'*32).returncode,0)
                         pid=self.metadata()[sid]['pid']
                         for key in ('cmdline','environ'):
                             self.assertNotIn(password.encode(),Path(f'/proc/{pid}/{key}').read_bytes())

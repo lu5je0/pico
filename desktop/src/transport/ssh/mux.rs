@@ -36,7 +36,7 @@ impl Mux {
         })
     }
 
-    pub(super) fn path(id: &str) -> PathBuf {
+    pub(crate) fn path(id: &str) -> PathBuf {
         control::directory().join(format!("ssh-{id}"))
     }
 

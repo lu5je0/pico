@@ -81,6 +81,22 @@ final class TermuxSession implements AutoCloseable {
         throw new SocketTimeoutException();
     }
 
+    // Reuse the launch capability, never the interactive shell's socket.
+    Socket fileSocket() throws IOException {
+        TermuxSession invitation = new TermuxSession(events);
+        try (ServerSocket server = new ServerSocket()) {
+            if (closed) throw new IOException("Termux 已断开");
+            server.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{127,0,0,1}), 0),4);
+            String secrets=newCredentials();
+            events.launch(server.getLocalPort(),secrets);
+            Socket socket=invitation.authenticate(server,secrets);
+            socket.setSoTimeout(TIMEOUT_MS);
+            socket.getOutputStream().write(secrets.substring(64).getBytes(StandardCharsets.US_ASCII));
+            invitation.peer=null; // owned by the caller
+            return socket;
+        } finally { invitation.close(); }
+    }
+
     void run(int columns, int rows, int width, int height) {
         String error = "Termux 连接中断";
         boolean connected = false;

@@ -68,6 +68,7 @@ pub enum Event {
     Data(Vec<u8>),
     Control(control::Request),
     ProgramStarted,
+    SshReady(PathBuf),
     Browser(BrowserFrame),
     Transfer(Transfer),
     Viewport {
@@ -137,6 +138,6 @@ pub use linux::Pty;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use linux::login_shell;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use ssh::{cli as ssh_cli, mux, validate};
+pub(crate) use ssh::{cli as ssh_cli, mux, sftp, validate};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use ssh::{discover, stop_remote};

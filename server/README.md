@@ -50,6 +50,10 @@ systemctl --user status pico-server.service
 
 1.3.12 增加 `pico-server split NEW_ID SOURCE_ID`。只接受未占用的新 ID 和仍在运行的源会话。目标、主连接套接字及 OSC 7 目录由服务端从源会话取得。直连启动独立的 PTY，跳板使用本次连接专属的 OpenSSH 控制套接字，不再请求目标密码。各分屏有独立的持久化 ID。源会话没有可用目录时返回失败。
 
+## 跳板会话的文件粘贴
+
+从 1.3.13 起，客户端通过独立的无 PTY 通道调用 `pico-server sftp <完整会话 ID>`。后台按完整 ID 查找存活的跳板会话，只允许使用其 OpenSSH 控制套接字打开目标机 SFTP 子系统。通道不接受主机名、口令或任意命令，失去主连接时返回错误。直连和普通 SSH 转发直接在最终连接请求 SFTP。
+
 ## 探测与升级
 
 `version` 只显示磁盘上客户端程序的版本。用户服务仍可能运行着较早的程序。客户端使用 [probe.sh](assets/relay/probe.sh) 校验磁盘文件的 SHA-256，并通过套接字检查运行中的服务。`list --json` 检查共享能力，`resize-status` 确认后台支持按输入端切换尺寸，`modes-status` 确认后台支持恢复鼠标等输入模式。`frames-status` 确认后台能识别跨多次 PTY 读取的控制序列边界。

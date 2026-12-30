@@ -20,8 +20,8 @@ android {
         applicationId = "io.pico.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 58
-        versionName = "0.1.57"
+        versionCode = 61
+        versionName = "0.1.60"
         buildConfigField("String", "RELEASES", "\"$releases/\"")
     }
     androidResources.noCompress += "zip"

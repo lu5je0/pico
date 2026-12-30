@@ -16,6 +16,8 @@ archive when updating.
 - On Linux Wayland, `Window::show_drag_cursor` gives the compositor a
   scaled preview for the active pointer grab. The subscription scopes it
   to the drag and restores the requested pointer style on release.
+- Native file copies retain their OS type (Finder paths or text/uri-list)
+  so a pasted text string cannot be mistaken for a file upload.
 - Linux clipboard backends export image bytes with their actual MIME type
   on X11 and Wayland. This lets other applications consume images written by
   terminal programs. OSC 5522 parsing remains in libghostty.

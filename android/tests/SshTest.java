@@ -1,4 +1,4 @@
-import io.pico.android.Ssh;
+package io.pico.android;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -105,6 +105,16 @@ public final class SshTest implements Ssh.Listener {
             if (!connected.await(10, TimeUnit.SECONDS)) throw new AssertionError(mode + ": " + reason);
             if (!verified.equals(pins.keySet())) throw new AssertionError("not all endpoints verified");
             expect(mode==Mode.ORDINARY?"xterm-pico 83x25":"xterm-256color 83x25");
+            var files=transport.pasteChannel(mode==Mode.JUMP||mode==Mode.RESUME?ID:null);
+            try {
+                var in=files.getInputStream();
+                var out=files.getOutputStream();
+                files.connect(5000);
+                out.write("file".getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                if(!"echo:file".equals(new String(in.readNBytes(9),StandardCharsets.US_ASCII)))
+                    throw new AssertionError("wrong paste channel");
+            } finally { files.disconnect(); }
             transport.send("hello 中文\003\033[A".getBytes(StandardCharsets.UTF_8));
             expect("echo:hello 中文\003\033[A");
             transport.resize(106, 37);

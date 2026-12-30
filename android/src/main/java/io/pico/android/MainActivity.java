@@ -26,7 +26,7 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Ui {
     private static final int REQUEST_TERMUX = 19;
     private static final int EXPORT_JSON = 801, IMPORT_JSON = 802;
-    private static final String FONT_PREF="terminalFontSp", HIDE_STATUS="hideStatus";
+    private static final String FONT_PREF="terminalFontSp";
     private enum Gap {
         SIDE("sideDp","终端左右边距",TerminalView.DEFAULT_SIDE_DP,TerminalView.MAX_SIDE_DP),
         TOP("terminalTopDp","终端上边距",TerminalView.DEFAULT_VERTICAL_DP,TerminalView.MAX_VERTICAL_DP),
@@ -45,6 +45,7 @@ public final class MainActivity extends Ui {
     private LinearLayout recoveryBody;
     private UpdatePanel updates;
     private TransferFiles files;
+    private ScreenshotPaste screenshots;
     private final ExecutorService workers=Executors.newCachedThreadPool();
     private final ArrayList<JSONObject> servers=new ArrayList<>();
     private final ArrayList<Tab> openTabs=new ArrayList<>();
@@ -90,14 +91,17 @@ public final class MainActivity extends Ui {
     @Override public void onCreate(Bundle b){
         super.onCreate(b);
         settings=getPreferences(MODE_PRIVATE);
+        // Persistent sessions live on the server. Never restore or re-export old handles.
+        settings.edit().remove("hideStatus").remove("relay.tabs").remove("relay.last")
+                .remove("relay.creators").apply();
         haptics=new KeyHaptics(this,settings);
         profiles=new Profiles(this);
         prompts=new NativePrompts(this,profiles);
         directory=new SessionDirectory(this,profiles,prompts,this::drawRecovery);
         updates=new UpdatePanel(this,workers);
         files=new TransferFiles(this);
+        screenshots=new ScreenshotPaste(this,workers,settings);
         refresh();
-        restoreTabs();
         home(false);
         try{
             connectivity=getSystemService(ConnectivityManager.class);
@@ -106,65 +110,19 @@ public final class MainActivity extends Ui {
     }
     @Override protected void onStart(){
         super.onStart();
-        querySessions(false);
+        if(recoveryBody!=null)querySessions();
     }
     @Override protected void onResume(){
         super.onResume();
         // Android may have granted or revoked the Termux permission in Settings.
         if(page.equals("home")&&list!=null)showList();
     }
-    // Store session handles, never terminal bytes, input, passwords, or private keys.
-    private void rememberTabs(){
-        JSONArray saved=new JSONArray();
-        // Unsaved jumps must be rediscovered, never restored as the gateway shell.
-        for(Tab t:openTabs)if(t.resumable&&!t.remoteOnly&&t.remoteJump==null&&!t.closed){
-            JSONArray item=new JSONArray().put(id(t.host)).put(t.sessionKey).put(t.routeKey);
-            if(t.split!=null){
-                Split g=t.split;
-                item.put(g.id).put(g.tree.paths.optString(g.tree.panes.indexOf(t))).put(g.focus==t);
-            }
-            // Explicitly detached handles belong to the recovery list only.
-            if(t.detached)try{item.put(6,true);}catch(org.json.JSONException e){throw new IllegalStateException(e);}
-            saved.put(item);
+    @Override protected void onStop(){
+        if(recoveryBody!=null){
+            directory.clear();
+            recoveryBody.removeAllViews();
         }
-        settings.edit().putString("relay.tabs",saved.toString())
-                .putString("relay.last",currentTab==null?"":currentTab.sessionKey).apply();
-    }
-    private void restoreTabs(){
-        String last=settings.getString("relay.last","");
-        try{
-            JSONArray saved=new JSONArray(settings.getString("relay.tabs","[]"));
-            JSONArray records=new JSONArray();
-            for(int i=0;i<saved.length();i++){
-                JSONArray item=saved.getJSONArray(i);
-                JSONObject host=find(item.getInt(0));
-                String key=item.getString(1);
-                // Disabling persistence for new connections must not discard old handles.
-                if(host==null||owner(host)==null||!key.matches("[0-9a-f]{32}"))continue;
-                if(item.length()>2&&!RelaySessions.route(host,owner(host)).equals(item.optString(2)))continue;
-                Tab t=new Tab(host,key);
-                t.wantsPersistence=t.resumable=t.suspended=t.ended=true;
-                t.detached=item.optBoolean(6);
-                t.reason="点按恢复持久化会话";
-                openTabs.add(t);
-                String group=item.optString(3);
-                records.put(new JSONArray().put(RelaySessions.endpoint(t.firstHop)).put(key)
-                    .put(group.matches("[0-9a-f]{32}")?group:"").put(item.optString(4)).put(item.optBoolean(5)).put(false));
-                if(!t.detached&&last.equals(key))currentTab=t;
-            }
-            for(JSONObject bucket:PaneTree.groups(records)){
-                JSONArray refs=bucket.getJSONArray("members");
-                if(refs.length()<2)continue;
-                ArrayList<Tab> tabs=new ArrayList<>();
-                JSONArray paths=new JSONArray();
-                for(int i=0;i<refs.length();i++){
-                    int index=refs.getInt(i);
-                    tabs.add(openTabs.get(index));paths.put(records.getJSONArray(index).getString(3));
-                }
-                new Split(records.getJSONArray(refs.getInt(0)).getString(2),PaneTree.restore(tabs,paths),
-                        tabs.get(bucket.getInt("focus")));
-            }
-        }catch(org.json.JSONException invalid){toast("无法还原本机保存的分屏记录");}
+        super.onStop();
     }
     private void askNotifications(){
         if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED
@@ -201,7 +159,7 @@ public final class MainActivity extends Ui {
         arrangeTabs=null;
         for(Tab tab:openTabs)tab.title=null;
         hideIme();hideSheet();root.removeCallbacks(hideZoom);root.removeAllViews();message=null;keyboard=null;zoomBox=null;zoomLabel=null;
-        statusArea(s.equals("term"),settings.getBoolean(HIDE_STATUS,false));
+        statusArea(s.equals("term"));
         LinearLayout p=col();root.addView(p,new FrameLayout.LayoutParams(-1,-1));
         if(!s.equals(page))enter(p,8,160);
         page=s;return p;
@@ -238,7 +196,7 @@ public final class MainActivity extends Ui {
     private void backupMenu(){
         sheet("导入与导出",false,this::more);
         choice("import",GREEN,"导入 JSON","从 pico 备份恢复服务器和设置",this::importBackup);
-        choice("export",BLUE,"导出 JSON","服务器、登录凭据、会话记录与设置",this::exportBackup);
+        choice("export",BLUE,"导出 JSON","服务器、登录凭据与设置",this::exportBackup);
     }
     private void importBackup(){
         if(!servers.isEmpty()||!openTabs.isEmpty()){
@@ -276,9 +234,7 @@ public final class MainActivity extends Ui {
                     editor.putInt(gap.key,value);
                 }
                 if(pref.has(FONT_PREF))editor.putInt(FONT_PREF,pref.getInt(FONT_PREF));
-                if(pref.has(HIDE_STATUS))editor.putBoolean(HIDE_STATUS,pref.getBoolean(HIDE_STATUS));
-                for(String key:new String[]{"keyboardFeel","relay.tabs","relay.last","relay.creators"})
-                    if(pref.has(key))editor.putString(key,pref.getString(key));
+                if(pref.has("keyboardFeel"))editor.putString("keyboardFeel",pref.getString("keyboardFeel"));
                 String url=backup.getJSONObject("updates").optString("directory","");
                 if(!url.isEmpty())url=UpdateFeed.transfer(url).directory();
                 profiles.restore(backup);
@@ -291,7 +247,7 @@ public final class MainActivity extends Ui {
         });
     }
     private void exportBackup(){
-        confirm("导出完整备份？","文件包含明文密码、私钥、私钥口令和会话记录。拿到文件的人可能登录你的服务器。请保存在安全位置，迁移后妥善保管或删除。",
+        confirm("导出完整备份？","文件包含明文密码、私钥、私钥口令。拿到文件的人可能登录你的服务器。请保存在安全位置，迁移后妥善保管或删除。",
                 "选择保存位置",()->{
             try{
                 startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -342,52 +298,54 @@ public final class MainActivity extends Ui {
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
         super.onRequestPermissionsResult(request,permissions,results);
-        if(request!=REQUEST_TERMUX||destroyed)return;
+        if(destroyed||screenshots.permissionResult(request)||request!=REQUEST_TERMUX)return;
         if(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)openTermux();
         else confirm("未获得命令权限","可在 pico 的「权限 → 其他权限」中允许在 Termux 环境中运行命令。",
                 "应用设置",()->startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                         android.net.Uri.parse("package:"+getPackageName()))));
     }
-    private void querySessions(boolean force){
+    private void querySessions(){
+        directory.clear();
         // One request per first-hop account, even with many targets behind it.
         HashSet<String> seen=new HashSet<>();
         for(Tab tab:openTabs){
             if(tab.connected&&!tab.closed&&tab.link!=null&&seen.add(RelaySessions.endpoint(tab.firstHop)))
-                directory.request(tab.firstHop,tab.link,tab.relayState,force);
+                directory.request(tab.firstHop,tab.link);
         }
         for(JSONObject host:servers){
             if(prompts.canInspect(host)&&seen.add(RelaySessions.endpoint(host)))
-                directory.request(host,null,null,force);
+                directory.request(host,null);
         }
+        drawRecovery();
     }
     private void showRecovery(){
         refresh();
         sheet("恢复会话",page.equals("term"));
         LinearLayout line=row();
         fill(line,text("加入后，所有设备共享画面和输入。",13,DIM));
-        add(line,link("刷新",()->{querySessions(true);drawRecovery();}),58,-1);
+        add(line,link("刷新",this::querySessions),58,-1);
         add(sheetBody,line,-1,44);
         recoveryBody=col();add(sheetBody,recoveryBody,-1,-2);
-        querySessions(true);drawRecovery();
+        querySessions();
     }
     private Tab localSession(JSONObject firstHop,String key,RelaySessions.Entry remote){
         String endpoint=RelaySessions.endpoint(firstHop);
         for(Tab t:openTabs)if(t.recoverable()&&t.sessionKey.equals(key)
-                &&endpoint.equals(RelaySessions.endpoint(t.firstHop))&&(remote==null||t.matches(remote)))return t;
+                &&endpoint.equals(RelaySessions.endpoint(t.firstHop))&&t.matches(remote))return t;
         return null;
     }
-    private void recover(JSONObject host,String key,RelaySessions.Entry remote,RelaySessions.RemoteJump jump){
+    private void recover(JSONObject host,RelaySessions.Entry remote,RelaySessions.RemoteJump jump){
         JSONObject first=owner(host);
         if(first==null){toast("找不到跳板机");return;}
+        String key=remote.id;
         Tab tab=localSession(first,key,remote);
         if(tab!=null){
             if(tab.ending){toast("会话正在结束");return;}
-            if(tab.split!=null&&tab.suspended)tab.split.remove(tab);
             currentTab=tab;picking=false;terminal();
             if(tab.ended&&tab.resumable)tab.start();
             return;
         }
-        if(remote==null||!key.equals(remote.id)||(jump==null?!remote.matches(host,first):!jump.matches(host,remote))){
+        if(jump==null?!remote.matches(host,first):!jump.matches(host,remote)){
             toast("会话已变化，请刷新列表");return;
         }
         if(remote.clients>=16){toast("此会话的连接数已达上限");return;}
@@ -395,40 +353,19 @@ public final class MainActivity extends Ui {
         tab.remoteOnly=tab.suspended=tab.resumable=tab.ended=true;
         openTabs.add(tab);currentTab=tab;picking=false;terminal();
     }
-    // Keep a bounded local fallback for servers that predate creator metadata.
-    // Only record a successful creation, never a discovery or reattachment.
-    private String localCreator(JSONObject first,String key,String newName){
-        try{
-            JSONArray saved=new JSONArray(settings.getString("relay.creators","[]"));
-            String account=RelaySessions.endpoint(first);
-            if(newName!=null){
-                saved.put(new JSONArray().put(account).put(key).put(newName));
-                while(saved.length()>64)saved.remove(0);
-                settings.edit().putString("relay.creators",saved.toString()).apply();
-            }else for(int i=saved.length()-1;i>=0;i--){
-                JSONArray entry=saved.getJSONArray(i);
-                if(account.equals(entry.optString(0))&&key.equals(entry.optString(1)))return entry.optString(2);
-            }
-        }catch(org.json.JSONException ignored){}
-        return "";
-    }
     private void sessionRow(LinearLayout group,JSONObject host,Tab tab,RelaySessions.Entry remote){
-        String key=tab!=null?tab.sessionKey:remote.id;
+        String key=remote.id;
         RelaySessions.RemoteJump jump=tab!=null?tab.remoteJump:
                 host.optInt("jump")==0&&remote.port!=0?new RelaySessions.RemoteJump(host,remote):null;
         boolean here=tab!=null&&!tab.ended;
-        boolean join=!here&&remote!=null&&remote.clients>0;
+        boolean join=!here&&remote.clients>0;
         String title=jump==null?name(host):jump.selected.host;
         String address=jump==null?userHost(host):jump.selected.destination();
         JSONObject via=jump==null?find(host.optInt("jump")):host;
         int color=here?GREEN:join?YELLOW:BLUE;
-        String state=here?(tab.connected?"本机已打开":"正在连接"):join?"可加入":
-                remote!=null?"已断开 · 可恢复":"本机记录";
-        String creator=remote==null?"":remote.creator;
-        if(creator.isEmpty())creator=localCreator(owner(host),key,null);
-        String detail=remote==null?"点按"+(here?"切换标签页":"尝试恢复") :
-                remote.cols+" × "+remote.rows+"   ·   "+remote.clients+" 台设备连接";
-        if(remote!=null)detail+="   ·   "+sessionAge(remote.activity);
+        String state=here?(tab.connected?"本机已打开":"正在连接"):join?"可加入":"已断开 · 可恢复";
+        String creator=remote.creator;
+        String detail=remote.cols+" × "+remote.rows+"   ·   "+remote.clients+" 台设备连接   ·   "+sessionAge(remote.activity);
         if(group.getChildCount()!=0)gap(group,10);
         LinearLayout item=card();pad(item,15,12);
         item.setBackground(rounded(0xff363634,16));
@@ -449,7 +386,7 @@ public final class MainActivity extends Ui {
         LinearLayout stats=row();
         add(stats,code(key.substring(0,8),12,BLUE),-2,22);gap(stats,10);
         add(stats,text(detail,12,DIM),0,-2,1);add(item,stats,-1,-2);
-        action(item,()->recover(host,key,remote,jump));
+        action(item,()->recover(host,remote,jump));
         add(group,item,-1,-2);
     }
     private String sessionAge(long activity) {
@@ -507,7 +444,6 @@ public final class MainActivity extends Ui {
         picking=false;
         terminal();
         for(Tab t:group)if(t.ended&&!t.suspended)t.start();
-        rememberTabs();
     }
     private void groupRow(String key,ArrayList<Recovery> group,int focus){
         Recovery first=group.get(0);
@@ -546,7 +482,7 @@ public final class MainActivity extends Ui {
             add(info,name(address+"   ·   "+sessionAge(r.activity),12,DIM),-1,21);
             fill(child,info);
             add(child,name(r.clients>0?"加入":"恢复",14,YELLOW),-2,42);
-            action(child,()->recover(m.host,r.id,r,m.jump));add(item,child,-1,76);
+            action(child,()->recover(m.host,r,m.jump));add(item,child,-1,76);
         }
         add(recoveryBody,item,-1,-2);
     }
@@ -554,10 +490,9 @@ public final class MainActivity extends Ui {
         final JSONArray rows=new JSONArray();
         final ArrayList<Recovery> handles=new ArrayList<>();
         void add(String endpoint,JSONObject host,Tab tab,RelaySessions.Entry r){
-            String session=tab==null?r.id:tab.sessionKey;
             handles.add(new Recovery(host,tab,r));
-            rows.put(new JSONArray().put(endpoint).put(session).put(r==null?"":r.group)
-                    .put(r==null?"":r.path).put(r!=null&&r.focus).put(tab!=null&&!tab.ended));
+            rows.put(new JSONArray().put(endpoint).put(r.id).put(r.group)
+                    .put(r.path).put(r.focus).put(tab!=null&&!tab.ended));
         }
         void render() throws org.json.JSONException {
             for(JSONObject group:PaneTree.groups(rows)){
@@ -590,18 +525,14 @@ public final class MainActivity extends Ui {
                 else if(listing.busy)running++;
                 else if(listing.note!=null)add(notes,name(name(first)+"  ·  "+listing.note,13,DIM),-1,26);
             }
-            RelaySessions sessions=listing==null?null:listing.sessions;
-            for(Tab t:openTabs)if(id(t.host)==id(host)&&t.recoverable()&&t.routeKey.equals(RelaySessions.route(host,first))){
-                RelaySessions.Entry entry=sessions==null?null:sessions.find(t.sessionKey);
-                if(entry!=null&&!t.matches(entry))continue;
-                // Only a complete v1 listing can rule out a stored handle.
-                // Legacy hosts and failed queries still need the local fallback.
-                if(sessions!=null&&entry==null&&t.ended)continue;
-                if(shown.add(endpoint+t.sessionKey))groups.add(endpoint,host,t,entry);
-            }
-            if(sessions!=null)for(RelaySessions.Entry entry:sessions.items){
-                if(!entry.matches(host,first)||localSession(first,entry.id,entry)!=null)continue;
-                if(shown.add(endpoint+entry.id))groups.add(endpoint,host,null,entry);
+            // Only remote rows are candidates. Live tabs decorate matching rows
+            // and let us focus an existing pane without opening another channel.
+            if(listing==null||listing.sessions==null)continue;
+            for(RelaySessions.Entry entry:listing.sessions.items){
+                if(!entry.matches(host,first))continue;
+                Tab tab=localSession(first,entry.id,entry);
+                if(tab!=null&&id(tab.host)!=id(host))continue;
+                if(shown.add(endpoint+entry.id))groups.add(endpoint,host,tab,entry);
             }
         }
         // Give saved target profiles and open tabs priority regardless of
@@ -612,7 +543,8 @@ public final class MainActivity extends Ui {
             if(listing==null||listing.sessions==null)continue;
             String endpoint=RelaySessions.endpoint(first);
             for(RelaySessions.Entry entry:listing.sessions.items){
-                if(entry.port!=0&&shown.add(endpoint+entry.id))groups.add(endpoint,first,null,entry);
+                if(entry.port!=0&&shown.add(endpoint+entry.id))
+                    groups.add(endpoint,first,localSession(first,entry.id,entry),entry);
             }
         }
         try{groups.render();}
@@ -636,7 +568,7 @@ public final class MainActivity extends Ui {
         boolean showTermux=(enabled||picking)&&"termux 本机终端 本地终端 local".contains(query.trim())
                 &&TermuxLauncher.installed(this);
         Tab t=currentTab;
-        if(!search&&!picking&&t!=null&&!t.detached){
+        if(!search&&!picking&&t!=null){
             FrameLayout card=new FrameLayout(this);
             card.setBackground(rounded(0xff30302b,21));card.setClipToOutline(true);
             card.addView(new Waves(),new FrameLayout.LayoutParams(-1,-1));
@@ -905,7 +837,7 @@ public final class MainActivity extends Ui {
                 JSONObject node=tree.root.getJSONObject("Split");
                 for(int i=0;i<branch.length();i++)
                     node=node.getJSONObject(branch.getBoolean(i)?"right":"left").getJSONObject("Split");
-                if(done){rememberTabs();save();}
+                if(done){save();}
                 return (float)node.getDouble("fraction");
             }catch(org.json.JSONException e){throw new IllegalStateException(e);}
         }
@@ -968,7 +900,7 @@ public final class MainActivity extends Ui {
                 v.requestFocus();
                 if(keyboard!=null){keyboard.cancelPresses();keyboard.setIme(t.ime);if(t.ime)t.changed();}
                 if(zoomBox!=null)zoomBox.setVisibility(View.GONE);
-                status();rememberTabs();t.split.save();
+                status();t.split.save();
             }
             return false;
         });
@@ -999,7 +931,7 @@ public final class MainActivity extends Ui {
         final String routeKey;
         final RelaySessions.RemoteJump remoteJump;
         String sessionKey;
-        boolean suspended,detached,resumable,ending,wantsPersistence;
+        boolean suspended,resumable,ending,wantsPersistence;
         boolean remoteOnly,expired;
         final Reconnect retry=new Reconnect();
         final Runnable retryTask=this::resumeRetry;
@@ -1036,6 +968,50 @@ public final class MainActivity extends Ui {
         volatile TermuxSession task;
         volatile Ssh link;
         volatile TransferFiles.Port transfer;
+        FilePaste pasteJob;
+        void cancelPaste(){if(pasteJob!=null)pasteJob.cancel();}
+        boolean canPaste(){
+            return connected&&!closed&&!ended&&!suspended&&!ending&&!destroyed&&currentTab==this
+                    &&!display.previewing()&&(transfer==null||!transfer.busy());
+        }
+        void pasteClipboard(boolean manual){
+            if(!canPaste()||pasteJob!=null){toast("请先激活终端并等待当前传输完成");return;}
+            Ssh ssh=link;
+            TermuxSession session=task;
+            screenshots.begin(manual,clip->{
+                if(!canPaste()||!page.equals("term")||pasteJob!=null||link!=ssh||task!=session){
+                    toast("会话已变化，未粘贴");return;
+                }
+                pasteClip(clip,ssh,session);
+            });
+        }
+        void pasteClip(ClipData clip,Ssh ssh,TermuxSession session){
+            for(int i=0;i<clip.getItemCount();i++){
+                android.net.Uri uri=clip.getItemAt(i).getUri();
+                if(uri==null||!"content".equals(uri.getScheme()))continue;
+                String jump=persistent&&(remoteJump!=null||host.optInt("jump")!=0)?sessionKey:null;
+                pasteJob=new FilePaste(MainActivity.this,workers,clip,(paths,error)->{
+                    pasteJob=null;
+                    if(error!=null){toast(error);return;}
+                    if(paths==null)return;
+                    if(!canPaste()||ssh!=link||session!=task){toast("会话已变化，未粘贴路径");return;}
+                    display.paste(paths);
+                });
+                pasteJob.start(ssh,session,jump);
+                return;
+            }
+            ClipData.Item item=clip.getItemAt(0);
+            CharSequence text=item.getText();
+            if(text==null&&item.getUri()!=null)text=item.getUri().toString();
+            if(text==null){toast("剪贴板没有可粘贴的内容");return;}
+            String val=text.toString();
+            if(val.length()>65536){toast("粘贴内容过长");return;}
+            if(val.indexOf('\n')>=0||val.indexOf('\r')>=0||val.indexOf(27)>=0)
+                confirm("粘贴多行或控制字符？","内容可能会直接执行，请先检查剪贴板。","粘贴",()->{
+                    if(canPaste()&&link==ssh&&task==session)display.paste(val);
+                });
+            else display.paste(val);
+        }
         volatile int cols=80,rows=24,pixelWidth,pixelHeight;
         volatile boolean connected,ended,closed;
         boolean ime,hidden;
@@ -1127,7 +1103,7 @@ public final class MainActivity extends Ui {
                     runOnUiThread(()->{
                         if(!active())return;
                         if(error==null){removeTab(Tab.this,true);return;}
-                        connected=false;ended=true;reason=error;status();syncService();
+                        cancelPaste();connected=false;ended=true;reason=error;status();syncService();
                     });
                 }
             }
@@ -1168,7 +1144,7 @@ public final class MainActivity extends Ui {
                 close();
                 if(currentTab==this)currentTab=next;
                 if(page.equals("term")&&currentTab!=null&&(currentTab==next||next.split!=null&&currentTab.split==next.split))terminal();
-                rememberTabs();next.start(request);return;
+                next.start(request);return;
             }
             final boolean recovering=resumable;
             // A retry of a failed *creation* is a new session. Never recycle a
@@ -1180,7 +1156,7 @@ public final class MainActivity extends Ui {
             wantsPersistence=usePersistence;
             if(transfer!=null)transfer.close();
             if(ime){stopIme();if(currentTab==this&&keyboard!=null)keyboard.setIme(false);}
-            viewFlags=0;suspended=detached=false;persistent=false;legacy=false;relayState=null;mode="普通 SSH";
+            viewFlags=0;suspended=false;persistent=false;legacy=false;relayState=null;mode="普通 SSH";
             connected=false;ended=false;reason="";reconnecting=recovering;
             if(!recovering)display.reset();
             if(parent!=null){
@@ -1382,13 +1358,11 @@ public final class MainActivity extends Ui {
                         retry.connected(SystemClock.elapsedRealtime());
                         ssh.resize(cols,rows,pixelWidth,pixelHeight);
                         if(persistent){
-                            if(!recovering)localCreator(firstHop,sessionKey,RelaySessions.creator(RelaySessions.deviceHex(device)));
-                            remoteOnly=false;resumable=true;rememberTabs();
+                            remoteOnly=false;resumable=true;
                             if(split!=null&&split.dirty)split.save();
                         }
                         directory.invalidate(firstHop);
-                        directory.request(firstHop,ssh,relayState,true);
-                        drawRecovery();
+                        if(recoveryBody!=null)querySessions();
                         status();askNotifications();
                     }});
                 }
@@ -1418,12 +1392,12 @@ public final class MainActivity extends Ui {
                         }
                         boolean attached=connected&&persistent;
                         reconnecting=slow=false;
-                        reason=recoveryError==null?cause:recoveryError;connected=false;ended=true;
+                        reason=recoveryError==null?cause:recoveryError;cancelPaste();connected=false;ended=true;
                         if(attached||recoveryError!=null)directory.invalidate(firstHop);
                         if(recoveryError!=null&&relayState!=null&&relayState.shared()
                                 ||attached&&(ssh.relayResult()==Ssh.RelayResult.FINISHED
                                 ||(!recovering&&ssh.relayResult()==Ssh.RelayResult.REJECTED))){
-                            expired=true;remoteOnly=false;resumable=false;rememberTabs();
+                            expired=true;remoteOnly=false;resumable=false;
                         }else if(!ending&&resumable&&!expired&&recoveryError==null
                                 &&ssh.relayResult()==Ssh.RelayResult.DISCONNECTED
                                 &&(attached||recovering&&(ssh.transportFailure()||probeInterrupted))
@@ -1505,7 +1479,7 @@ public final class MainActivity extends Ui {
             }
         }
         void stopIme(){ime=false;chinese.stop();display.preedit("");}
-        void close(){closed=true;cancelRetry();if(task!=null)task.close();if(transfer!=null)transfer.close();chinese.stop();connected=false;if(link!=null)link.close();display.dispose();}
+        void close(){closed=true;cancelPaste();cancelRetry();if(task!=null)task.close();if(transfer!=null)transfer.close();chinese.stop();connected=false;if(link!=null)link.close();display.dispose();}
     }
 
     private void syncService(){
@@ -1534,7 +1508,7 @@ public final class MainActivity extends Ui {
         picking=false;
         if(!force){
             Tab match=null;
-            for(Tab t:openTabs)if(!t.detached&&t.remoteJump==null&&t.configuredAs(h)&&t.wantsPersistence==h.optBoolean("persistent",true)){
+            for(Tab t:openTabs)if(t.remoteJump==null&&t.configuredAs(h)&&t.wantsPersistence==h.optBoolean("persistent",true)){
                 if(match==null||(!match.resumable&&t.resumable))match=t;
             }
             if(match!=null){
@@ -1575,7 +1549,7 @@ public final class MainActivity extends Ui {
             // Closing another shell must not reconnect a suspended session.
             if(currentTab!=null&&currentTab.suspended)selectVisibleTab();
         }
-        rememberTabs();syncService();
+        syncService();
         if(automatic&&!page.equals("term")){
             // A background exit must not steal focus from the server editor.
             if(currentTab==null&&picking&&page.equals("home"))home(false);
@@ -1617,7 +1591,7 @@ public final class MainActivity extends Ui {
         disconnect(t);
         if(group!=null)currentTab=group.focus;
         else selectVisibleTab();
-        rememberTabs();syncService();
+        syncService();
         if(group==null)home(false);else terminal();
     }
     private void selectVisibleTab(){
@@ -1634,8 +1608,12 @@ public final class MainActivity extends Ui {
         // Finish queued layout writes before releasing the SSH channel.
         if(old!=null)layoutWriter.execute(old::close);
         directory.invalidate(t.firstHop);
-        t.resumable |= t.persistent && t.connected;
-        t.stopIme();t.connected=false;t.ended=t.suspended=t.detached=true;t.reason="已断开";
+        // Detach destroys this device's view, not the remote PTY. The next
+        // restore obtains both the handle and the layout from pico-server.
+        t.transfer=null;
+        t.stopIme();
+        openTabs.remove(t);
+        t.close();
     }
     private void status(){
         if(destroyed)return;
@@ -1659,7 +1637,6 @@ public final class MainActivity extends Ui {
         final Tab selected=currentTab;
         if(selected==null){home(false);return;}
         if(selected.split!=null)selected.split.focus=selected;
-        if(selected.resumable)rememberTabs();
         LinearLayout p=page("term");
         LinearLayout bar=row();bar.setBackgroundColor(TAB_BG);pad(bar,3,0);
         add(p,bar,-1,TAB_BAR_DP);
@@ -1893,7 +1870,7 @@ public final class MainActivity extends Ui {
                     .setPositiveButton("只断开本机",(d,w)->detach(t))
                     .setNeutralButton("结束远端会话",(d,w)->closeTab(t))
                     .setNegativeButton("取消",null).show();
-            }else if(t.resumable)confirm("移除本地标签页？","只移除此设备上的记录，不会结束远端会话。旧版服务无法重新查找已移除的会话。","移除",()->removeTab(t));
+            }else if(t.resumable)confirm("移除断开的标签页？","不会结束远端会话。可在「恢复会话」中重新查询。","移除",()->removeTab(t));
             else if(t.ended)removeTab(t);else confirm("关闭 "+t.label()+"？","此标签页对应的 SSH 连接将断开。","关闭",()->removeTab(t));
         });
         choice("split",BLUE,"上下分屏",null,()->splitPane(t,false));
@@ -1903,7 +1880,7 @@ public final class MainActivity extends Ui {
                 if(t.split==null)return;
                 for(Tab pane:t.split.tree.panes)disconnect(pane);
                 selectVisibleTab();
-                rememberTabs();syncService();home(false);
+                syncService();home(false);
             });
         }
         if(!t.local&&t.remoteJump==null&&fromOverflow&&(t.legacy||(!t.resumable&&!t.persistent)))installChoice(find(id(t.host)));
@@ -1919,7 +1896,7 @@ public final class MainActivity extends Ui {
             pad(statusText,0,6);add(sheetBody,statusText,-1,-2);
             if(t.legacy)add(sheetBody,text(t.relayState==RelayInstaller.State.SHARED?
                     "当前服务支持共享。更新至 1.3.1 后可按比例预览其他设备的画面。":
-                    "旧版服务仅支持本机记录。更新服务后可查询和加入其他设备的会话。",13,YELLOW),-1,-2);
+                    "请更新服务后查询和加入远端会话。",13,YELLOW),-1,-2);
             if(t.resumable){
                 LinearLayout info=row();
                 fill(info,code("ID   "+t.sessionKey.substring(0,8),14,FG));
@@ -1934,25 +1911,13 @@ public final class MainActivity extends Ui {
             gap(sheetBody,8);
             if(t.remoteJump==null)persistenceChoice(find(id(t.host)));
         });
-        choice("term",YELLOW,"粘贴",null,()->{
-            ClipData clip=getSystemService(ClipboardManager.class).getPrimaryClip();
-            if(clip==null||clip.getItemCount()==0||clip.getItemAt(0).getText()==null){toast("剪贴板没有文本");return;}
-            String val=clip.getItemAt(0).getText().toString();
-            if(val.length()>65536){toast("粘贴内容过长");return;}
-            if(val.indexOf('\n')>=0||val.indexOf('\r')>=0||val.indexOf(27)>=0)
-                confirm("粘贴多行或控制字符？","内容可能会直接执行，请先检查剪贴板。","粘贴",()->t.display.paste(val));
-            else t.display.paste(val);
-        });
+        choice("term",YELLOW,"粘贴",null,()->t.pasteClipboard(false))
+                .setOnLongClickListener(v->{hideSheet();t.pasteClipboard(true);return true;});
         choice("search",BLUE,"终端字号","JetBrains Mono NL   ·   "+t.display.font()+" sp",()->showZoom(t.display.font()));
         int gap=gapValue(Gap.KEYBOARD);
         String summary="左右 "+gapValue(Gap.SIDE)+"  ·  上 "+gapValue(Gap.TOP)+"  ·  下 "+gapValue(Gap.BOTTOM)
                 +"  ·  键盘 "+(gap==KeyboardView.AUTO_GAP?"自动":gap+" dp");
         choice("inset",GREEN,"安全区",summary,this::safeArea);
-        boolean hidden=settings.getBoolean(HIDE_STATUS,false);
-        choice("status",DIM,hidden?"显示状态栏":"隐藏状态栏",null,()->{
-            settings.edit().putBoolean(HIDE_STATUS,!hidden).apply();
-            statusArea(true,!hidden);
-        });
         choice("term",DIM,t.hidden?"显示键盘":"收起键盘",null,()->{t.hidden=!t.hidden;terminal();});
         choice("key",YELLOW,"键盘与手势",null,this::keyboardHelp);
     }
@@ -2039,6 +2004,7 @@ public final class MainActivity extends Ui {
     }
     @Override protected void onActivityResult(int code,int result,Intent data){
         super.onActivityResult(code,result,data);
+        if(screenshots.result(code,result,data))return;
         if(code==IMPORT_JSON){
             if(result==RESULT_OK&&data!=null&&data.getData()!=null)readBackup(data.getData());
             return;
@@ -2052,7 +2018,9 @@ public final class MainActivity extends Ui {
         prompts.result(code,result,data);
     }
     @Override void hideSheet(){
+        if(recoveryBody!=null)directory.clear();
         recoveryBody=null;
+        expandedGroup=null;
         if(updates!=null)updates.dismiss();
         super.hideSheet();
     }

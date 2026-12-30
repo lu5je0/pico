@@ -77,7 +77,7 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
-        // URI_LIST: b"text/uri-list",
+        URI_LIST: b"text/uri-list",
 
         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
         JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
@@ -1044,14 +1044,15 @@ impl Clipboard {
 
         let atom_none: Atom = AtomEnum::NONE.into();
 
-        const FORMAT_ATOM_COUNT: usize = TEXT_FORMAT_COUNT + IMAGE_FORMAT_COUNT;
+        const FORMAT_ATOM_COUNT: usize = 1 + TEXT_FORMAT_COUNT + IMAGE_FORMAT_COUNT;
 
         let mut format_atoms: [Atom; FORMAT_ATOM_COUNT] = [atom_none; FORMAT_ATOM_COUNT];
 
         // image formats first, as they are more specific, and read will return the first
         // format that the contents can be converted to
-        format_atoms[0..IMAGE_FORMAT_COUNT].copy_from_slice(&image_format_atoms);
-        format_atoms[IMAGE_FORMAT_COUNT..].copy_from_slice(&text_format_atoms);
+        format_atoms[0] = self.inner.atoms.URI_LIST;
+        format_atoms[1..=IMAGE_FORMAT_COUNT].copy_from_slice(&image_format_atoms);
+        format_atoms[1+IMAGE_FORMAT_COUNT..].copy_from_slice(&text_format_atoms);
         debug_assert!(!format_atoms.contains(&atom_none));
 
         let result = self.inner.read(&format_atoms, selection)?;
@@ -1080,6 +1081,9 @@ impl Clipboard {
         } else {
             String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
         };
+        if result.format == self.inner.atoms.URI_LIST && text.lines().any(|s| s.starts_with("file://")) {
+            return Ok(ClipboardItem::new_string_with_metadata(text, "text/uri-list".into()));
+        }
         Ok(ClipboardItem::new_string(text))
     }
 

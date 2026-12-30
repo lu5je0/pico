@@ -338,6 +338,26 @@ impl Control {
     }
 }
 pub(super) fn channel_command(socket: &std::path::Path, tty: bool) -> Command {
+    let mut cmd = control_command(socket, tty);
+    cmd.args(["--", "pawssh"]);
+    cmd
+}
+
+// SFTP is a separate channel on the already verified transport. With a
+// persistent jump, only its daemon knows which second-hop master to use.
+pub(crate) fn sftp(socket: &std::path::Path, jump: Option<&str>) -> Result<Command> {
+    let mut cmd = control_command(socket, false);
+    if let Some(id) = jump {
+        ensure!(valid_id(id), "无效的持久会话");
+        cmd.args(["--", "pawssh"])
+            .arg(format!(r#"exec "$HOME/.local/bin/pico-server" sftp {id}"#));
+    } else {
+        cmd.args(["-s", "--", "pawssh", "sftp"]);
+    }
+    Ok(cmd)
+}
+
+fn control_command(socket: &std::path::Path, tty: bool) -> Command {
     let mut cmd = Command::new(OPENSSH);
     // Never let a failed mux request open a second network connection.
     // All host configuration was already applied by the master.
@@ -349,8 +369,6 @@ pub(super) fn channel_command(socket: &std::path::Path, tty: bool) -> Command {
         "-o",
         "SendEnv=COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION",
         if tty { "-tt" } else { "-T" },
-        "--",
-        "pawssh",
     ]);
     cmd
 }
@@ -446,7 +464,8 @@ impl Worker {
 
     fn ordinary_terminal(&mut self, target: &Control) -> Result<String> {
         let term = linux::prepare_term(Some(self), target.channel(false, Some("sh -s")));
-        self.terminal(target.channel(true, None), term, None)
+        self.emit(Event::SshReady(target.socket.clone()))?;
+        self.terminal(target.channel(true, Some(&mux::login(None)?)), term, None)
     }
 
     fn terminal(

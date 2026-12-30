@@ -210,6 +210,15 @@ impl Clipboard {
             return self.contents.clone();
         }
 
+        if offer.has_mime_type(FILE_LIST_MIME_TYPE)
+            && let Some(bytes) = offer.read_bytes(&self.connection, FILE_LIST_MIME_TYPE)
+            && let Ok(text) = String::from_utf8(bytes)
+            && text.lines().any(|s| s.starts_with("file://"))
+        {
+            let item = ClipboardItem::new_string_with_metadata(text, FILE_LIST_MIME_TYPE.into());
+            self.cached_read = Some(item.clone());
+            return Some(item);
+        }
         let item = offer
             .read_text(&self.connection)
             .or_else(|| offer.read_image(&self.connection))?;
