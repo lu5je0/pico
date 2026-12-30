@@ -566,6 +566,9 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
+    #[cfg(target_os = "linux")]
+    fn set_app_menu(&mut self, _service: &str, _path: &str) -> Option<u32> { None }
+
     fn set_app_id(&mut self, _app_id: &str) {}
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())

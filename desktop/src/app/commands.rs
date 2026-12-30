@@ -54,6 +54,11 @@ impl Desktop {
         let v = self.active();
         let had_prefix = self.prefix;
         let normalized = keys::normalized(key);
+        if v.read(cx).copying() {
+            cx.stop_propagation();
+            v.update(cx, |p, cx| p.copy_key(&normalized, cx));
+            return;
+        }
         if !had_prefix && let Some(ext) = &self.extensions {
             match ext.key(&normalized, &v, cx).and_then(|effect| {
                 if effect == Effect::Pass {
@@ -113,6 +118,7 @@ impl Desktop {
         let n = self.tabs.len();
         match action {
             Action::Prefix => self.prefix = true,
+            Action::CopyMode => v.update(cx, |p, cx| p.enter_copy(cx)),
             Action::NewTab => self.local(v.read(cx).cwd(), None, w, cx),
             Action::NewTabPicker => self.popup(Layer::NewTab, w, cx),
             Action::NewWindow => open(First::Local(v.read(cx).cwd()), cx),

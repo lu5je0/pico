@@ -4,7 +4,7 @@ use std::ops::Range;
 
 impl Pane {
     pub fn send(&mut self, data: &[u8], cx: &mut Context<Self>) {
-        if data.is_empty() {
+        if self.copying() || data.is_empty() {
             return;
         }
         if self.generation == 0 {
@@ -148,6 +148,9 @@ impl EntityInputHandler for Pane {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.copying() {
+            return;
+        }
         self.preedit = s.replace(['\r', '\n'], "");
         cx.notify()
     }

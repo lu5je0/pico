@@ -314,7 +314,11 @@ impl Render for Desktop {
             .track_focus(&self.focus)
             .map(|d| {
                 #[cfg(target_os = "macos")]
-                let d = d.on_action(mac::confirm_quit);
+                let d = d
+                    .on_action(mac::confirm_quit)
+                    .when(self.editor.is_none(), |d| {
+                        d.on_action(cx.listener(Self::global_command))
+                    });
                 d
             })
             .on_key_down(cx.listener(Self::on_key))

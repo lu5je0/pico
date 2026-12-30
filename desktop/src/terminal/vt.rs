@@ -284,6 +284,8 @@ unsafe extern "C" {
         programs: *mut c_void,
     ) -> *const u8;
     fn paw_vt_resize(v: *mut c_void, cols: u16, rows: u16, width: u16, height: u16) -> bool;
+    fn paw_vt_scrollbar(v: *mut c_void, total: *mut u64, offset: *mut u64) -> bool;
+    fn paw_vt_seek(v: *mut c_void, row: usize);
     fn paw_vt_scroll(v: *mut c_void, lines: i32, bottom: bool) -> bool;
     fn paw_vt_kitty_keyboard(v: *const c_void) -> bool;
     fn paw_vt_paste_event(v: *mut c_void, mime: *const u8, len: usize) -> bool;
@@ -421,6 +423,19 @@ impl Terminal {
                 cell_h.clamp(1, 4096),
             )
         }
+    }
+
+    pub(super) fn scrollbar(&self) -> (usize, usize) {
+        let (mut total, mut offset) = (0, 0);
+        // SAFETY: both output pointers are valid for this synchronous query.
+        unsafe {
+            paw_vt_scrollbar(self.native.as_ptr(), &mut total, &mut offset);
+        }
+        (total as usize, offset as usize)
+    }
+    pub(super) fn seek(&mut self, row: usize) {
+        // SAFETY: libghostty clamps the viewport row to the active screen.
+        unsafe { paw_vt_seek(self.native.as_ptr(), row) }
     }
 
     /// Positive values reveal older lines, negative values scroll toward the bottom.
@@ -733,7 +748,13 @@ mod tests {
         left.write(b"\x1b]7;file://ignored/tmp/%E7%9B%AE%E5%BD%95%20%27%24HOME%3B%20%25%23%3F\x07");
         assert_eq!(left.reported_pwd(), Some("/tmp/目录 '$HOME; %#?".into()));
         left.clear_pwd();
-        for bad in ["relative", "ssh://host/tmp", "file://host/%00", "file://host/a%0Ab", "file://host/%ZZ"] {
+        for bad in [
+            "relative",
+            "ssh://host/tmp",
+            "file://host/%00",
+            "file://host/a%0Ab",
+            "file://host/%ZZ",
+        ] {
             left.write(format!("\x1b]7;{bad}\x07").as_bytes());
             assert!(left.reported_pwd().is_none());
         }

@@ -4,7 +4,7 @@ use super::*;
 
 impl Pane {
     pub(super) fn link_at(&self, pt: Point<Pixels>) -> Option<String> {
-        if !self.bounds.contains(&pt) || self.tracks_mouse() {
+        if self.copying() || !self.bounds.contains(&pt) || self.tracks_mouse() {
             return None;
         }
         self.frame.as_ref()?.web_link(self.index(pt))
@@ -19,7 +19,7 @@ impl Pane {
         y * self.canvas_size().0 as usize + x
     }
     pub(super) fn tracks_mouse(&self) -> bool {
-        self.vt.mode(1000) || self.vt.mode(1002) || self.vt.mode(1003)
+        !self.copying() && (self.vt.mode(1000) || self.vt.mode(1002) || self.vt.mode(1003))
     }
     fn report(&self, pt: Point<Pixels>, button: u8, up: bool, mods: Modifiers) -> bool {
         if !self.tracks_mouse() {
@@ -61,6 +61,9 @@ impl Pane {
         self.link_press = None;
         self.focus.focus(w);
         cx.emit(Notice::Focus);
+        if self.copying() {
+            return;
+        }
         let code = match e.button {
             MouseButton::Left => 0,
             MouseButton::Middle => 1,
@@ -145,6 +148,9 @@ impl Pane {
         }
     }
     pub(super) fn up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.copying() {
+            return;
+        }
         if let Some((start, url)) = self.link_press.take()
             && e.button == MouseButton::Left
             && !e.modifiers.shift
@@ -171,6 +177,10 @@ impl Pane {
     pub(super) fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.link_press = None;
         let d = f32::from(e.delta.pixel_delta(px(self.cell.1)).y) / self.cell.1;
+        if self.copying() {
+            self.scroll_copy(d, cx);
+            return;
+        }
         if e.modifiers.control && !self.tracks_mouse() {
             if d != 0. {
                 cx.emit(Notice::Zoom(d.signum()))

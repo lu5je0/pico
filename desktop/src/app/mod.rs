@@ -5,6 +5,9 @@ mod commands;
 mod control;
 mod extensions;
 use extensions::{Effect, Extensions};
+#[cfg(target_os = "linux")]
+mod dbus_menu;
+mod global_menu;
 mod groups;
 mod icons;
 mod layout;
@@ -43,6 +46,8 @@ struct Desktop {
     overlay: Layer,
     expanded_group: Option<String>,
     window_ime: Option<bool>,
+    #[cfg(target_os = "linux")]
+    _menu: Task<()>,
     window_title: Option<String>,
     focus: FocusHandle,
     editor: Option<Editor>,
@@ -141,6 +146,8 @@ impl Desktop {
             overlay: Layer::None,
             expanded_group: None,
             window_ime: None,
+            #[cfg(target_os = "linux")]
+            _menu: dbus_menu::install(w, cx),
             window_title: None,
             focus: cx.focus_handle(),
             editor: None,

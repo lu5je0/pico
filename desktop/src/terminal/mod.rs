@@ -1,6 +1,7 @@
 //! A pane owns one VT, its PTY and the latest frame. Session events are
 //! applied on the UI thread in the order emitted by the transport.
 mod clipboard;
+mod copy_mode;
 mod echo;
 mod file_drop;
 pub(crate) mod geometry;
@@ -127,6 +128,7 @@ pub struct Pane {
     grouped: bool,
     viewport: Option<(u16, u16, bool)>,
     selection: Option<(usize, usize)>,
+    copy_mode: Option<copy_mode::CopyMode>,
     dragging: bool,
     link_hover: bool,
     link_press: Option<(Point<Pixels>, String)>,
@@ -194,6 +196,7 @@ impl Pane {
             grouped: false,
             viewport: None,
             selection: None,
+            copy_mode: None,
             dragging: false,
             link_hover: false,
             link_press: None,
@@ -212,6 +215,7 @@ impl Pane {
         }
     }
     fn start(&mut self, cx: &mut Context<Self>) {
+        self.copy_mode = None;
         self.grouped = false;
         self.viewport = None;
         self.repaint = Repaint::default();
@@ -512,6 +516,29 @@ impl Pane {
             }
         )
     }
+    // Recreate only the emulator. Do not restart the PTY, detach SSH or
+    // send a reset command into the foreground program.
+    pub fn reset_screen(&mut self, cx: &mut Context<Self>) {
+        self.copy_mode = None;
+        self.invalidate_copy_glyphs();
+        let (cols, rows) = self.canvas_size();
+        self.vt = Terminal::new(cols, rows);
+        self.vt.resize(cols, rows, self.grid.2, self.grid.3);
+        self.selection = None;
+        self.dragging = false;
+        self.link_press = None;
+        self.link_hover = false;
+        self.preedit.clear();
+        self.enable_ime(cx);
+        self.ime_mode = ime::Ime::default();
+        self.frame = None;
+        self.repaint = Repaint::default();
+        self.last_title.clear();
+        cx.emit(Notice::ProgramChanged(None));
+        cx.emit(Notice::TitleChanged);
+        cx.notify();
+    }
+
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         if self.exit.is_none() || self.end_request() {
             return;
@@ -585,7 +612,7 @@ impl Pane {
             })
     }
     pub fn ime_enabled(&self) -> bool {
-        !self.ime_mode.bypass
+        self.copy_mode.is_none() && !self.ime_mode.bypass
     }
     pub fn enable_ime(&mut self, cx: &mut Context<Self>) {
         if self.ime_mode.bypass {

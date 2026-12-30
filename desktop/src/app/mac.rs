@@ -27,11 +27,26 @@ struct QuitPrompt(bool);
 impl Global for QuitPrompt {}
 
 pub(crate) fn install_menu(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("cmd-q", ConfirmQuit, None)]);
-    cx.set_menus(vec![Menu {
-        name: "pico".into(),
-        items: vec![MenuItem::action("退出 pico…", ConfirmQuit)],
-    }]);
+    use super::global_menu::MENUS;
+    let mut keys = vec![KeyBinding::new("cmd-q", ConfirmQuit, None)];
+    let menus = MENUS
+        .iter()
+        .map(|(name, entries)| Menu {
+            name: (*name).into(),
+            items: entries
+                .iter()
+                .map(|item| match item {
+                    None => MenuItem::separator(),
+                    Some(entry) => {
+                        keys.push(KeyBinding::new(entry.key, entry.command, None));
+                        MenuItem::action(entry.label, entry.command)
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    cx.bind_keys(keys);
+    cx.set_menus(menus);
 }
 
 pub(super) fn confirm_quit(_: &ConfirmQuit, w: &mut Window, cx: &mut App) {

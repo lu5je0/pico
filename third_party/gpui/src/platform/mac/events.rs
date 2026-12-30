@@ -28,6 +28,7 @@ const SHIFT_TAB_KEY: u16 = 0x19;
 pub fn key_to_native(key: &str) -> Cow<'_, str> {
     use cocoa::appkit::*;
     let code = match key {
+        "enter" => ENTER_KEY,
         "space" => SPACE_KEY,
         "backspace" => BACKSPACE_KEY,
         "escape" => ESCAPE_KEY,

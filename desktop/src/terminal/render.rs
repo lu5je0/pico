@@ -232,6 +232,9 @@ impl Pane {
         self.resize_retry = false;
         cx.notify();
     }
+    pub(super) fn invalidate_copy_glyphs(&mut self) {
+        self.glyphs.rows.clear();
+    }
     fn paint(&mut self, area: Bounds<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
         self.owner_window = Some(w.window_handle());
         self.repaint.begin_paint();
@@ -330,7 +333,12 @@ impl Pane {
         let zoom = zoom / fit;
         self.cell = (cw, ch);
         let focused = self.focus.is_focused(w) && w.is_window_active();
-        let frame = self.frame.get_or_insert_with(|| self.vt.frame());
+        let copying = self.copy_mode.is_some();
+        let frame = if let Some(mode) = self.copy_mode.as_mut() {
+            mode.frame(view_cols, view_rows)
+        } else {
+            self.frame.get_or_insert_with(|| self.vt.frame())
+        };
         let cursor = frame.cursor_span(focused, !self.preedit.is_empty());
         self.textures
             .sync(&frame.images, |image| cx.drop_image(image, Some(w)));
@@ -457,7 +465,11 @@ impl Pane {
                 self.glyphs.rows.clear();
                 self.glyphs.layout = Some(layout);
             }
-            let (dirty, from_below) = self.vt.take_dirty_rows();
+            let (dirty, from_below) = if copying {
+                ([u64::MAX; 16], [0; 16])
+            } else {
+                self.vt.take_dirty_rows()
+            };
             self.glyphs.rows.resize_with(frame.rows as usize, || None);
             // The foreground grid shares one draw order. Keep the cursor
             // underneath it and positive-z Kitty graphics above it.
@@ -651,6 +663,26 @@ impl Render for Pane {
                 )
                 .size_full(),
             )
+            .when_some(self.copy_mode.as_ref(), |node, mode| {
+                node.child(
+                    div()
+                        .absolute()
+                        .right(px(6.))
+                        .when(mode.indicator_top(), |d| d.top(px(5.)))
+                        .when(!mode.indicator_top(), |d| d.bottom(px(5.)))
+                        .max_w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .rounded(px(4.))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .bg(rgb(0xebdbb2))
+                        .text_color(rgb(0x252525))
+                        .text_size(px(13.))
+                        .font_family(FONT)
+                        .child(mode.label()),
+                )
+            })
             .when_some(self.transfer_card(cx), |node, card| node.child(card))
             .when_some(self.exit.clone(), |node, reason| {
                 node.child(

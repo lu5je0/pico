@@ -351,6 +351,23 @@ bool paw_vt_resize(PawVt *v, uint16_t cols, uint16_t rows, uint16_t width, uint1
     return true;
 }
 
+// Read-only copy mode samples pages on the UI thread and restores the original
+// viewport before the next PTY update. Offsets count rows from history start.
+bool paw_vt_scrollbar(PawVt *v, uint64_t *total, uint64_t *offset) {
+    GhosttyTerminalScrollbar bar = {0};
+    if (ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar) != GHOSTTY_SUCCESS) return false;
+    *total = bar.total;
+    *offset = bar.offset;
+    return true;
+}
+
+void paw_vt_seek(PawVt *v, size_t row) {
+    GhosttyTerminalScrollViewport op = {
+        .tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW, .value = {.row = row}
+    };
+    ghostty_terminal_scroll_viewport(v->terminal, op);
+}
+
 bool paw_vt_scroll(PawVt *v, int32_t lines, bool bottom) {
     bool pinned = false;
     if (bottom && ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE,

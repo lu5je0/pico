@@ -10,6 +10,10 @@ normalized manifest. The examples, integration tests and their target entries
 are omitted. Compare these files with the corresponding files in the crate
 archive when updating.
 
+- Linux `Window::set_app_menu` associates an exported DBusMenu with the
+  window via X11 KDE properties or KWin's Wayland appmenu protocol. The
+  desktop app owns the D-Bus connection and X11 registrar subscription.
+- macOS menu key equivalents map Enter to AppKit's carriage return.
 - On Linux, a focus change publishes the incoming input handler's caret in
   the same frame. Deferred updates skip the outgoing handler. Wayland treats
   an empty preedit as the end of composition so it can accept the new caret.

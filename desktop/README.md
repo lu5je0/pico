@@ -186,7 +186,7 @@ pico --local-server stop --all
 | Ctrl+B Ctrl+B | 向终端发送 Ctrl+B |
 | Ctrl+Shift+C / V，macOS 也可用 ⌘C / ⌘V | 复制选区或粘贴 |
 | Ctrl+Shift+加号 / 减号 / 0 | 临时调节或重置字号 |
-| Ctrl+, | 打开设置 |
+| `Ctrl+,` 或 macOS 的 `⌘,` | 打开当前窗口的设置，也可从 macOS 菜单栏选择 **pico → 设置…** |
 
 选择器默认选中本地终端，接着按保存顺序列出主机。输入名称、地址或用户名可模糊搜索。用方向键或 Tab 切换，回车打开，Esc 取消，也可以直接点击列表项。使用 `clear_all_shortcuts yes` 时，需在它之后加上 `map ctrl+b>g new_tab_picker`。
 
@@ -205,6 +205,37 @@ map alt+t no_op
 | 本机恢复记录 | ~/.local/state/pico/sessions.json | XDG_STATE_HOME |
 
 可以将整个配置目录链接到自己的 dotfiles 仓库。服务器资料、密码和会话记录独立存放。使用 PICO_CONFIG_DIR 指定临时测试根目录时，三类文件都会留在该目录。
+
+## 只读复制模式
+
+先按 `Ctrl+B`，松开后按 `Esc`。当前分屏冻结为文本快照，右下角显示 NORMAL。程序继续运行，你的移动、搜索和选择操作都留在本机。按 `y` 复制选区并回到实时终端，用常规粘贴键取用。不会发送回车。
+
+| 按键 | 操作 |
+| --- | --- |
+| `h j k l`、方向键 | 左、下、上、右。可加次数，例如 `5k` |
+| `w b e`、`W B E` | 按词或按空白分隔的片段移动 |
+| `0 ^ $`、`gg G`、`12G` | 行首、首个非空字符、行尾、首行、末行、指定行 |
+| `H M L`、`Ctrl+U/D`、`Ctrl+B/F` | 屏幕上中下、上下半页、上下整页 |
+| `f F t T` 加字符 | 在当前行内向前或向后定位 |
+| `/` 或 `?`，输入内容后按回车 | 向下或向上查找字面文本，`n` 和 `N` 切换匹配 |
+| `v`、`V`、`Ctrl+V`、`o` | 字符、整行、矩形选区、交换选区端点 |
+| `y`、`yy`、`yiw`、`yiW`、`y$` | 复制选区、当前行、单词、空白分隔的片段、到行尾 |
+| `Esc`、`q`、`Ctrl+C` | Esc 先取消选区或搜索，普通模式下退出。q 或 Ctrl+C 退出 |
+
+这是内置的 Vim 风格快捷键子集。快照包含当前画面和可用的滚动历史，最多保留 1,048,576 个单元格。宽字符按完整字形移动，复制跨行文本时会合并终端自动折行。若 `keys.conf` 使用了 `clear_all_shortcuts yes`，请显式加入 `map ctrl+b>escape copy_mode`。
+
+## 桌面全局菜单
+
+macOS 的 pico 菜单提供「设置…」。Shell 菜单按窗口、标签和分屏组织操作。
+
+| 菜单项 | macOS 快捷键 | 操作 |
+| --- | --- | --- |
+| New OS Window / Close OS Window | `⇧⌘T` / `⇧⌘W` | 新建或关闭系统窗口 |
+| New Tab / Close Tab | `⌘T` / `⌘W` | 新建本地标签或关闭当前标签及其中所有分屏 |
+| New Window / Close Window | `⌘↩` / `⇧⌘D` | 在当前标签左右分屏或关闭当前分屏 |
+| Reset | `⌥⌘R` | 重置当前分屏的本地显示、模式和滚动历史，保留进程和连接 |
+
+Linux 通过会话总线为每个窗口单独导出 `com.canonical.dbusmenu`。X11 使用 AppMenu Registrar 和 KDE 窗口属性，Wayland 使用 KDE AppMenu 协议。菜单需要桌面面板支持，GNOME 默认面板不会显示它。左上角的猫脸菜单仍然可用。
 
 ## 窗口与本机设置
 

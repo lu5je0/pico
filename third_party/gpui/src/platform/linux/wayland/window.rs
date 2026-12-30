@@ -22,6 +22,7 @@ use wayland_protocols::{
     wp::fractional_scale::v1::client::wp_fractional_scale_v1,
     xdg::shell::client::xdg_toplevel::XdgToplevel,
 };
+use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 
 use crate::{
@@ -89,6 +90,7 @@ pub struct WaylandWindowState {
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     app_id: Option<String>,
     appearance: WindowAppearance,
+    appmenu: Option<OrgKdeKwinAppmenu>,
     blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     toplevel: xdg_toplevel::XdgToplevel,
     viewport: Option<wp_viewport::WpViewport>,
@@ -166,6 +168,7 @@ impl WaylandWindowState {
             surface,
             decoration,
             app_id: None,
+            appmenu: None,
             blur: None,
             toplevel,
             viewport,
@@ -243,6 +246,7 @@ impl Drop for WaylandWindow {
         if let Some(blur) = &state.blur {
             blur.release();
         }
+        if let Some(menu) = state.appmenu.take() { menu.release(); }
         state.toplevel.destroy();
         if let Some(viewport) = &state.viewport {
             viewport.destroy();
@@ -961,6 +965,16 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_title(&mut self, title: &str) {
         self.borrow().toplevel.set_title(title.to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_app_menu(&mut self, service: &str, path: &str) -> Option<u32> {
+        let mut state = self.borrow_mut();
+        let manager = state.globals.appmenu_manager.as_ref()?;
+        let menu = manager.create(&state.surface, &state.globals.qh, ());
+        menu.set_address(service.to_owned(), path.to_owned());
+        if let Some(old) = state.appmenu.replace(menu) { old.release(); }
+        None
     }
 
     fn set_app_id(&mut self, app_id: &str) {

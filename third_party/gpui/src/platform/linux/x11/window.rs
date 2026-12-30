@@ -48,6 +48,8 @@ x11rb::atom_manager! {
         XdndTypeList,
         XdndActionCopy,
         TextUriList: b"text/uri-list",
+        _KDE_NET_WM_APPMENU_SERVICE_NAME,
+        _KDE_NET_WM_APPMENU_OBJECT_PATH,
         UTF8_STRING,
         TEXT,
         STRING,
@@ -1375,6 +1377,22 @@ impl PlatformWindow for X11Window {
         )
         .log_err();
         xcb_flush(&self.0.xcb);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_app_menu(&mut self, service: &str, path: &str) -> Option<u32> {
+        let atoms = &self.0.state.borrow().atoms;
+        for (atom, value) in [
+            (atoms._KDE_NET_WM_APPMENU_SERVICE_NAME, service),
+            (atoms._KDE_NET_WM_APPMENU_OBJECT_PATH, path),
+        ] {
+            check_reply(|| "Failed to publish X11 app menu", self.0.xcb.change_property8(
+                xproto::PropMode::REPLACE, self.0.x_window, atom, xproto::AtomEnum::STRING,
+                value.as_bytes(),
+            )).log_err();
+        }
+        self.0.xcb.flush().log_err();
+        Some(self.0.x_window)
     }
 
     fn set_app_id(&mut self, app_id: &str) {

@@ -7,6 +7,7 @@ pub const DEFAULT_MAPS: &str = r#"map command+n send_text all \033n
 map shift+command+t new_os_window
 map ctrl+b>ctrl+b send_text all \x02
 map ctrl+b>c new_tab
+map ctrl+b>escape copy_mode
 map ctrl+b>g new_tab_picker
 map alt+t new_tab
 map ctrl+b>x close_window
@@ -64,6 +65,7 @@ map ctrl+0 reset_font_size";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Prefix,
+    CopyMode,
     NewWindow,
     NewTab,
     NewTabPicker,
@@ -174,6 +176,7 @@ fn parse_action(words: &[&str]) -> Result<Option<Action>, String> {
     use Action::*;
     let action = match words {
         ["no_op" | "unmap"] => return Ok(None),
+        ["copy_mode"] => CopyMode,
         ["new_os_window"] => NewWindow,
         ["new_tab"] => NewTab,
         ["new_tab_picker"] => NewTabPicker,
@@ -607,7 +610,9 @@ mod tests {
     fn prefixes_cancel_without_leaking_to_the_shell() {
         let mut keys = KeyMap::default();
         assert_eq!(keys.press(&key("ctrl-c")), None);
-        for invalid in ["escape", "z", "enter", "alt-t"] {
+        assert_eq!(keys.press(&key("ctrl-b")), Some(Prefix));
+        assert_eq!(keys.press(&key("escape")), Some(CopyMode));
+        for invalid in ["z", "enter", "alt-t"] {
             assert_eq!(keys.press(&key("ctrl-b")), Some(Prefix));
             assert_eq!(keys.press(&key(invalid)), Some(Send(vec![])));
             assert_eq!(keys.press(&key("c")), None);

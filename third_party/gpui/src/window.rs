@@ -1858,6 +1858,12 @@ impl Window {
         self.platform_window.set_title(title);
     }
 
+    /// Advertise an exported DBusMenu. Returns the X11 window ID for the registrar.
+    #[cfg(target_os = "linux")]
+    pub fn set_app_menu(&mut self, service: &str, path: &str) -> Option<u32> {
+        self.platform_window.set_app_menu(service, path)
+    }
+
     /// Sets the application identifier.
     pub fn set_app_id(&mut self, app_id: &str) {
         self.platform_window.set_app_id(app_id);
