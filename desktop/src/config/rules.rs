@@ -1,6 +1,6 @@
 //! Resolve preferences per window. Keep the source so a menu edit can update
 //! just the winning key without serializing resolved values into the defaults.
-use super::{DEFAULT_PT, Insets, atomic, read_or};
+use super::{DEFAULT_PT, Insets, TabState, atomic, read_or};
 use crate::keys::KeyMap;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -16,9 +16,6 @@ use toml_edit::{DocumentMut, Item, Table, Value};
 pub struct Preferences {
     pub font_size: f32,
     pub fallback_font: Option<String>,
-    pub vertical_tabs: bool,
-    pub custom_tab_groups: bool,
-    pub sidebar_columns: u16,
     pub tab_font_size: f32,
     pub safe_area: Insets,
     pub step_resize: bool,
@@ -32,9 +29,6 @@ impl Default for Preferences {
         Self {
             font_size: DEFAULT_PT,
             fallback_font: None,
-            vertical_tabs: false,
-            custom_tab_groups: false,
-            sidebar_columns: 22,
             tab_font_size: if cfg!(target_os = "macos") { 12. } else { 14. },
             safe_area: Insets::default(),
             step_resize: true,
@@ -55,10 +49,6 @@ impl Preferences {
         ensure!(
             (9.0..=18.0).contains(&self.tab_font_size),
             "标签字号必须在 9 到 18 之间"
-        );
-        ensure!(
-            (12..=64).contains(&self.sidebar_columns),
-            "侧栏宽度必须在 12 到 64 列之间"
         );
         if let Some(name) = &self.fallback_font {
             ensure!(
@@ -148,6 +138,7 @@ pub(super) fn hostname() -> Result<String> {
 pub(crate) struct Rules {
     source: String,
     pub keys: KeyMap,
+    pub(super) legacy_tabs: Option<TabState>,
     // No output reported, built-in panel, external display.
     resolved: [Preferences; 3],
     // Original array indices, in priority order.
@@ -166,6 +157,27 @@ fn decode<T: serde::de::DeserializeOwned>(table: Table) -> Result<T> {
     *doc.as_table_mut() = table;
     Ok(toml_edit::de::from_document(doc)?)
 }
+// Pre-release builds wrote these keys to TOML. Read them only to seed
+// missing machine state. Never edit the user's dotfiles during migration.
+fn preferences(mut table: Table) -> Result<(Preferences, Option<TabState>)> {
+    let mut legacy = Table::new();
+    for key in ["vertical_tabs", "custom_tab_groups", "sidebar_columns"] {
+        if let Some(value) = table.remove(key) {
+            legacy.insert(key, value);
+        }
+    }
+    let prefs: Preferences = decode(table)?;
+    prefs.check()?;
+    let tabs = if legacy.is_empty() {
+        None
+    } else {
+        let state: TabState = decode(legacy)?;
+        state.check()?;
+        Some(state)
+    };
+    Ok((prefs, tabs))
+}
+
 // Atomic rename must replace the actual dotfile, not its link in the config
 // directory. A dangling link isn't a request to import legacy settings.
 fn config_path(dir: &Path) -> Result<PathBuf> {
@@ -200,6 +212,7 @@ impl Rules {
         let mut out = Self {
             source,
             keys: KeyMap::from_table(doc.remove("keys").as_ref())?,
+            legacy_tabs: None,
             matching: Default::default(),
             resolved: Default::default(),
             uses_screen: false,
@@ -224,7 +237,7 @@ impl Rules {
                 when.validate().with_context(|| format!("规则 {}", i + 1))?;
                 ensure!(!values.is_empty(), "规则 {} 没有配置项", i + 1);
                 // Reject invalid rules on other machines too.
-                decode::<Preferences>(values.clone())?.check()?;
+                preferences(values.clone())?;
                 for (n, screen) in [None, Some("main"), Some("external")]
                     .into_iter()
                     .enumerate()
@@ -242,14 +255,18 @@ impl Rules {
                 }
             }
         }
-        decode::<Preferences>(doc.as_table().clone())?.check()?;
+        preferences(doc.as_table().clone())?;
         for (n, mut table) in tables.into_iter().enumerate() {
             for (key, item) in doc.iter() {
                 if !table.contains_key(key) {
                     table.insert(key, item.clone());
                 }
             }
-            out.resolved[n] = decode(table)?;
+            let (prefs, tabs) = preferences(table)?;
+            out.resolved[n] = prefs;
+            if n == index(None) {
+                out.legacy_tabs = tabs;
+            }
         }
         Ok(out)
     }
@@ -296,23 +313,11 @@ impl Rules {
         if new.tab_font_size != old.tab_font_size {
             set("tab_font_size", Value::from(new.tab_font_size as f64));
         }
-        if new.sidebar_columns != old.sidebar_columns {
-            set(
-                "sidebar_columns",
-                Value::from(i64::from(new.sidebar_columns)),
-            );
-        }
         if new.padding != old.padding {
             set("padding", Value::from(new.padding as f64));
         }
         for (key, before, after) in [
             ("vsync", old.vsync, new.vsync),
-            (
-                "custom_tab_groups",
-                old.custom_tab_groups,
-                new.custom_tab_groups,
-            ),
-            ("vertical_tabs", old.vertical_tabs, new.vertical_tabs),
             ("step_resize", old.step_resize, new.step_resize),
             (
                 "local_persistence",
@@ -401,21 +406,55 @@ padding = 3
         Ok(())
     }
     #[test]
-    fn sidebar_defaults_horizontal_and_saves_columns_per_display() -> Result<()> {
+    fn tab_state_is_local_and_independent_of_display_rules() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        fs::write(
-            dir.path().join("config.toml"),
-            "[[rules]]\nwhen = {screen='main'}\nsidebar_columns = 20\nvertical_tabs = false\n",
-        )?;
-        let rules = Rules::load(dir.path())?;
-        let mut p = rules.resolve(Some(true));
-        assert!(!p.vertical_tabs);
-        p.vertical_tabs = true;
-        p.sidebar_columns = 26;
-        rules.save(dir.path(), Some(true), &p)?;
-        let next = Rules::load(dir.path())?;
-        assert_eq!(next.resolve(Some(true)), p);
-        assert_eq!(next.resolve(Some(false)), Preferences::default());
+        let path = dir.path().join("config.toml");
+        let state = dir.path().join("state/tabs.json");
+        let text = "font_size=14\n[[rules]]\nwhen={screen='main'}\nfont_size=12\n";
+        fs::write(&path, text)?;
+        let layout = Rules::load(dir.path())?;
+        assert_eq!(
+            TabState::load(&state, layout.legacy_tabs)?,
+            TabState::default()
+        );
+        assert!(!state.exists());
+        let tabs = TabState {
+            vertical_tabs: true,
+            custom_tab_groups: true,
+            sidebar_columns: 29,
+        };
+        tabs.save(&state)?;
+        assert_eq!(fs::read_to_string(&path)?, text);
+        assert_eq!(TabState::load(&state, None)?, tabs);
+        assert_eq!(layout.resolve(Some(true)).font_size, 12.);
+        assert_eq!(layout.resolve(Some(false)).font_size, 14.);
+        Ok(())
+    }
+    #[test]
+    fn old_tab_settings_seed_state_only_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let state = dir.path().join("tabs.json");
+        let text = "sidebar_columns = 29\ncustom_tab_groups = true\nvertical_tabs = false\n";
+        fs::write(&path, text)?;
+        let book = Rules::load(dir.path())?;
+        let mut tabs = TabState::load(&state, book.legacy_tabs)?;
+        assert_eq!(
+            tabs,
+            TabState {
+                vertical_tabs: false,
+                custom_tab_groups: true,
+                sidebar_columns: 29
+            }
+        );
+        assert!(state.exists());
+        tabs.vertical_tabs = true;
+        tabs.save(&state)?;
+        assert_eq!(
+            TabState::load(&state, Rules::load(dir.path())?.legacy_tabs)?,
+            tabs
+        );
+        assert_eq!(fs::read_to_string(path)?, text);
         Ok(())
     }
     #[test]

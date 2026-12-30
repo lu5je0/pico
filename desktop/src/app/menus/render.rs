@@ -83,7 +83,7 @@ impl Desktop {
                 "加入后共享画面和输入。右侧 × 可结束会话。".to_string()
             }
             Layer::Name(NameTarget::Tab(_), _) => "留空可恢复自动标题".into(),
-            Layer::Name(NameTarget::NewGroup(_), _) if !self.settings.custom_tab_groups => {
+            Layer::Name(NameTarget::NewGroup(_), _) if !self.settings.tabs.custom_tab_groups => {
                 "创建后切换到自定义分组，并移入此标签".into()
             }
             Layer::Name(NameTarget::NewGroup(_), _) => "创建后移入此标签".into(),

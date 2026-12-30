@@ -93,7 +93,7 @@ impl Desktop {
         }
         if let Drag::Sidebar(resize) = &drag
             && resize.cols != resize.initial
-            && self.settings.vertical_tabs
+            && self.settings.tabs.vertical_tabs
         {
             self.change_sidebar(resize.cols, w, cx);
         }
@@ -308,10 +308,10 @@ impl Render for Desktop {
             }
             self.window_title = Some(title.to_owned());
         }
-        if self.settings.vertical_tabs != self.rail.is_vertical() {
+        if self.settings.tabs.vertical_tabs != self.rail.is_vertical() {
             self.motion = motion::Motion::default();
         }
-        let (side, side_width) = if self.settings.vertical_tabs {
+        let (side, side_width) = if self.settings.tabs.vertical_tabs {
             let (side, width) = self.vertical_sidebar(safe_width, height, inset + stroke, w, cx);
             (Some(side), width)
         } else {

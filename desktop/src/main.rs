@@ -61,10 +61,11 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "pico [--new-instance] [--connect NAME] [--version | --help]\npico --local-server list [--json] | resume ID | stop PREFIX | stop --all\n配置目录 {}\n服务器 {}\n会话状态 {}",
+                    "pico [--new-instance] [--connect NAME] [--version | --help]\npico --local-server list [--json] | resume ID | stop PREFIX | stop --all\n配置目录 {}\n服务器 {}\n会话状态 {}\n标签状态 {}",
                     config::directory().display(),
                     config::servers_path().display(),
-                    config::state_path().display()
+                    config::state_path().display(),
+                    config::tab_state_path().display()
                 );
                 println!(
                     "\n{}\n\n{}",

@@ -228,6 +228,7 @@ clear_defaults = false
 | --- | --- | --- |
 | 外观与快捷键 | ~/.config/pico/config.toml | XDG_CONFIG_HOME |
 | 服务器与密钥环引用 | ~/.local/share/pico/servers.json | XDG_DATA_HOME |
+| 标签布局、分组方式和侧栏宽度 | ~/.local/state/pico/tabs.json | XDG_STATE_HOME |
 | 本机恢复记录 | ~/.local/state/pico/sessions.json | XDG_STATE_HOME |
 
 可以将整个配置目录链接到自己的 dotfiles 仓库。服务器资料、密码和会话记录独立存放。使用 PICO_CONFIG_DIR 指定临时测试根目录时，三类文件都会留在该目录。
@@ -304,7 +305,7 @@ font_size = 13
 vsync = true
 ```
 
-- 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`vertical_tabs`、`sidebar_columns`、`custom_tab_groups`、`padding`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
+- 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
 - 同一条规则的条件需全部满足。省略的条件不限，数组内任意值匹配即可。`host` 匹配本机短主机名，忽略大小写，与 SSH 目标无关。`os` 可选 `linux` 或 `macos`。
 - `screen = "main"` 指内置屏，`"external"` 指外接屏，和主屏幕设置无关。macOS 使用系统的内置标记，Linux 将 eDP、LVDS、DSI 接口识别为内置屏。无法获得屏幕信息时仅匹配不限制屏幕的规则。Wayland 跨屏时，在窗口完全离开原屏幕后切换。
 - 每个配置项从上到下取首条匹配且包含该项的规则，未覆盖的项使用全局值。`safe_area` 整体匹配，四边以逻辑像素为单位。将更具体的规则排在前面。
@@ -313,7 +314,7 @@ vsync = true
 - 右键标签选「重命名标签」可固定显示名称。切换分屏或程序更新标题都不会覆盖它。清空名称并按回车即可恢复最新的自动标题。水平和垂直布局均支持。
 - 垂直模式下，右键标签可直接新建分组并将该标签移入新组。首次建组时会切换到自定义分组。右下角的图层按钮可以切回按主机分组。
 - 右键组标题可重命名该组，按住右键拖动标题可调整组的顺序。按主机分组时只改侧栏显示名，服务器配置不变。自定义模式下可用左键或右键把标签拖到另一组。拖到组标题会追加到组尾，拖到组内标签可指定插入位置，也可右键选择「移至分组」。拖动时按 Esc 取消。
-- 布局、宽度和分组方式写入配置。显示名称、分组成员和排序保留在当前窗口，切换布局不会清空。它们不影响远程会话和分屏恢复组。
+- 布局、宽度和分组方式只保存在本机的 `tabs.json`，不写入 `config.toml`，切换屏幕不改变这些状态。首次启动时会从旧配置的全局项及匹配的主机和系统规则导入，之后可删除旧配置中的这三项。显示名称、分组成员和排序保留在当前窗口，切换布局不会清空。它们不影响远程会话和分屏恢复组。
 - 侧栏顶部的 `+` 左键打开本地标签，右键选择服务器。悬停在组名上显示组内的 `+`。侧栏和顶部标题会显示 Shell 通过 OSC 7 上报的目录，手动命名后只显示固定标题。
 - 侧栏按程序名和终端标题匹配内置图标，支持 Neovim、Codex、Git、Cargo、htop、Yazi 等。显示的进度来自程序上报。
 - `tab_font_size` 单独控制标签标题，范围为 9–18 逻辑像素，macOS 默认 12，Linux 默认 14。「外观」中每次调节 0.5，保存到对应规则。标签栏高度固定，临时缩放只调节终端正文。

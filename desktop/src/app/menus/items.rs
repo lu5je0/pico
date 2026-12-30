@@ -452,7 +452,7 @@ impl Desktop {
                 rows.push(Item::new(
                     "sidebar",
                     "标签页布局",
-                    if self.settings.vertical_tabs {
+                    if self.settings.tabs.vertical_tabs {
                         "垂直"
                     } else {
                         "水平"
@@ -523,7 +523,7 @@ impl Desktop {
                 rows.push(Item::new("refresh", "四边清零", "", ResetInsets));
             }
             Layer::Grouping => {
-                let custom = self.settings.custom_tab_groups;
+                let custom = self.settings.tabs.custom_tab_groups;
                 rows.push(Item::new(
                     if custom { "server" } else { "check" },
                     "按主机",
@@ -603,7 +603,7 @@ impl Desktop {
                     "",
                     Go(Layer::Name(NameTarget::Tab(key), *anchor)),
                 ));
-                if self.settings.vertical_tabs {
+                if self.settings.tabs.vertical_tabs {
                     rows.push(Item::new(
                         "plus",
                         "新建分组",
@@ -611,7 +611,7 @@ impl Desktop {
                         Go(Layer::Name(NameTarget::NewGroup(key), *anchor)),
                     ));
                 }
-                if self.settings.vertical_tabs && self.settings.custom_tab_groups {
+                if self.settings.tabs.vertical_tabs && self.settings.tabs.custom_tab_groups {
                     rows.push(Item::new(
                         "layers",
                         "移至分组",

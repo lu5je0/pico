@@ -44,8 +44,54 @@ impl Insets {
     }
 }
 
+// Window layout is machine state. It does not participate in display rules
+// or require write access to a shared (possibly symlinked) config.toml.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TabState {
+    pub vertical_tabs: bool,
+    pub custom_tab_groups: bool,
+    pub sidebar_columns: u16,
+}
+impl Default for TabState {
+    fn default() -> Self {
+        Self {
+            vertical_tabs: false,
+            custom_tab_groups: false,
+            sidebar_columns: 22,
+        }
+    }
+}
+impl TabState {
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(
+            (12..=64).contains(&self.sidebar_columns),
+            "侧栏宽度必须在 12 到 64 列之间"
+        );
+        Ok(())
+    }
+    fn load(path: &Path, legacy: Option<Self>) -> Result<Self> {
+        if path.try_exists()? {
+            let state: Self = serde_json::from_slice(&fs::read(path)?)
+                .with_context(|| format!("读取 {} 失败", path.display()))?;
+            state.check()?;
+            return Ok(state);
+        }
+        if let Some(state) = legacy {
+            state.save(path)?;
+            return Ok(state);
+        }
+        Ok(Self::default())
+    }
+    fn save(&self, path: &Path) -> Result<()> {
+        self.check()?;
+        atomic(path, &serde_json::to_vec_pretty(self)?)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
+    pub tabs: TabState,
     prefs: Preferences,
     pub(crate) layout: std::sync::Arc<rules::Rules>,
     builtin: Option<bool>,
@@ -97,6 +143,9 @@ pub fn directory() -> PathBuf {
 pub fn servers_path() -> PathBuf {
     root_for("XDG_DATA_HOME", ".local/share").join("servers.json")
 }
+pub fn tab_state_path() -> PathBuf {
+    root_for("XDG_STATE_HOME", ".local/state").join("tabs.json")
+}
 pub fn state_path() -> PathBuf {
     root_for("XDG_STATE_HOME", ".local/state").join("sessions.json")
 }
@@ -141,11 +190,12 @@ pub fn same_host(a: &SshHost, b: &SshHost) -> bool {
 }
 impl Settings {
     pub fn load() -> Result<Self> {
-        Self::load_from(&directory(), &servers_path())
+        Self::load_from(&directory(), &servers_path(), &tab_state_path())
     }
-    fn load_from(dir: &Path, hosts: &Path) -> Result<Self> {
+    fn load_from(dir: &Path, hosts: &Path, tabs: &Path) -> Result<Self> {
         let layout = rules::Rules::load(dir)?;
         let mut cfg = Self {
+            tabs: TabState::load(tabs, layout.legacy_tabs)?,
             prefs: layout.resolve(None),
             layout,
             ..Self::default()
@@ -201,6 +251,9 @@ impl Settings {
     pub fn save_servers(&self) -> Result<()> {
         self.check()?;
         atomic(&servers_path(), &serde_json::to_vec_pretty(&self.servers)?)
+    }
+    pub fn save_tab_state(&self) -> Result<()> {
+        self.tabs.save(&tab_state_path())
     }
     pub fn save_preferences(&mut self) -> Result<()> {
         self.layout = self.layout.save(&directory(), self.builtin, &self.prefs)?;

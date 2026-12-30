@@ -5,6 +5,7 @@ impl Desktop {
     // Re-evaluate each window using its own screen, even at equal scale factors.
     pub(super) fn sync_layout(&self, cx: &mut Context<Self>) {
         let layout = self.settings.layout.clone();
+        let tabs = self.settings.tabs;
         let origin = cx.entity_id();
         cx.defer(move |cx| {
             for handle in cx
@@ -18,6 +19,7 @@ impl Desktop {
                     }
                     let delta = desktop.pt - desktop.settings.font_size;
                     desktop.settings.layout = layout.clone();
+                    desktop.settings.tabs = tabs;
                     desktop.settings.select_display(w);
                     w.set_vsync(desktop.settings.vsync);
                     desktop.zoom(desktop.settings.font_size + delta, cx);

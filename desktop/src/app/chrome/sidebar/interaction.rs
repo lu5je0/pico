@@ -175,7 +175,7 @@ impl Desktop {
         at: Point<Pixels>,
         from: Option<usize>,
     ) -> Option<(Option<String>, usize)> {
-        if !self.settings.vertical_tabs || !self.settings.custom_tab_groups {
+        if !self.settings.tabs.vertical_tabs || !self.settings.tabs.custom_tab_groups {
             return None;
         }
         let (name, _, row) = self.sidebar.target(at)?;

@@ -269,7 +269,7 @@ impl Desktop {
         let mut indices = HashMap::new();
         for (i, tab) in self.tabs.iter().enumerate() {
             let pane = tab.active.read(cx);
-            let host = if self.settings.custom_tab_groups {
+            let host = if self.settings.tabs.custom_tab_groups {
                 Host::Custom(tab.sidebar_group.clone())
             } else {
                 pane.host_group(&self.settings)
@@ -277,7 +277,7 @@ impl Desktop {
             let idx = *indices.entry(host.clone()).or_insert_with(|| {
                 groups.push(Group {
                     host,
-                    name: if self.settings.custom_tab_groups {
+                    name: if self.settings.tabs.custom_tab_groups {
                         tab.sidebar_group.clone().unwrap_or_else(|| "未分组".into())
                     } else {
                         pane.group_name()
@@ -332,7 +332,7 @@ impl Desktop {
             Host::Remote(..) => self.popup(Layer::Servers(25), w, cx),
             Host::Custom(_) => unreachable!(),
         }
-        if self.settings.custom_tab_groups && self.tabs.len() > count {
+        if self.settings.tabs.custom_tab_groups && self.tabs.len() > count {
             self.tabs[self.tab].sidebar_group = group;
         }
     }
@@ -537,7 +537,7 @@ impl Desktop {
     ) -> (Stateful<Div>, f32) {
         let (_, cell, _) = terminal::geometry::cell_metrics(self.pt, w.scale_factor());
         let resize = Resize::new(
-            self.settings.sidebar_columns,
+            self.settings.tabs.sidebar_columns,
             cell,
             available - 2. * self.settings.padding,
         );
@@ -551,7 +551,7 @@ impl Desktop {
         let viewport = (height - FOOTER).max(0.);
         let mut groups = self.host_groups(cx);
         self.sidebar
-            .order_groups(&mut groups, self.settings.custom_tab_groups);
+            .order_groups(&mut groups, self.settings.tabs.custom_tab_groups);
         self.sidebar
             .layout(&mut groups, self.tab, self.tabs[self.tab].key, viewport);
         self.sidebar.origin = point(px(inset), px(inset + BAR_HEIGHT));
@@ -667,7 +667,7 @@ impl Desktop {
                     .child(icon(
                         "layers",
                         17.,
-                        if self.settings.custom_tab_groups {
+                        if self.settings.tabs.custom_tab_groups {
                             0xebcb9e
                         } else {
                             0xc2b292

@@ -246,7 +246,7 @@ impl Desktop {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                if s.settings.vertical_tabs {
+                if s.settings.tabs.vertical_tabs {
                     s.drag = Some(Drag::Right(sidebar::RightDrag::tab(key, e.position)));
                     cx.notify();
                 } else {
@@ -282,7 +282,7 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let bg = if self.settings.vertical_tabs {
+        let bg = if self.settings.tabs.vertical_tabs {
             sidebar::BACKGROUND
         } else if w.is_window_active() {
             0x393a39
@@ -301,7 +301,7 @@ impl Desktop {
             .pr(px(5.))
             .items_center()
             .bg(rgb(bg))
-            .when(self.settings.vertical_tabs, |d| {
+            .when(self.settings.tabs.vertical_tabs, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -353,7 +353,7 @@ impl Desktop {
                 }
             })
             .on_mouse_down(MouseButton::Right, |e, w, _| w.show_window_menu(e.position));
-        if self.settings.vertical_tabs {
+        if self.settings.tabs.vertical_tabs {
             // Preserve the native traffic lights and the cat even at the
             // narrowest sidebar width. The + remains a distinct hit target.
             let edge = side_width.max(super::RAIL_LEFT + PLUS_WIDTH + 5.);

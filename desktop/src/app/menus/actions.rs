@@ -161,7 +161,7 @@ impl Desktop {
                                     .any(|t| t.sidebar_group.as_ref() == Some(&name)),
                                 "已有同名分组"
                             );
-                            if !self.settings.custom_tab_groups {
+                            if !self.settings.tabs.custom_tab_groups {
                                 self.apply(CustomGroups(true), w, cx)?;
                             }
                             self.tabs[i].sidebar_group = Some(name);
@@ -185,15 +185,19 @@ impl Desktop {
                         *edge = (*edge + delta).clamp(0., 160.);
                     }
                     ResetInsets => s.safe_area = config::Insets::default(),
-                    CustomGroups(custom) => s.custom_tab_groups = custom,
-                    VerticalTabs => s.vertical_tabs = !s.vertical_tabs,
-                    SidebarWidth(cols) => s.sidebar_columns = cols,
+                    CustomGroups(custom) => s.tabs.custom_tab_groups = custom,
+                    VerticalTabs => s.tabs.vertical_tabs = !s.tabs.vertical_tabs,
+                    SidebarWidth(cols) => s.tabs.sidebar_columns = cols,
                     StepResize => s.step_resize = !s.step_resize,
                     Vsync => s.vsync = !s.vsync,
                     LocalPersistence => s.local_persistence = !s.local_persistence,
                     _ => unreachable!(),
                 }
-                s.save_preferences()?;
+                if matches!(op, VerticalTabs | CustomGroups(_) | SidebarWidth(_)) {
+                    s.save_tab_state()?;
+                } else {
+                    s.save_preferences()?;
+                }
                 let delta = if matches!(op, Font(_)) {
                     0.
                 } else {
