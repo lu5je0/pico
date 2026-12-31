@@ -38,6 +38,7 @@ version=${BASH_REMATCH[1]}
 licenses() {
     mkdir -p "$1"
     install -m644 "$root/shared/assets/licenses/font.txt" "$1/font.txt"
+    install -m644 "$root/shared/assets/licenses/freetype.txt" "$1/freetype.txt"
     install -m644 "$root/third_party/gpui/LICENSE-APACHE" "$1/gpui.txt"
     install -m644 "$root/third_party/gpui/Apache-2.0.txt" "$1/Apache-2.0.txt"
     install -m644 "$root/shared/assets/licenses/libghostty-vt.txt" "$1/libghostty-vt.txt"

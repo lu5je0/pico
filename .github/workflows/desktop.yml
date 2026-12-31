@@ -74,6 +74,7 @@ jobs:
         run: |
           export MACOSX_DEPLOYMENT_TARGET=13.0 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
           export CC=/usr/bin/clang CXX=/usr/bin/clang++ CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/clang
+          export FREETYPE2_NO_PKG_CONFIG=1
           cargo test --locked --release --bin pico transport::credentials::vault::tests
           cargo test --locked --release --bin pico macos_keychain_round_trip -- --ignored
 
