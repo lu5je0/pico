@@ -25,6 +25,8 @@ use std::{fs, os::fd::AsRawFd};
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod vault;
 #[cfg(target_os = "macos")]
 use macos::{keyring, peer, unlocked, verify_parent};
 

@@ -1,6 +1,8 @@
 //! Darwin's Unix socket peer credentials and local Keychain backend.
-use self::keychain::Access;
-use super::{Password, Worker};
+use super::{
+    Password, Worker,
+    vault::{Access, Vault},
+};
 use anyhow::{Result, bail, ensure};
 use std::{
     mem::size_of,
@@ -9,6 +11,13 @@ use std::{
 };
 
 mod keychain;
+
+fn passwords() -> Vault<keychain::System> {
+    Vault {
+        path: crate::config::servers_path().with_file_name("credentials-v1.json"),
+        keychain: keychain::System,
+    }
+}
 
 pub(super) fn keyring(
     owner: Option<&Worker>,
@@ -20,9 +29,13 @@ pub(super) fn keyring(
         worker.running()?;
     }
     match action {
-        "store" => keychain::store(record, input)?,
-        "clear" => keychain::clear(record)?,
-        "lookup" => return keychain::read(record, Access::Login),
+        "store" => passwords().store(record, input)?,
+        "clear" => passwords().clear(record)?,
+        "lookup" => {
+            return Ok(std::mem::take(
+                &mut passwords().read(record, Access::Login)?.0,
+            ));
+        }
         _ => bail!("无效的钥匙串操作"),
     }
     Ok(Vec::new())
@@ -32,7 +45,7 @@ pub(super) fn unlocked(key: &str, deadline: Instant) -> Option<Password> {
     if Instant::now() >= deadline {
         return None;
     }
-    let value = Password(keychain::read(key, Access::Discovery).ok()?);
+    let value = passwords().read(key, Access::Discovery).ok()?;
     (Instant::now() < deadline).then_some(value)
 }
 
@@ -119,25 +132,5 @@ mod tests {
         assert_eq!(peer(&server).unwrap(), pid);
         verify_parent(pid, unsafe { libc::getppid() as u32 }).unwrap();
         assert!(verify_parent(pid, pid).is_err());
-    }
-
-    #[test]
-    #[ignore = "creates and removes a unique test entry in the local macOS Keychain"]
-    fn macos_keychain_round_trip() {
-        use super::super::{SshHost, clear_password, reference, save_password};
-        let mut host = SshHost {
-            host: "pico-keychain-test.invalid".into(),
-            user: "test".into(),
-            ..Default::default()
-        };
-        let sample = "  临时 test  ";
-        host.credential = save_password(&host, sample).unwrap();
-        let key = reference(&host, &host.credential).unwrap();
-        let explicit = keychain::read(&key, Access::Login).map(Password);
-        let silent = keychain::read(&key, Access::Discovery).map(Password);
-        clear_password(&host).unwrap();
-        assert!(explicit.unwrap().0 == sample.as_bytes());
-        assert!(silent.unwrap().0 == sample.as_bytes());
-        assert!(keychain::read(&key, Access::Discovery).is_err());
     }
 }

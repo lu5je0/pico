@@ -30,6 +30,10 @@ x11rb = "0.13.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 raw-window-handle = "0.6.2"
+ring = "0.17.14"
+
+[dev-dependencies]
+ring = "0.17.14"
 
 [build-dependencies]
 cc = "1"

@@ -1,13 +1,20 @@
 //! Generic passwords in the user's default local keychain. Keep all Security
 //! and CoreFoundation objects within synchronous calls on the current thread.
-use super::super::check_password;
-use anyhow::{Result, ensure};
+use super::super::{
+    Password, check_password,
+    vault::{Access, Keychain},
+};
+use anyhow::{Context, Result, ensure};
+use ring::rand::{SecureRandom, SystemRandom};
 use std::{ffi::c_void, ptr, slice};
 
 type Object = *const c_void;
 const UTF8: u32 = 0x0800_0100;
 const NOT_FOUND: i32 = -25300;
-const SERVICE: &str = "pico SSH password";
+const LEGACY: &str = "pico SSH password";
+const MASTER: &str = "pico SSH vault";
+const ACCOUNT: &str = "master-v1";
+const DUPLICATE: i32 = -25299;
 
 // The callback tables are exported structs. Only their addresses cross the
 // bridge, so their fields and layout need not be replicated here.
@@ -86,11 +93,11 @@ impl Drop for Owned {
     }
 }
 
-fn query(record: &str) -> Result<Owned> {
-    let service = Owned::string(SERVICE)?;
+fn query(service: &str, record: &str) -> Result<Owned> {
+    let service = Owned::string(service)?;
     let account = Owned::string(record)?;
     // Standard CF callbacks retain each inserted string/data object. The
-    // account is a profile-bound opaque reference, never a hostname or user.
+    // account is an opaque identifier, never a hostname or user.
     unsafe {
         let dict = Owned::take(CFDictionaryCreateMutable(
             ptr::null(),
@@ -105,10 +112,8 @@ fn query(record: &str) -> Result<Owned> {
     }
 }
 
-pub(super) fn store(record: &str, input: &[u8]) -> Result<()> {
-    check_password(input)?;
-    let dict = query(record)?;
-    // Each save gets a fresh random reference. Never overwrite a duplicate.
+fn add(service: &str, record: &str, input: &[u8]) -> Result<()> {
+    let dict = query(service, record)?;
     let status = unsafe {
         let data = Owned::take(CFDataCreate(
             ptr::null(),
@@ -118,17 +123,16 @@ pub(super) fn store(record: &str, input: &[u8]) -> Result<()> {
         CFDictionarySetValue(dict.0.cast_mut(), kSecValueData, data.0);
         SecItemAdd(dict.0, ptr::null_mut())
     };
-    ensure!(status == 0, "无法保存到系统钥匙串（{status}）");
+    // Another process may have created the same key. Always read the winner.
+    ensure!(
+        status == 0 || status == DUPLICATE,
+        "无法保存到系统钥匙串（{status}）"
+    );
     Ok(())
 }
 
-pub(super) enum Access {
-    Login,
-    Discovery,
-}
-
-pub(super) fn read(record: &str, access: Access) -> Result<Vec<u8>> {
-    let dict = query(record)?;
+fn read(service: &str, record: &str, access: Access) -> Result<Option<Password>> {
+    let dict = query(service, record)?;
     let mut result = ptr::null();
     // Apply the UI policy only to this query. A global interaction switch
     // would race an explicit save or login elsewhere in the same process.
@@ -142,6 +146,9 @@ pub(super) fn read(record: &str, access: Access) -> Result<Vec<u8>> {
             );
         }
         let status = SecItemCopyMatching(dict.0, &mut result);
+        if status == NOT_FOUND {
+            return Ok(None);
+        }
         ensure!(status == 0, "系统钥匙串中的密码不可用（{status}）");
         let data = Owned::take(result)?;
         ensure!(
@@ -156,18 +163,71 @@ pub(super) fn read(record: &str, access: Access) -> Result<Vec<u8>> {
         );
         // The immutable CFData is held through the copy. The caller moves
         // this allocation directly into Password for erasure on drop.
-        let password = slice::from_raw_parts(bytes, len as usize);
-        check_password(password)?;
-        Ok(password.to_vec())
+        Ok(Some(Password(
+            slice::from_raw_parts(bytes, len as usize).to_vec(),
+        )))
     }
 }
 
-pub(super) fn clear(record: &str) -> Result<()> {
-    let dict = query(record)?;
+fn clear(service: &str, record: &str) -> Result<()> {
+    let dict = query(service, record)?;
     let status = unsafe { SecItemDelete(dict.0) };
     ensure!(
         status == 0 || status == NOT_FOUND,
         "无法从系统钥匙串移除密码（{status}）"
     );
     Ok(())
+}
+
+pub(super) struct System;
+
+impl Keychain for System {
+    fn master(&self, access: Access, create: bool) -> Result<Password> {
+        if let Some(key) = read(MASTER, ACCOUNT, access)? {
+            return Ok(key);
+        }
+        ensure!(
+            create && access == Access::Login,
+            "未找到 pico 主密钥，请检查登录钥匙串"
+        );
+        let mut key = Password(vec![0; 32]);
+        SystemRandom::new()
+            .fill(&mut key.0)
+            .map_err(|_| anyhow::anyhow!("无法生成主密钥"))?;
+        add(MASTER, ACCOUNT, &key.0)?;
+        read(MASTER, ACCOUNT, access)?.context("未能回读 pico 主密钥")
+    }
+
+    fn legacy(&self, record: &str) -> Result<Password> {
+        let value = read(LEGACY, record, Access::Login)?.context("未找到保存的 SSH 密码")?;
+        check_password(&value.0)?;
+        Ok(value)
+    }
+
+    fn remove_legacy(&self, record: &str) -> Result<()> {
+        clear(LEGACY, record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "creates and removes a unique test entry in the local macOS Keychain"]
+    fn macos_keychain_round_trip() {
+        let id = crate::transport::session_id();
+        let sample = [0xff, 0, 10, 13].repeat(8);
+        add("pico SSH vault test", &id, &sample).unwrap();
+        let explicit = read("pico SSH vault test", &id, Access::Login);
+        let silent = read("pico SSH vault test", &id, Access::Discovery);
+        clear("pico SSH vault test", &id).unwrap();
+        assert!(explicit.unwrap().unwrap().0 == sample);
+        assert!(silent.unwrap().unwrap().0 == sample);
+        assert!(
+            read("pico SSH vault test", &id, Access::Discovery)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
