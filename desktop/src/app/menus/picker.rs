@@ -4,6 +4,9 @@ use super::*;
 use crate::app::icons::icon;
 use std::ops::Range;
 
+const ROW_HEIGHT: f32 = 48.;
+const VISIBLE_ROWS: f32 = 6.;
+
 struct Entry {
     name: String,
     detail: String,
@@ -24,6 +27,81 @@ pub(in crate::app) struct Picker {
     scroll: ScrollHandle,
     entries: Vec<Entry>,
     hits: Vec<Hit>,
+}
+
+// Read the scroll handle after layout so wheel and keyboard scrolling paint
+// the thumb at the same offset as the rows, including on the first frame.
+fn thumb(scroll: &ScrollHandle) -> Option<Bounds<Pixels>> {
+    let view = scroll.bounds();
+    let max = scroll.max_offset().height;
+    if max <= px(0.) {
+        return None;
+    }
+    let height = view.size.height;
+    let length = (height * (height / (height + max)))
+        .max(px(24.))
+        .min(height);
+    let top = view.top() + (height - length) * (-scroll.offset().y / max);
+    Some(Bounds::new(
+        point(view.right() + px(2.), top),
+        size(px(4.), length),
+    ))
+}
+
+impl Picker {
+    pub(in crate::app) fn drag_scroll(&self, y: Pixels, grab: Pixels) {
+        let Some(bar) = thumb(&self.scroll) else {
+            return;
+        };
+        let view = self.scroll.bounds();
+        let travel = view.size.height - bar.size.height;
+        if travel > px(0.) {
+            let fraction = ((y - view.top() - grab) / travel).clamp(0., 1.);
+            self.scroll
+                .set_offset(point(px(0.), -self.scroll.max_offset().height * fraction));
+        }
+    }
+
+    fn scrollbar(&self, cx: &Context<Desktop>) -> impl IntoElement + use<> {
+        let scroll = self.scroll.clone();
+        div()
+            .absolute()
+            .right_0()
+            .top(px(8.))
+            .bottom(px(8.))
+            .w(px(8.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    let Some(picker) = &s.picker else { return };
+                    let Some(bar) = thumb(&picker.scroll) else {
+                        return;
+                    };
+                    let y = e.position.y;
+                    let grab = if (bar.top()..=bar.bottom()).contains(&y) {
+                        y - bar.top()
+                    } else {
+                        let half = bar.size.height / 2.;
+                        picker.drag_scroll(y, half);
+                        half
+                    };
+                    s.drag = Some(Drag::PickerScroll { grab });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, w, _| {
+                        if let Some(bar) = thumb(&scroll) {
+                            w.paint_quad(fill(bar, rgb(0x858983)).corner_radii(px(2.)));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
 }
 
 // Prefer full words, then compact runs over dispersed matches. Return the
@@ -220,13 +298,14 @@ impl Desktop {
     ) -> impl IntoElement + use<> {
         let picker = self.picker.as_ref().expect("active new tab picker");
         let width = (width - 28.).clamp(80., 608.);
+        let list_height = (height - 86.).clamp(ROW_HEIGHT, VISIBLE_ROWS * ROW_HEIGHT);
         let mut rows = div()
             .id("host-results")
             .w_full()
             .min_h_0()
             .flex()
             .flex_col()
-            .max_h(px((height - 86.).clamp(48., 9. * 48.)))
+            .flex_1()
             .overflow_y_scroll()
             .track_scroll(&picker.scroll);
         if picker.hits.is_empty() {
@@ -259,7 +338,7 @@ impl Desktop {
                     .relative()
                     .flex()
                     .w_full()
-                    .h(px(48.))
+                    .h(px(ROW_HEIGHT))
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(12.))
@@ -369,16 +448,25 @@ impl Desktop {
                         )
                     }),
             )
-            .when(!self.message.is_empty(), |d| {
-                d.child(
-                    div()
-                        .px(px(16.))
-                        .pt(px(8.))
-                        .text_color(rgb(0xf2b483))
-                        .child(self.message.clone()),
-                )
-            })
-            .child(div().p(px(8.)).min_h_0().child(rows))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .h(px(list_height + 16.))
+                    .p(px(8.))
+                    .when(!self.message.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px(px(8.))
+                                .pb(px(8.))
+                                .text_color(rgb(0xf2b483))
+                                .child(self.message.clone()),
+                        )
+                    })
+                    .child(rows)
+                    .child(picker.scrollbar(cx)),
+            )
     }
 }
 

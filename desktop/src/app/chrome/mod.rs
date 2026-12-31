@@ -17,6 +17,9 @@ const KEY_OFFSET: f32 = 18.;
 pub const SHADOW_MARGIN: f32 = KEY_OFFSET + 3. * KEY_SIGMA;
 pub enum Drag {
     Right(sidebar::RightDrag),
+    PickerScroll {
+        grab: Pixels,
+    },
     Tab {
         key: usize,
         origin: f32,
@@ -175,6 +178,12 @@ impl Desktop {
         }
         cx.stop_propagation();
         match &mut self.drag {
+            Some(Drag::PickerScroll { grab }) => {
+                if let Some(picker) = &self.picker {
+                    picker.drag_scroll(e.position.y, *grab);
+                    cx.notify();
+                }
+            }
             Some(Drag::Right(gesture)) => {
                 gesture.update(e.position);
                 cx.notify();
