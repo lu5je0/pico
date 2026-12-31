@@ -51,14 +51,7 @@ if [ -n "$ZSH_VERSION" ]; then
         builtin printf '\033]2;%s\007' "${(V)HOST}" >/dev/tty
     }
     _pico_ssh_command() {
-        local -a words
-        words=( ${(z)1} )
-        while [[ $words[1] == (command|exec|env|[a-zA-Z_]*=*) ]]; do shift words; done
-        if [[ ${words[1]:t} == codex ]]; then
-          builtin printf '\033]7501;state=idle:app=codex\007' >/dev/tty
-        else
-          builtin printf '\033]7501;state=clear\007' >/dev/tty
-        fi
+        builtin printf '\033]7501;state=clear\007' >/dev/tty
         builtin printf '\033]2;%s\007' "${(V)1}" >/dev/tty
     }
     typeset -ga chpwd_functions precmd_functions preexec_functions

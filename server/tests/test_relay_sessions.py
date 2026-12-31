@@ -1143,10 +1143,10 @@ os.read(0, 1)
             term.detach()
 
     @unittest.skipUnless(shutil.which("zsh"), "Zsh required for saved-host integration")
-    def test_zsh_reports_paste_binding_on_attach_and_resume(self):
-        # Ctrl+V is scoped to the foreground app. A title alone does not bind it.
+    def test_zsh_reports_only_its_own_state_on_attach_and_resume(self):
+        # A command named codex must report its own state, just like any other program.
         self.env['SHELL']=shutil.which('zsh')
-        (self.base/'.zshrc').write_text("PROMPT='READY> '\n")
+        (self.base/'.zshrc').write_text("PROMPT='READY> '\ncodex() { cat; }\n")
         self.start()
         status=b'\x1b]7501;state=idle:app=zsh'
         first=Terminal(self.env)
@@ -1157,7 +1157,7 @@ os.read(0, 1)
         resumed=Terminal(self.env,op='resume')
         try:
             resumed.until(status)
-            resumed.send(b'cat')
+            resumed.send(b'codex')
             resumed.until(b'\x1b]7501;state=clear')
         finally:
             resumed.detach()
