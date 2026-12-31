@@ -31,3 +31,7 @@ python3 -B tools/check-artifacts.py
 - [Architecture and maintenance](docs/architecture.md) covers module boundaries, shared assets, compatibility, and tests.
 - [Release guide](docs/releasing.md) covers Android signing, static updates, independent model releases, and regression testing.
 - [Server](server/) contains the persistence service, protocol documentation, binaries for both architectures, and tests.
+
+## License
+
+pico’s original code is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). Third-party code, fonts, dictionaries, and other assets retain their respective licenses and copyright notices.

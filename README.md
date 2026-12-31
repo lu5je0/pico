@@ -31,3 +31,7 @@ python3 -B tools/check-artifacts.py
 - [架构与维护指南](docs/architecture.md) 说明代码归属、共享资源、兼容性和测试入口。
 - [发布指南](docs/releasing.md) 说明 Android 签名、静态更新、独立模型发布和回归范围。
 - [服务端](server/) 包含持久化服务的源码、协议说明、两种架构的发布程序和测试。
+
+## 许可证
+
+pico 的原创代码采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限第 3 版，`GPL-3.0-only`）。第三方代码、字体和词库等资源保留各自的许可证和版权声明。

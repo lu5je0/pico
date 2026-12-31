@@ -184,6 +184,7 @@ stdenv.mkDerivation (
       if linux then
         ''
           install -Dm755 target/release/pico "$out/bin/pico"
+          install -Dm644 ${../LICENSE} "$out/share/licenses/pico/LICENSE"
           install -Dm644 desktop/packaging/io.pico.desktop.desktop "$out/share/applications/io.pico.desktop.desktop"
           install -Dm644 branding/pico.svg "$out/share/icons/hicolor/scalable/apps/io.pico.desktop.svg"
           install -Dm644 branding/pico-256.png "$out/share/icons/hicolor/256x256/apps/io.pico.desktop.png"
@@ -201,6 +202,7 @@ stdenv.mkDerivation (
           app="$out/Applications/pico.app/Contents"
           mkdir -p "$app/MacOS" "$app/Resources" "$out/bin"
           install -m755 target/release/pico "$app/MacOS/pico"
+          install -Dm644 ${../LICENSE} "$app/Resources/Licenses/LICENSE"
           substitute desktop/packaging/Info.plist "$app/Info.plist" \
             --replace-fail '@VERSION@' '${version}' --replace-fail '@MINIMUM@' "$MACOSX_DEPLOYMENT_TARGET"
           python3 - <<'PY' > "$app/Resources/pico-cat.icns"
@@ -227,6 +229,7 @@ stdenv.mkDerivation (
           /usr/bin/codesign --verify --deep --strict "$out/Applications/pico.app"
         '';
     meta = {
+      license = lib.licenses.gpl3Only;
       mainProgram = "pico";
       platforms = [
         "x86_64-linux"
