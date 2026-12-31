@@ -1,5 +1,5 @@
 //! Reconcile physical size and remote viewport before painting each frame.
-use super::geometry::{centered_origin, cursor_stroke, preview_scale};
+use super::geometry::{cursor_stroke, preview_scale};
 use super::*;
 use std::sync::Weak;
 
@@ -237,6 +237,19 @@ fn covers_terminal(img: &vt::Placement, width: u32, height: u32) -> bool {
         && img.height >= height
 }
 
+fn paint_margins(w: &mut Window, outer: Bounds<Pixels>, inner: Bounds<Pixels>, color: u32) {
+    if color == PAPER || outer.is_empty() {
+        return;
+    }
+    let edges = |r: Bounds<Pixels>| [r.left(), r.top(), r.right(), r.bottom()];
+    for [l, t, r, b] in pico_raster::background::margins(edges(outer), edges(inner)) {
+        w.paint_quad(fill(
+            Bounds::from_corners(point(l, t), point(r, b)),
+            rgb(color),
+        ));
+    }
+}
+
 impl Pane {
     pub fn invalidate_grid(&mut self, cx: &mut Context<Self>) {
         self.frame = None;
@@ -246,7 +259,7 @@ impl Pane {
     pub(super) fn invalidate_copy_glyphs(&mut self) {
         self.glyphs.rows.clear();
     }
-    fn paint(&mut self, area: Bounds<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
+    fn paint(&mut self, area: Bounds<Pixels>, w: &mut Window, cx: &mut Context<Self>) -> u32 {
         self.owner_window = Some(w.window_handle());
         self.repaint.begin_paint();
         let zoom = w.scale_factor().max(1.);
@@ -270,7 +283,7 @@ impl Pane {
                     self.resize_retry = true;
                     w.request_animation_frame();
                 }
-                return;
+                return PAPER;
             }
             self.resize_retry = false;
             self.grid = dims;
@@ -306,7 +319,7 @@ impl Pane {
                     });
                 })
                 .detach();
-                return;
+                return PAPER;
             }
             self.start(cx);
         }
@@ -321,20 +334,26 @@ impl Pane {
         };
         let (cw, ch, fs) = (cw * fit, ch * fit, fs * fit);
         let (view_cols, view_rows) = self.canvas_size();
+        // A persistent session can report a viewport even when we own it.
+        let follows_grid = !self.previewing() && fit == 1.;
         let (used_w, used_h) = (cw * view_cols as f32, ch * view_rows as f32);
         let area = Bounds::new(
             point(
-                px(centered_origin(
+                px(pico_raster::grid::origin(
                     area.left().into(),
                     area.size.width.into(),
                     used_w,
                     zoom,
+                    [self.insets.left, self.insets.right],
+                    (follows_grid && view_cols == cols && cols < 512).then_some(cw),
                 )),
-                px(centered_origin(
+                px(pico_raster::grid::origin(
                     area.top().into(),
                     area.size.height.into(),
                     used_h,
                     zoom,
+                    [self.insets.top, self.insets.bottom],
+                    (follows_grid && view_rows == rows && rows < 512).then_some(ch),
                 )),
             ),
             size(px(used_w), px(used_h)),
@@ -349,6 +368,11 @@ impl Pane {
             mode.frame(view_cols, view_rows)
         } else {
             self.frame.get_or_insert_with(|| self.vt.frame())
+        };
+        let margin_color = if self.adaptive_background {
+            frame.margin_color
+        } else {
+            PAPER
         };
         let cursor = frame.cursor_span(focused, !self.preedit.is_empty());
         self.textures
@@ -629,6 +653,7 @@ impl Pane {
             w.paint_quad(fill(r, rgb(0xebdcb2)));
             let _ = line.paint(r.origin + point(px(2.), px(0.)), px(ch), w, cx);
         }
+        margin_color
     }
 }
 impl Render for Pane {
@@ -644,7 +669,10 @@ impl Render for Pane {
             .overflow_hidden()
             .track_focus(&focus)
             .when(!self.drawn_mouse_mode, |el| el.cursor_text())
-            .p(px(self.padding))
+            .pt(px(self.insets.top.inset))
+            .pr(px(self.insets.right.inset))
+            .pb(px(self.insets.bottom.inset))
+            .pl(px(self.insets.left.inset))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::down))
@@ -671,15 +699,19 @@ impl Render for Pane {
                                 cx,
                             );
                         }
-                        w.with_content_mask(Some(ContentMask { bounds }), |w| {
-                            w.paint_dynamic_canvas(&pixels, cx, move |w, cx| {
-                                entity.update(cx, |p, cx| {
-                                    p.paint(bounds, w, cx);
-                                    p.link_hover = p.link_at(w.mouse_position()).is_some();
-                                    if p.link_hover {
-                                        w.set_cursor_style(CursorStyle::PointingHand, &hitbox);
-                                    }
-                                })
+                        w.paint_dynamic_canvas(&pixels, cx, move |w, cx| {
+                            entity.update(cx, |p, cx| {
+                                let color = w
+                                    .with_content_mask(Some(ContentMask { bounds }), |w| {
+                                        p.paint(bounds, w, cx)
+                                    });
+                                // Keep default cells and transparent images on PAPER.
+                                let outer = w.content_mask().bounds;
+                                paint_margins(w, outer, bounds.intersect(&p.bounds), color);
+                                p.link_hover = p.link_at(w.mouse_position()).is_some();
+                                if p.link_hover {
+                                    w.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+                                }
                             })
                         });
                     },

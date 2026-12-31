@@ -22,6 +22,7 @@ pub struct Preferences {
     pub vsync: bool,
     pub local_persistence: bool,
     pub padding: f32,
+    pub adaptive_background: bool,
     pub border: bool,
 }
 impl Default for Preferences {
@@ -36,11 +37,26 @@ impl Default for Preferences {
                 && env::var_os("PICO_METAL_VSYNC").as_deref() == Some(std::ffi::OsStr::new("1")),
             local_persistence: true,
             padding: 0.,
+            adaptive_background: true,
             border: true,
         }
     }
 }
 impl Preferences {
+    pub fn pane_insets(&self, dividers: gpui::Edges<bool>) -> gpui::Edges<pico_raster::grid::Edge> {
+        let edge = |safe, divider| pico_raster::grid::Edge::new(self.padding, safe, divider);
+        gpui::Edges {
+            top: edge(self.safe_area.top, dividers.top),
+            right: edge(self.safe_area.right, dividers.right),
+            bottom: edge(self.safe_area.bottom, dividers.bottom),
+            left: edge(self.safe_area.left, dividers.left),
+        }
+    }
+
+    pub fn window_insets(&self) -> gpui::Edges<f32> {
+        self.pane_insets(Default::default()).map(|e| e.inset)
+    }
+
     pub fn check(&self) -> Result<()> {
         ensure!(
             (6.0..=40.0).contains(&self.font_size) && (0.0..=32.0).contains(&self.padding),
@@ -319,6 +335,11 @@ impl Rules {
         for (key, before, after) in [
             ("vsync", old.vsync, new.vsync),
             ("step_resize", old.step_resize, new.step_resize),
+            (
+                "adaptive_background",
+                old.adaptive_background,
+                new.adaptive_background,
+            ),
             (
                 "local_persistence",
                 old.local_persistence,
@@ -641,12 +662,43 @@ H = "^" # first non-blank
         Ok(())
     }
     #[test]
+    fn safe_area_is_a_minimum_only_along_dividers() {
+        let prefs = Preferences {
+            padding: 7.,
+            safe_area: Insets {
+                top: 13.,
+                right: 4.,
+                bottom: 21.,
+                left: 24.,
+            },
+            ..Default::default()
+        };
+        let outside = prefs.window_insets();
+        assert_eq!(
+            (outside.top, outside.right, outside.bottom, outside.left),
+            (20., 11., 28., 31.)
+        );
+        let pane = prefs
+            .pane_insets(gpui::Edges {
+                right: true,
+                bottom: true,
+                ..Default::default()
+            })
+            .map(|e| e.inset);
+        assert_eq!(
+            (pane.top, pane.right, pane.bottom, pane.left),
+            (20., 7., 21., 31.)
+        );
+    }
+
+    #[test]
     fn defaults_and_first_save() -> Result<()> {
         let d = tempfile::tempdir()?;
         let cfg = Rules::load(d.path())?;
         let mut p = cfg.resolve(None);
         assert_eq!(p.font_size, DEFAULT_PT);
-        assert!(p.step_resize && p.local_persistence);
+        assert!(p.step_resize && p.local_persistence && p.adaptive_background);
+        p.adaptive_background = false;
         p.padding = 3.;
         cfg.save(d.path(), None, &p)?;
         assert_eq!(Rules::load(d.path())?.resolve(None), p);

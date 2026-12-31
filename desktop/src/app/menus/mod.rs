@@ -90,6 +90,7 @@ enum Op {
     Font(f32),
     TabFont(f32),
     Padding(f32),
+    AdaptiveBackground,
     Inset(Side, f32),
     ResetInsets,
     VerticalTabs,

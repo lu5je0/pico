@@ -299,7 +299,7 @@ impl Desktop {
         match &self.overlay {
             Layer::Settings => {
                 rows.push(Item::new(
-                    "history",
+                    "recover",
                     "恢复会话",
                     if self.session_dot(cx).is_some() {
                         "有会话"
@@ -481,6 +481,12 @@ impl Desktop {
                 ));
                 rows.push(Item::new("down", "减少终端边距", "−1 px", Padding(-1.)));
                 rows.push(Item::new(
+                    "settings",
+                    "边距跟随终端背景",
+                    mark(self.settings.adaptive_background),
+                    AdaptiveBackground,
+                ));
+                rows.push(Item::new(
                     "right",
                     "安全区",
                     "四边留白",
@@ -649,7 +655,7 @@ impl Desktop {
                 }
                 rows.push(Item::new("shell", "左右分屏", "Ctrl B   %", Split(true)));
                 rows.push(Item::new("shell", "上下分屏", "Ctrl B   \"", Split(false)));
-                rows.push(Item::new("history", "恢复会话", "", Go(Layer::Sessions)));
+                rows.push(Item::new("recover", "恢复会话", "", Go(Layer::Sessions)));
             }
             Layer::Tabs | Layer::Move => {
                 for (n, t) in self.tabs.iter().enumerate() {

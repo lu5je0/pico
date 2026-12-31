@@ -368,9 +368,6 @@ impl Render for Desktop {
         let sz = viewport;
         let width = (f32::from(sz.width) - 2. * (inset + stroke)).max(100.);
         let height = (f32::from(sz.height) - 2. * (inset + stroke) - BAR_HEIGHT).max(1.);
-        let safe = self.settings.safe_area;
-        let safe_width = (width - safe.left - safe.right).max(1.);
-        let safe_height = (height - safe.top - safe.bottom).max(1.);
         w.set_client_inset(px(inset));
         if self.tabs.is_empty() {
             return div().id("desktop");
@@ -393,7 +390,7 @@ impl Render for Desktop {
             self.sidebar.reset_selection();
         }
         let (side, side_width) = if self.settings.tabs.vertical_tabs {
-            let (side, width) = self.vertical_sidebar(safe_width, height, inset + stroke, w, cx);
+            let (side, width) = self.vertical_sidebar(width, height, inset + stroke, w, cx);
             (Some(side), width)
         } else {
             (None, 0.)
@@ -404,8 +401,9 @@ impl Render for Desktop {
         let deck = self.paint_tree(
             &self.tabs[self.tab].root,
             vec![],
-            (safe_width - side_width).max(1.),
-            safe_height,
+            (width - side_width).max(1.),
+            height,
+            Edges::default(),
             cx,
         );
         let surface_size = size(sz.width - px(2. * inset), sz.height - px(2. * inset));
@@ -435,10 +433,6 @@ impl Render for Desktop {
                             .min_h_0()
                             .min_w_0()
                             .flex_1()
-                            .pt(px(safe.top))
-                            .pr(px(safe.right))
-                            .pb(px(safe.bottom))
-                            .pl(px(safe.left))
                             .overflow_hidden()
                             .child(deck),
                     ),

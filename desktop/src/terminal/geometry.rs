@@ -1,6 +1,4 @@
 //! Project terminal cells onto the local or shared viewport.
-/// Split unused space between the two edges instead of accumulating it at
-/// the right/bottom. Quantize only the origin, in physical display pixels.
 pub(crate) fn cell_metrics(pt: f32, scale: f32) -> (f32, f32, f32) {
     cell_for(pt, scale, cfg!(target_os = "macos"))
 }
@@ -35,12 +33,6 @@ pub(super) fn whole_cells(available: f32, cell: f32, scale: f32, minimum: u16) -
     (extent / pitch).clamp(minimum as u32, 512) as u16
 }
 
-pub(super) fn centered_origin(start: f32, available: f32, used: f32, scale: f32) -> f32 {
-    let unused = (available - used).max(0.);
-    // Kitty puts the odd spare pixel on the trailing side.
-    ((start * scale).round() + ((unused * scale).round() / 2.).floor()) / scale
-}
-
 // Center the advance, not the ink. This keeps punctuation and combining
 // marks in their designed positions. Never shift a wider glyph left of its cell.
 pub(super) fn wide_inset(cell: f32, advance: f32, scale: f32) -> f32 {
@@ -60,6 +52,10 @@ pub(super) fn preview_scale(
 }
 #[cfg(test)]
 mod viewport_tests {
+    fn centered_origin(start: f32, available: f32, used: f32, scale: f32) -> f32 {
+        pico_raster::grid::origin(start, available, used, scale, Default::default(), None)
+    }
+
     #[test]
     fn fractional_pixel_edges_keep_the_final_row() {
         let scale = 5. / 3.;
@@ -96,7 +92,7 @@ mod viewport_tests {
         ] {
             assert_eq!(super::cell_for(pt, 2., true), (pt, width / 2., height / 2.));
         }
-        assert_eq!(super::centered_origin(28., 816., 799.5, 2.), 36.);
+        assert_eq!(centered_origin(28., 816., 799.5, 2.), 36.);
     }
     #[test]
     fn wide_text_is_centered_to_the_nearest_device_pixel() {
@@ -117,12 +113,12 @@ mod viewport_tests {
         let scale = 5. / 3.;
         // 84 complete 17px columns, five spare pixels at either edge.
         for start in [102., 1542.] {
-            let x = super::centered_origin(start / scale, 1438. / scale, 1428. / scale, scale);
+            let x = centered_origin(start / scale, 1438. / scale, 1428. / scale, scale);
             assert_eq!((x * scale).round(), start + 5.);
         }
-        assert_eq!(super::centered_origin(3., 100., 100., 1.), 3.);
-        assert_eq!(super::centered_origin(7., 55., 44., 1.), 12.);
-        assert_eq!(super::centered_origin(7., 5., 22., 1.), 7.);
+        assert_eq!(centered_origin(3., 100., 100., 1.), 3.);
+        assert_eq!(centered_origin(7., 55., 44., 1.), 12.);
+        assert_eq!(centered_origin(7., 5., 22., 1.), 7.);
     }
     #[test]
     fn pointer_coordinates_cover_physical_sgr_and_cell_modes() {

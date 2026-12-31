@@ -634,7 +634,7 @@ impl Desktop {
                 s.motion.plus_hover = *over;
                 cx.notify()
             }));
-        let history = div()
+        let recover = div()
             .id("recover")
             .relative()
             .w(px(PLUS_WIDTH))
@@ -646,7 +646,7 @@ impl Desktop {
             .rounded(px(5.))
             .cursor_pointer()
             .hover(|d| d.bg(rgba(0xffffff15)))
-            .child(icon("history", if MAC { 16. } else { 18. }, 0xc2c4c9))
+            .child(icon("recover", if MAC { 16. } else { 18. }, 0xacadac))
             .when_some(recovery, |d, color| {
                 d.child(
                     div()
@@ -662,7 +662,7 @@ impl Desktop {
                 s.refresh_sessions(cx);
                 s.popup(Layer::Sessions, w, cx)
             }));
-        self.finish_bar(bar.child(rail.child(add)).child(history), cx)
+        self.finish_bar(bar.child(rail.child(add)).child(recover), cx)
     }
 
     fn add_button(cx: &mut Context<Self>, color: u32) -> Stateful<Div> {

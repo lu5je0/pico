@@ -346,16 +346,20 @@ impl Desktop {
             self.local(v.read(cx).cwd(), Some(axis), w, cx)
         }
     }
+    pub(super) fn apply_pane_appearance(&self, view: &View, cx: &mut Context<Self>) {
+        view.update(cx, |p, cx| {
+            p.pt = self.pt;
+            p.adaptive_background = self.settings.adaptive_background;
+            p.fallback_font.clone_from(&self.settings.fallback_font);
+            cx.notify()
+        })
+    }
+
     pub(super) fn zoom(&mut self, new: f32, cx: &mut Context<Self>) {
         self.pt = new.clamp(6., 40.);
         for tab in &self.tabs {
             for view in tab.root.leaves() {
-                view.update(cx, |p, cx| {
-                    p.pt = self.pt;
-                    p.padding = self.settings.padding;
-                    p.fallback_font.clone_from(&self.settings.fallback_font);
-                    cx.notify()
-                })
+                self.apply_pane_appearance(&view, cx);
             }
         }
         cx.notify()

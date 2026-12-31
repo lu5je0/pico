@@ -70,6 +70,7 @@ pub struct Frame {
     /// Exactly rows * cols cells, in row-major order.
     pub cells: Arc<[Cell]>,
     pub background_rows: [u64; 16],
+    pub margin_color: u32,
     /// Glyph-leading viewport coordinates and shape (block = 0, beam = 1, underline = 2).
     pub cursor: Option<(u16, u16, u8)>,
     pub pending_wrap: bool,
@@ -313,7 +314,9 @@ pub struct Terminal {
     pending_paint: [u64; 16],
     from_below: [u64; 16],
     cells: Arc<[Cell]>,
+    cell_cols: u16,
     background_rows: [u64; 16],
+    margin_color: u32,
     images: Arc<[Placement]>,
     image_generation: Option<u64>,
     image_cache: ImageCache,
@@ -359,7 +362,9 @@ impl Terminal {
             pending_paint: [u64::MAX; 16],
             from_below: [0; 16],
             cells: Arc::default(),
+            cell_cols: 0,
             background_rows: [0; 16],
+            margin_color: super::PAPER,
             images: Arc::default(),
             image_generation: None,
             image_cache: ImageCache::new(),
@@ -608,7 +613,10 @@ impl Terminal {
     // SAFETY: raw must be the current grid returned by paw_vt_frame, with
     // its overflow storage still live for the duration of this call.
     unsafe fn update_cells(&mut self, raw: &[RenderCell], info: &FrameInfo) {
-        if self.cells.len() != raw.len() {
+        // A resize can preserve the cell count but change the sample positions.
+        let mut background_changed = self.cell_cols != info.cols || self.cells.len() != raw.len();
+        if background_changed {
+            self.cell_cols = info.cols;
             self.cells = vec![Cell::default(); raw.len()].into();
             self.background_rows.fill(0);
         } else if info.dirty.iter().all(|bits| *bits == 0) {
@@ -637,6 +645,7 @@ impl Terminal {
             {
                 let (above, rest) = cells.split_at_mut(start + cols);
                 above[start..].swap_with_slice(&mut rest[..cols]);
+                background_changed = true;
                 if self.background_rows[below / 64] & bit != 0 {
                     self.background_rows[y / 64] |= row_bit;
                 }
@@ -650,6 +659,7 @@ impl Terminal {
             let mut background = false;
             for (dst, src) in cells[start..start + cols].iter_mut().zip(row) {
                 background |= src.bg != super::PAPER;
+                background_changed |= dst.bg != src.bg;
                 dst.fg = src.fg;
                 dst.bg = src.bg;
                 dst.flags = src.flags;
@@ -678,6 +688,15 @@ impl Terminal {
                 self.background_rows[y / 64] |= row_bit;
             }
         }
+        if background_changed {
+            self.margin_color = if self.background_rows == [0; 16] {
+                super::PAPER
+            } else {
+                pico_raster::background::dominant(info.cols, info.rows, |x, y| {
+                    cells[y * cols + x].bg
+                })
+            };
+        }
     }
 
     // Mouse hit testing and the IME can request snapshots between paints.
@@ -703,6 +722,7 @@ impl Terminal {
                 rows: info.rows,
                 cells: vec![Cell::default(); count].into(),
                 background_rows: [0; 16],
+                margin_color: super::PAPER,
                 cursor: None,
                 pending_wrap: false,
                 extras: Arc::default(),
@@ -720,6 +740,7 @@ impl Terminal {
             rows: info.rows,
             cells: self.cells.clone(),
             background_rows: self.background_rows,
+            margin_color: self.margin_color,
             cursor: (info.x < info.cols && info.y < info.rows)
                 .then_some((info.x, info.y, info.shape)),
             pending_wrap: info.pending_wrap,
@@ -834,6 +855,25 @@ mod tests {
             vt.write(clear);
             assert_eq!(vt.write(b"\x1b[>100 q"), b"\x1b[>100 q", "{clear:?}");
         }
+    }
+
+    #[test]
+    fn margin_color_tracks_the_editor_across_theme_changes_and_exit() {
+        let mut vt = Terminal::new(80, 24);
+        let shell = vt.frame();
+        assert_eq!(shell.margin_color, super::super::PAPER);
+        vt.write(b"\x1b[?1049h\x1b[48;2;44;46;52m\x1b[2J");
+        vt.write(b"\x1b[23;1H\x1b[48;2;33;36;41m\x1b[2KNOR\x1b[24;1H\x1b[0m\x1b[2K");
+        let editor = vt.frame();
+        assert_eq!(editor.margin_color, 0x2c2e34);
+        assert_eq!(editor.cells[22 * 80].bg, 0x212429);
+        assert_eq!(editor.cells[23 * 80].bg, shell.margin_color);
+        vt.write(b"\x1b[1;1H\x1b[?25l");
+        assert_eq!(vt.frame().margin_color, editor.margin_color);
+        vt.write(b"\x1b[48;2;250;246;235m\x1b[2J");
+        assert_eq!(vt.frame().margin_color, 0xfaf6eb);
+        vt.write(b"\x1b[0m\x1b[?1049l");
+        assert_eq!(vt.frame().margin_color, shell.margin_color);
     }
 
     #[test]

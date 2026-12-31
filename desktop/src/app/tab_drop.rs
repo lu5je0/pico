@@ -150,12 +150,7 @@ impl Desktop {
     ) {
         for view in tabs.iter().flat_map(|tab| tab.root.leaves()) {
             self.watch(&view, w, cx);
-            view.update(cx, |p, cx| {
-                p.pt = self.pt;
-                p.padding = self.settings.padding;
-                p.fallback_font.clone_from(&self.settings.fallback_font);
-                cx.notify()
-            });
+            self.apply_pane_appearance(&view, cx);
         }
         self.tabs.splice(index..index, tabs);
         self.switch(index + active, w, cx);

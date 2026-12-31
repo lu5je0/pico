@@ -599,9 +599,18 @@ impl CopyMode {
                     }
                 }
             }
+            // Search and visual-mode colors only exist in the decorated copy.
+            let margin_color = pico_raster::background::dominant(cols, rows, |x, y| {
+                if self.left + x < self.width && self.top + y < self.lines() {
+                    self.cells[(self.top + y) * self.width + self.left + x].bg
+                } else {
+                    super::PAPER
+                }
+            });
             self.view = Some(Frame {
                 cols,
                 rows,
+                margin_color,
                 cells: cells.into(),
                 background_rows: [u64::MAX; 16],
                 cursor: Some(((col - self.left) as u16, (row - self.top) as u16, 0)),
@@ -669,6 +678,17 @@ mod tests {
         }
         None
     }
+    #[test]
+    fn visual_selection_does_not_tint_the_margin() {
+        let mut vt = Terminal::new(8, 3);
+        vt.write(b"\x1b[48;2;44;46;52m\x1b[2Jone\r\ntwo\r\nthree");
+        let mut mode = CopyMode::capture(&mut vt);
+        feed(&mut mode, "g g shift+v 2 j");
+        let frame = mode.frame(8, 3);
+        assert!(frame.cells.iter().all(|cell| cell.bg == 0x465a63));
+        assert_eq!(frame.margin_color, 0x2c2e34);
+    }
+
     #[test]
     fn preserves_history_viewport_and_snapshot() {
         let mut vt = Terminal::new(24, 4);

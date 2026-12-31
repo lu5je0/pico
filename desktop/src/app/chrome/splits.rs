@@ -1,6 +1,8 @@
 //! Render the workspace tree and its draggable dividers.
 use super::*;
 
+const SEPARATOR: f32 = if cfg!(target_os = "macos") { 0.5 } else { 1. };
+
 pub(super) fn divider_cursor(vertical: bool) -> CursorStyle {
     if vertical {
         CursorStyle::ResizeLeftRight
@@ -16,17 +18,24 @@ impl Desktop {
         path: Vec<bool>,
         width: f32,
         height: f32,
+        dividers: Edges<bool>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            Node::Leaf(v) => div()
-                .relative()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .child(v.clone())
-                .into_any_element(),
+            Node::Leaf(v) => {
+                let insets = self.settings.pane_insets(dividers);
+                if v.read(cx).insets != insets {
+                    v.update(cx, |pane, _| pane.insets = insets);
+                }
+                div()
+                    .relative()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(v.clone())
+                    .into_any_element()
+            }
             Node::Split {
                 vertical,
                 fraction,
@@ -35,19 +44,27 @@ impl Desktop {
             } => {
                 let axis = *vertical;
                 let frac = *fraction;
-                let span = if axis { width } else { height };
-                let separator = if cfg!(target_os = "macos") { 0.5 } else { 1. };
-                let a = (span - separator) * frac;
-                let b = (span - separator) - a;
+                let span = ((if axis { width } else { height }) - SEPARATOR).max(0.);
+                let a = span * frac;
+                let b = span - a;
                 let mut lp = path.clone();
                 lp.push(false);
                 let mut rp = path.clone();
                 rp.push(true);
+                let (mut first_edges, mut second_edges) = (dividers, dividers);
+                if axis {
+                    first_edges.right = true;
+                    second_edges.left = true;
+                } else {
+                    first_edges.bottom = true;
+                    second_edges.top = true;
+                }
                 let first = self.paint_tree(
                     left,
                     lp,
                     if axis { a } else { width },
                     if axis { height } else { a },
+                    first_edges,
                     cx,
                 );
                 let second = self.paint_tree(
@@ -55,6 +72,7 @@ impl Desktop {
                     rp,
                     if axis { b } else { width },
                     if axis { height } else { b },
+                    second_edges,
                     cx,
                 );
                 let divider = div()
@@ -102,9 +120,9 @@ impl Desktop {
                     )
                     .child(div().flex_shrink_0().bg(rgb(0x504945)).map(|d| {
                         if axis {
-                            d.w(px(separator)).h_full()
+                            d.w(px(SEPARATOR)).h_full()
                         } else {
-                            d.h(px(separator)).w_full()
+                            d.h(px(SEPARATOR)).w_full()
                         }
                     }))
                     .child(div().flex_1().min_w_0().min_h_0().size_full().child(second))

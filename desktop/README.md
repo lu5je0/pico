@@ -276,7 +276,11 @@ Linux 通过会话总线为每个窗口单独导出 `com.canonical.dbusmenu`。X
 
 ## 窗口与本机设置
 
-在「外观 → 安全区」里可以分别调整终端四边的留白。安全区作用于整个终端区，原有的终端边距则单独作用于每个分屏。步进缩放默认开启，调整窗口后按最接近的整行、整列对齐。全屏、平铺和最大化时使用所有可用空间。Wayland 由合成器管理外部窗口尺寸，pico 在阴影区域内调整可见窗口边缘。
+在「外观 → 安全区」里可以分别调整终端四边的留白。窗口外沿的安全区与终端边距相加。分隔线两侧各自以对应方向的安全区为最小间距，已有的终端边距和网格居中留白都算在内。例如，分隔线左侧原有 6 px 留白，右安全区设为 4 px 时保持 6 px，设为 8 px 时只补 2 px。上下分屏和嵌套分屏遵循同一规则。
+
+步进缩放默认开启，调整窗口后按最接近的整行、整列对齐。全屏、平铺和最大化时使用所有可用空间。Wayland 由合成器管理外部窗口尺寸，pico 在阴影区域内调整可见窗口边缘。
+
+「外观 → 边距跟随终端背景」默认开启。每个分屏独立采样可见字符的背景色，将最常见的颜色延伸到网格四周的空隙、终端边距和相邻安全区。光标和 pico 选区不参与取色。关闭后留白使用固定底色。
 
 「外观 → 垂直同步」使用 `vsync` 控制。默认关闭，优先降低按键回显延迟。开启后 Linux 使用 Vulkan FIFO，macOS 启用 Metal 图层同步。关闭时 Linux 优先使用 MAILBOX，实际呈现节奏仍受驱动和桌面合成器影响。macOS 在未配置此选项时也可用环境变量 `PICO_METAL_VSYNC=1` 默认开启。
 
@@ -288,6 +292,7 @@ Linux 通过会话总线为每个窗口单独导出 `com.canonical.dbusmenu`。X
 font_size = 12.5
 tab_font_size = 14
 padding = 0
+adaptive_background = true
 step_resize = true
 safe_area = { top = 0, right = 0, bottom = 0, left = 0 }
 
@@ -302,7 +307,7 @@ font_size = 13
 vsync = true
 ```
 
-- 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
+- 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`adaptive_background`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
 - 同一条规则的条件需全部满足。省略的条件不限，数组内任意值匹配即可。`host` 匹配本机短主机名，忽略大小写，与 SSH 目标无关。`os` 可选 `linux` 或 `macos`。
 - `screen = "main"` 指内置屏，`"external"` 指外接屏，和主屏幕设置无关。macOS 使用系统的内置标记，Linux 将 eDP、LVDS、DSI 接口识别为内置屏。无法获得屏幕信息时仅匹配不限制屏幕的规则。Wayland 跨屏时，在窗口完全离开原屏幕后切换。
 - 每个配置项从上到下取首条匹配且包含该项的规则，未覆盖的项使用全局值。`safe_area` 整体匹配，四边以逻辑像素为单位。将更具体的规则排在前面。

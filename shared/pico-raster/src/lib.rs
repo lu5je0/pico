@@ -1,5 +1,7 @@
 //! Pixel masks for the terminal's four bundled faces. No platform font matching,
 //! GL, UI types or OS-specific font metrics enter this layer.
+pub mod background;
+pub mod grid;
 mod lines;
 use freetype_sys as ft;
 use std::{collections::HashMap, ptr};

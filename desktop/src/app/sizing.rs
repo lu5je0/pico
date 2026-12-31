@@ -40,13 +40,12 @@ pub(super) struct Steps {
 impl Steps {
     pub fn new(pt: f32, settings: &Settings, scale: f32, stroke: f32) -> Self {
         let (_, cw, ch) = cell_metrics(pt, scale);
-        let safe = settings.safe_area;
-        let both = 2. * (settings.padding + stroke);
+        let insets = settings.window_insets();
         Self {
             cell: (cw, ch),
             base: (
-                both + safe.left + safe.right,
-                both + safe.top + safe.bottom + chrome::BAR_HEIGHT,
+                2. * stroke + insets.left + insets.right,
+                2. * stroke + insets.top + insets.bottom + chrome::BAR_HEIGHT,
             ),
             scale,
         }

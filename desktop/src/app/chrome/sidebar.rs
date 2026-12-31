@@ -622,10 +622,11 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> (Stateful<Div>, f32) {
         let (_, cell, _) = terminal::geometry::cell_metrics(self.pt, w.scale_factor());
+        let insets = self.settings.window_insets();
         let resize = Resize::new(
             self.settings.tabs.sidebar_columns,
             cell,
-            available - 2. * self.settings.padding,
+            available - insets.left - insets.right,
         );
         let dragging = if let Some(Drag::Sidebar(d)) = &self.drag {
             Some(d.cols)
@@ -731,7 +732,7 @@ impl Desktop {
                     .pl(px(7.))
                     .cursor_pointer()
                     .hover(|d| d.text_color(rgb(0xffffff)))
-                    .child(icon("history", 17., 0xc2b292).flex_shrink_0())
+                    .child(icon("recover", 17., 0xc2b292).flex_shrink_0())
                     .when(width >= 148., |d| {
                         d.child(div().whitespace_nowrap().child("恢复会话"))
                     })

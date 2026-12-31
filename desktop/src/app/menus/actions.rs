@@ -176,13 +176,15 @@ impl Desktop {
                 self.dismiss(w, cx)
             }
             Save(connect) => self.save_host(connect, w, cx)?,
-            Font(_) | TabFont(_) | Padding(_) | Inset(..) | ResetInsets | VerticalTabs
-            | CustomGroups(_) | SidebarWidth(_) | StepResize | Vsync | LocalPersistence => {
+            Font(_) | TabFont(_) | Padding(_) | AdaptiveBackground | Inset(..) | ResetInsets
+            | VerticalTabs | CustomGroups(_) | SidebarWidth(_) | StepResize | Vsync
+            | LocalPersistence => {
                 let mut s = self.settings.clone();
                 match op {
                     Font(d) => s.font_size = (s.font_size + d).clamp(6., 40.),
                     TabFont(d) => s.tab_font_size = (s.tab_font_size + d).clamp(9., 18.),
                     Padding(d) => s.padding = (s.padding + d).clamp(0., 32.),
+                    AdaptiveBackground => s.adaptive_background = !s.adaptive_background,
                     Inset(side, delta) => {
                         let edge = side.value(&mut s.safe_area);
                         *edge = (*edge + delta).clamp(0., 160.);
