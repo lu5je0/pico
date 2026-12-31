@@ -8,7 +8,7 @@ pico 是一款原生 SSH 客户端。电脑和手机能同时加入一个远端 
 
 | 平台 | 入口 | 说明 |
 | --- | --- | --- |
-| Linux、macOS | 启动 `pico`，左键 **＋** 打开本地终端，右键 **＋** 选择服务器 | [桌面安装与快捷键](desktop/README.md) |
+| Linux、macOS | 启动 `pico`，左键 **＋** 打开本地终端，右键 **＋** 选择服务器 | [桌面安装与快捷键](desktop/README.md) · [Lua 扩展 API](LUA_API.md) |
 | Android | 保存服务器后点选连接。点空格右侧的「中/英」切换万象拼音 | [手机操作](docs/android.md) · [构建与测试](android/README.md) |
 | 持久化服务 | 在客户端明确选择安装。单跳时服务只安装到跳板机 | [服务端部署、升级与 CLI](server/README.md) |
 

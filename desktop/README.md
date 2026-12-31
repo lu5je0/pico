@@ -106,52 +106,7 @@ printf '\033]99;i=build:p=body;测试全部通过\033\\'
 
 ## Lua 扩展
 
-桌面端内置 LuaJIT。把入口放在 `~/.config/pico/init.lua`，模块放在同目录的 `lua/` 下。每个窗口有独立的 Lua 环境。按 `Ctrl+B` 再按 `R` 重载当前窗口的配置和模块。没有入口文件时不启动 Lua。脚本在本机以当前用户身份执行，只加载可信配置。回调在界面线程执行，应避免耗时操作。
-
-下面的例子让 Zsh 用 `Ctrl+V` 粘贴文本或文件路径。其余程序沿用原来的按键设置。
-
-```lua
-local pico = require("pico")
-
-local function tiff_to_png(mime)
-    if jit.os ~= "OSX" or mime ~= "image/tiff" then return end
-    return {
-        mime = "image/png",
-        command = { "/usr/bin/sips", "-s", "format", "png", "{input}", "--out", "{output}" },
-    }
-end
-
-pico.keymap.set("ctrl+v", function(pane)
-    if pico.clipboard.has_files() or pico.clipboard.has_image() then
-        return pane:prepare_files(function(path_text)
-            pane:paste(path_text)
-        end, { image_filter = tiff_to_png })
-    end
-    if pico.clipboard.has_text() then
-        return pane:paste(pico.clipboard.text())
-    end
-    return pico.pass
-end, { app = "zsh" })
-
-pico.on("program_changed", function(pane, program)
-    pico.log(pane:id(), program and program.state or "clear")
-end)
-```
-
-- 每个分屏独立跟踪 OSC 7501。条件 `app` 匹配根记录的程序名，省略则适用于所有程序。同一按键由最后一个匹配的绑定处理。返回 `pico.pass` 继续匹配 `[keys.normal]`。菜单和已经开始的组合键优先。
-- `pane:program()` 返回根记录或 `nil`。记录包含 `app`、`state`、`kind`、`progress`、`title`、`message`。程序自行上报状态，不能用它验证身份。清除子记录不影响根记录。根记录清除、回到 Shell 提示符或终端重置后，应用专属绑定失效。
-- `pane:id()`、`pane:title()`、`pane:is_ssh()`、`pane:hostname()`、`pane:is_persistent()` 和 `pane:paste_events()` 查询当前分屏。手动运行 `ssh` 时，分屏仍属于本地终端。
-- 仅按键回调可使用 `pico.clipboard.text()`、`has_text()`、`has_image()`、`has_files()` 和 `mime_types()` 读取剪贴板。每次回调最多执行一次操作，可选 `pane:prepare_files(complete, options)`、`pane:paste(text)`、`pane:paste_image()`、`pane:send_key(key)` 或 `pane:send_text(text)`。多行粘贴需要程序开启括号粘贴。`pane:paste_image()` 需要程序开启 DEC 5522，收到粘贴事件后自行请求图片数据。
-
-### 图片和文件路径粘贴
-
-`pane:prepare_files(complete)` 在按键时获取剪贴板快照。一次最多处理 64 个文件，完成后向 Lua 回调传入一段经过 Shell 引用的路径文本。回调必须显式调用 `pane:paste(path_text)`。整个过程不发送回车。进度卡可取消，取消、传输失败、前台程序或会话发生变化时不会插入路径。
-
-可选的 `image_filter(mime)` 只处理剪贴板中的图片。返回 `nil` 表示原样粘贴，返回表时需指定输出位图的 `mime` 和 `command` 参数数组。第一项是本机可执行文件的绝对路径，`{input}` 和 `{output}` 分别作为独立参数。Pico 在后台直接启动命令，检查退出状态和输出文件类型，再保存或上传。转换失败时会显示错误并停止粘贴。上面的例子在 Mac 上用系统自带的 `sips` 把 TIFF 转成 PNG，远端不需要安装转换工具。复制的普通文件（包括 Finder 中的 TIFF 文件）不执行图片处理。
-
-本地文件直接使用原路径。剪贴板图片会写入本机私有临时目录。远端使用当前连接上的独立 SFTP v3 通道，在最终主机的 `/tmp/pico-…` 下保存图片或普通文件。上传后的文件保留给前台程序使用，可在用完后自行删除。远端需启用 SFTP，持久化跳板需运行 pico-server 1.3.13 或更高版本。只在 Pico 管理的 SSH 标签、显式交互式 `pico ssh` 及其分屏上复用连接。普通 `ssh` 不会登记连接，终端不会从窗口标题猜测目标或另行登录。
-
-内置远程 Zsh 集成通过 OSC 7501 上报 `zsh` 和 `codex`。本地 Zsh 可在 ZLE 行初始化时报告 `zsh`，在 preexec 钩子里按命令报告 `codex` 或清除状态。上面的绑定使用 `app = "zsh"`，为 Codex 注册相同回调时改为 `app = "codex"`。
+桌面端内置 LuaJIT，默认入口为 `~/.config/pico/init.lua`。接口、参数和回调行为见 [Lua 扩展 API](../LUA_API.md)。
 
 ## 本地终端持久化
 
