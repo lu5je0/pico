@@ -1,28 +1,62 @@
 # pico
 
-pico 是一款原生 SSH 客户端。电脑和手机能同时加入一个远端 Shell，共享输入和画面。输入命令时，远端自动采用当前设备的终端尺寸，另一台设备等比预览。
+**English** · [简体中文](README.zh-CN.md)
 
-[下载 Android、Linux 和 macOS 安装包](https://github.com/lu5je0/pico/releases) · [版本更新与验证](docs/releasing.md)
+pico is a native terminal for Linux, macOS, and Android.
 
-## 开始使用
+On the desktop, pico opens a local shell. Organize projects in tabs, run tests next to your editor, and pick up where you left off with your shells and pane layout intact. On Android, connect to Termux to use the tools installed on your phone.
 
-| 平台 | 入口 | 说明 |
-| --- | --- | --- |
-| Linux、macOS | 启动 `pico`，左键 **＋** 打开本地终端，右键 **＋** 选择服务器 | [桌面安装与快捷键](desktop/README.md) · [Lua 扩展 API](LUA_API.md) |
-| Android | 保存服务器后点选连接。点空格右侧的「中/英」切换万象拼音 | [手机操作](docs/android.md) · [构建与测试](android/README.md) |
-| 持久化服务 | 在客户端明确选择安装。单跳时服务只安装到跳板机 | [服务端部署、升级与 CLI](server/README.md) |
+[Download pico](https://github.com/lu5je0/pico/releases) · [Desktop guide](desktop/README.md) · [Android guide](docs/android.md) · [Lua API](LUA_API.md)
 
-两端分别保存相同的账号、目标和跳板关系。桌面从左上角菜单进入「恢复会话」，手机从顶部进入。可直接加入在线会话，也可继续已断开的会话。桌面端想留着 Shell 稍后继续用时，右键标签选「隐藏并保留会话」。点叉会结束对应的 Shell。
+![Editing a Python script in Neovim, previewing its color palette, and running tests in adjacent pico panes](docs/screenshots/pico.gif)
 
-**剪贴板访问**　前台正在操作的终端支持 OSC 52 读写系统剪贴板中的文本，无需确认。后台标签和共享会话的预览端不能访问。远端程序也能读取你刚复制的密码、验证码等内容，请只在可信的会话中使用。
+## Getting started
 
-**请只使用可信的跳板机。** 创建持久化跳板会话时，配置的跳板机能读取已保存的目标密码。关闭该目标的持久化即可使用普通 SSH 转发。首次连接时请核对主机指纹。
+### Linux and macOS
 
-[手机预览](docs/screenshots/mobile-preview.png) · [输入后接管](docs/screenshots/mobile-active.png) · [图片与文件传输](docs/android.md#android-图片与文件传输)
+Launch `pico` and click **+** to open a new local tab. Run `pico split right` in your local shell to open a pane in the same directory. To recreate the layout above, run `pico split down` in the new pane.
 
-## 开发
+| Action | Default shortcut |
+| --- | --- |
+| Open a tab | `Alt+T` or `Ctrl+B` then `C` |
+| Split left and right | `Ctrl+B` then `%` |
+| Split top and bottom | `Ctrl+B` then `"` |
+| Focus the next pane | `Ctrl+B` then `O` |
 
-从仓库根目录运行。构建 Android 前请先[配置 NDK 和 Rust 目标](android/README.md#构建)。默认构建只生成本地文件，发布和安装分别由独立命令执行。
+- **Resume a session.** [Local persistence](desktop/README.md#本地终端持久化) is on by default. Right-click a tab and choose **Hide and keep session** (隐藏并保留会话) to keep its programs running. Choose **Restore sessions → Restore group** (恢复会话 → 恢复整组) to bring back the pane layout, sizes, and focus. Clicking the close button ends the shell.
+- **Customize your terminal.** Set [key bindings](desktop/README.md#快捷键) and [per-host or per-display preferences](desktop/README.md#按主机和屏幕配置) in `~/.config/pico/config.toml`. Use [Lua](LUA_API.md) to customize scrolling and pasting, or [control panes from the command line](desktop/README.md#在本地终端控制-pico).
+
+### Android
+
+Install Termux and open it once. In pico, open **Servers** (服务器), choose **⋮ → 本机 · Termux**, and follow the [local setup guide](docs/android.md#本机-termux) to configure access. Tap **+** to open another local tab or hold **+** to choose a connection. Tap **中/英** next to the space bar to toggle Wanxiang Pinyin.
+
+## SSH and shared sessions
+
+The built-in SSH client supports direct connections and connections through a single jump host. On the desktop, right-click **+** to choose a server. On Android, save a server under **Servers** and tap its name. Standard SSH connections work without pico-server.
+
+To share a remote shell between your computer and phone, install [pico-server](server/README.md) from the client. For a connection through a jump host, the service runs only on that host. Save the same account, target, and jump host settings on both devices. Open **Restore sessions** to join a live session or resume a disconnected one. The remote shell resizes to the device you type on. The other device shows a scaled preview.
+
+[Phone preview](docs/screenshots/mobile-preview.png) · [Taking control](docs/screenshots/mobile-active.png) · [Images and file transfers](docs/android.md#android-图片与文件传输)
+
+## Clipboard and SSH access
+
+**Clipboard access.** Programs in the active terminal can read and write clipboard text through OSC 52 without prompting. This includes remote programs, which can read passwords or verification codes you just copied. Only use this feature in sessions you trust. Background tabs and devices previewing a shared session have no clipboard access.
+
+**Jump hosts.** When you start a persistent session through a jump host, that host can read the saved password for the target. Use only trusted jump hosts. Disable persistence for the target to use standard SSH forwarding. Verify the host fingerprint on your first connection.
+
+## Kitty multiple cursors
+
+The desktop and Android terminals support the Kitty multiple cursor protocol. The editor sets the position, shape, and color of each extra cursor and keeps edits in sync. Run this in a shell to see a block, a bar, an underline, and a cursor that follows the primary cursor’s style. The extra cursors disappear after two seconds.
+
+```sh
+printf '\033[>1;2:1:2 q\033[>2;2:1:5 q\033[>3;2:1:8 q\033[>29;2:1:11 q'
+sleep 2
+printf '\033[>0;4 q'
+```
+
+## Development
+
+Run these commands from the repository root. Before building for Android, [set up the NDK and Rust targets](android/README.md#构建). Builds produce local artifacts. Installation and publishing are separate steps.
 
 ```sh
 bash desktop/build.sh
@@ -30,17 +64,6 @@ nix develop ./tools/android -c bash tools/build.sh --max-workers=2 :android:asse
 python3 -B tools/check-artifacts.py
 ```
 
-- [架构与维护指南](docs/architecture.md) 说明代码归属、共享资源、兼容性和测试入口。
-- [发布指南](docs/releasing.md) 说明 Android 签名、静态更新、独立模型发布和回归范围。
-- 持久化服务的源码、协议说明、两种架构的发布程序和测试集中在 [server](server/)。
-
-
-## Kitty 多光标
-
-桌面端和 Android 支持 Kitty 多光标协议。编辑器指定额外光标的位置、形状和颜色，并负责同步编辑。可在普通 Shell 中运行下面的命令，查看块形、竖线、下划线和跟随主光标的效果。两秒后自动清除额外光标。
-
-```sh
-printf '\033[>1;2:1:2 q\033[>2;2:1:5 q\033[>3;2:1:8 q\033[>29;2:1:11 q'
-sleep 2
-printf '\033[>0;4 q'
-```
+- [Architecture and maintenance](docs/architecture.md) covers module boundaries, shared assets, compatibility, and tests.
+- [Release guide](docs/releasing.md) covers Android signing, static updates, independent model releases, and regression testing.
+- [Server](server/) contains the persistence service, protocol documentation, binaries for both architectures, and tests.
