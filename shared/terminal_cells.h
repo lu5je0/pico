@@ -8,6 +8,20 @@
 
 enum { BOLD=1, ITALIC=2, UNDERLINE=4, STRIKE=8, SPACER=16, WIDE=32, WRAP=64 };
 
+typedef struct { int x, y, shape; } PicoCursor;
+
+// CUP and pending wrap can leave the VT cursor on the tail of a wide
+// glyph. Normalize only the drawing coordinate, never the PTY position.
+static inline PicoCursor pico_cursor(const GhosttyRenderStateCursor *c, uint16_t cols, uint16_t rows) {
+    PicoCursor cursor = {-1, -1, c->visual_style == GHOSTTY_CURSOR_STYLE_BAR ? 1 :
+                                 c->visual_style == GHOSTTY_CURSOR_STYLE_UNDERLINE ? 2 : 0};
+    if (c->visible && c->viewport_has_value && c->viewport_x < cols && c->viewport_y < rows) {
+        cursor.x = c->viewport_x - (c->wide_tail && c->viewport_x > 0);
+        cursor.y = c->viewport_y;
+    }
+    return cursor;
+}
+
 typedef struct {
     GhosttyCell key;
     uint32_t codepoint;

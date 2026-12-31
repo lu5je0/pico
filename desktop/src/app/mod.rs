@@ -29,7 +29,7 @@ use crate::{
 use anyhow::Result;
 use chrome::Drag;
 use gpui::{prelude::*, *};
-pub(crate) use icons::Icons;
+pub(crate) use icons::{Icons, icon};
 use layout::{Node, Tab, View};
 use menus::{Editor, Layer};
 use sessions::{LocalSessions, SessionSource, first_hop};
@@ -44,7 +44,8 @@ struct Desktop {
     extensions: Option<Extensions>,
     pt: f32,
     overlay: Layer,
-    expanded_group: Option<String>,
+    recovery_menu: menus::RecoveryMenu,
+    recovery_inset: std::rc::Rc<std::cell::Cell<f32>>,
     window_ime: Option<bool>,
     #[cfg(target_os = "linux")]
     _menu: Task<()>,
@@ -164,7 +165,8 @@ impl Desktop {
             settings,
             extensions,
             overlay: Layer::None,
-            expanded_group: None,
+            recovery_menu: Default::default(),
+            recovery_inset: Default::default(),
             window_ime: None,
             #[cfg(target_os = "linux")]
             _menu: dbus_menu::install(w, cx),

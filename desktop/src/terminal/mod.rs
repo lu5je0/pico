@@ -23,7 +23,7 @@ pub(crate) use vt::valid_image;
 
 use crate::{
     config::FONT,
-    transport::{Event, JumpLogin, Pty, Relay, RemoteSession, Target},
+    transport::{Event, ExitReason, JumpLogin, Pty, Relay, RemoteSession, Target},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -104,7 +104,7 @@ pub struct Pane {
     pub label: String,
     pub id: Option<String>,
     pub multiplex: Option<std::path::PathBuf>,
-    pub exit: Option<String>,
+    pub exit: Option<ExitReason>,
     pub pt: f32,
     pub fallback_font: Option<String>,
     pub insets: Edges<pico_raster::grid::Edge>,
@@ -135,8 +135,8 @@ pub struct Pane {
     selection: Option<(usize, usize)>,
     copy_mode: Option<copy_mode::CopyMode>,
     dragging: bool,
-    link_hover: bool,
-    link_press: Option<(Point<Pixels>, String)>,
+    link_hover: Option<std::ops::Range<usize>>,
+    link_press: Option<(Point<Pixels>, links::WebLink)>,
     wheel: f32,
     preedit: String,
     ime: Bounds<Pixels>,
@@ -206,7 +206,7 @@ impl Pane {
             selection: None,
             copy_mode: None,
             dragging: false,
-            link_hover: false,
+            link_hover: None,
             link_press: None,
             wheel: 0.,
             preedit: String::new(),
@@ -266,7 +266,7 @@ impl Pane {
                     cx.emit(Notice::LaunchFailed);
                     return;
                 }
-                self.exit = Some(format!("{e:#}"));
+                self.exit = Some(ExitReason::Failed(format!("{e:#}")));
                 cx.notify();
                 return;
             }
@@ -385,7 +385,7 @@ impl Pane {
                                     force = true;
                                     p.pty = None;
                                     if let Some(job) = launch.take() {
-                                        job.response.error(&msg);
+                                        job.response.error(&msg.to_string());
                                         cx.emit(Notice::LaunchFailed);
                                     } else {
                                         let failure =
@@ -397,7 +397,7 @@ impl Pane {
                                             OpenSessions::release(cx.entity_id(), p, cx);
                                             p.id = None;
                                             p.multiplex = None;
-                                            p.exit = Some(reason);
+                                            p.exit = Some(ExitReason::Failed(reason));
                                         }
                                         cx.emit(Notice::Closed);
                                     }
@@ -561,7 +561,7 @@ impl Pane {
         self.selection = None;
         self.dragging = false;
         self.link_press = None;
-        self.link_hover = false;
+        self.link_hover = None;
         self.preedit.clear();
         self.enable_ime(cx);
         self.ime_mode = ime::Ime::default();
@@ -579,8 +579,8 @@ impl Pane {
             return;
         }
         let ended = matches!(
-            self.exit.as_deref(),
-            Some("远端会话已结束" | "本地会话已结束")
+            self.exit,
+            Some(ExitReason::RemoteEnded | ExitReason::LocalEnded)
         );
         if let Target::Local { relay, .. } | Target::Ssh { relay, .. } = &mut self.target {
             *relay = match self.id.take() {

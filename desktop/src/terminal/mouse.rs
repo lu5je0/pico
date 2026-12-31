@@ -3,11 +3,32 @@ use super::geometry::mouse_coord;
 use super::*;
 
 impl Pane {
-    pub(super) fn link_at(&self, pt: Point<Pixels>) -> Option<String> {
+    fn link_cell(&self, pt: Point<Pixels>) -> Option<usize> {
         if self.copying() || !self.bounds.contains(&pt) || self.tracks_mouse() {
             return None;
         }
-        self.frame.as_ref()?.web_link(self.index(pt))
+        Some(self.index(pt))
+    }
+    fn link_at(&self, pt: Point<Pixels>) -> Option<links::WebLink> {
+        self.frame.as_ref()?.web_link(self.link_cell(pt)?)
+    }
+    pub(super) fn hover_cell(&self, pt: Point<Pixels>, shift: bool) -> Option<usize> {
+        if shift || (self.dragging && self.link_press.is_none()) {
+            return None;
+        }
+        self.link_cell(pt)
+    }
+    pub(super) fn update_link_hover(&self, pt: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
+        let cell = self.hover_cell(pt, shift);
+        let changed = match &self.link_hover {
+            Some(range) => !cell.is_some_and(|i| range.contains(&i)),
+            None => cell
+                .and_then(|i| self.frame.as_ref()?.web_link(i))
+                .is_some(),
+        };
+        if changed {
+            cx.notify();
+        }
     }
     fn index(&self, pt: Point<Pixels>) -> usize {
         let x = (f32::from(pt.x - self.bounds.left()) / self.cell.0)
@@ -83,7 +104,7 @@ impl Pane {
         }
         let idx = self.index(e.position);
         if e.click_count == 1 && !e.modifiers.shift {
-            self.link_press = self.link_at(e.position).map(|url| (e.position, url));
+            self.link_press = self.link_at(e.position).map(|link| (e.position, link));
         }
         self.dragging = true;
         self.selection = Some((idx, idx));
@@ -122,9 +143,7 @@ impl Pane {
         {
             self.link_press = None;
         }
-        if self.link_hover != self.link_at(e.position).is_some() {
-            cx.notify();
-        }
+        self.update_link_hover(e.position, e.modifiers.shift, cx);
         if self.dragging && e.dragging() {
             if let Some((start, _)) = self.selection {
                 let end = self.index(e.position);
@@ -151,14 +170,14 @@ impl Pane {
         if self.copying() {
             return;
         }
-        if let Some((start, url)) = self.link_press.take()
+        if let Some((start, link)) = self.link_press.take()
             && e.button == MouseButton::Left
             && !e.modifiers.shift
             && self.dragging
             && !moved_far(start, e.position)
-            && self.link_at(e.position).as_ref() == Some(&url)
+            && self.link_at(e.position).as_ref() == Some(&link)
         {
-            cx.open_url(&url);
+            cx.open_url(&link.url);
         }
         let code = match e.button {
             MouseButton::Left => 0,

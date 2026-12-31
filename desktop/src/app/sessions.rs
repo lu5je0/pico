@@ -132,6 +132,7 @@ pub(super) fn first_hop(p: &Profile) -> String {
 
 impl Desktop {
     pub(super) fn sessions_changed(&mut self, cx: &mut Context<Self>) {
+        self.load_recovery_handles();
         for (server, token) in &cx.global::<terminal::OpenSessions>().closed {
             let Some(server) = server else {
                 self.local_sessions.remove(token);
@@ -357,6 +358,7 @@ impl Desktop {
                         {
                             s.message = format!("清除会话记录失败 · {e}");
                         }
+                        s.load_recovery_handles();
                     }
                     Err(e) if s.overlay == Layer::Sessions => {
                         s.message = format!("结束远端会话失败 · {e}")
@@ -407,6 +409,7 @@ impl Desktop {
     }
 
     pub(super) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        self.load_recovery_handles();
         self.refresh_local(cx);
         if self.querying != 0 {
             return;
@@ -484,7 +487,7 @@ mod tests {
         let mut settings = super::Settings::default();
         settings.servers.push(
             serde_json::from_str(
-                r#"{"name":"gateway","id":"gw","host":"jump","user":"dev","credential":"key"}"#,
+                r#"{"name":"gateway","id":"gw","host":"jump","user":"dev","vault_credential":"0123456789abcdef0123456789abcdef"}"#,
             )
             .unwrap(),
         );

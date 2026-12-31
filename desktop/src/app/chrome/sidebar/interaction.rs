@@ -228,10 +228,7 @@ impl Desktop {
                     }
                 }
                 Source::Tab(key) => {
-                    if let Some(i) = self.tabs.iter().position(|tab| tab.key == key) {
-                        self.switch(i, w, cx);
-                        self.popup(Layer::TabMenu(Some(drag.origin)), w, cx);
-                    }
+                    self.popup(Layer::TabMenu(key, Some(drag.origin)), w, cx);
                 }
             }
             return;

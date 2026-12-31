@@ -1,4 +1,4 @@
-//! macOS stores one random key in Keychain. The local file contains only
+//! Each desktop stores one random key in its system credential store. The local file contains only
 //! authenticated ciphertexts indexed by the existing endpoint-bound references.
 use super::{Password, check_password};
 use anyhow::{Context, Result, ensure};
@@ -32,10 +32,18 @@ pub(super) struct Vault<K> {
 
 type Entries = BTreeMap<String, String>;
 
+pub(super) fn new_master() -> Result<Password> {
+    let mut key = Password(vec![0; AES_256_GCM.key_len()]);
+    SystemRandom::new()
+        .fill(&mut key.0)
+        .map_err(|_| anyhow::anyhow!("无法生成主密钥"))?;
+    Ok(key)
+}
+
 fn cipher(master: &Password) -> Result<LessSafeKey> {
     Ok(LessSafeKey::new(
         UnboundKey::new(&AES_256_GCM, &master.0)
-            .map_err(|_| anyhow::anyhow!("钥匙串中的 pico 主密钥长度无效"))?,
+            .map_err(|_| anyhow::anyhow!("pico 主密钥长度无效"))?,
     ))
 }
 
@@ -69,7 +77,7 @@ fn open(master: &Password, record: &str, encoded: &str) -> Result<Password> {
         Nonce::try_assume_unique_for_key(&data).map_err(|_| anyhow::anyhow!("密码记录无效"))?;
     let plain = cipher(master)?
         .open_in_place(nonce, Aad::from(record.as_bytes()), &mut buf.0)
-        .map_err(|_| anyhow::anyhow!("密码记录验证失败，请检查钥匙串和本机密码文件"))?;
+        .map_err(|_| anyhow::anyhow!("密码记录验证失败，请检查系统凭据库和本机密码文件"))?;
     check_password(plain)?;
     let len = plain.len();
     buf.0.truncate(len);
@@ -180,9 +188,8 @@ mod tests {
         )
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn macos_ignores_old_password_references_and_preserves_jump() -> Result<()> {
+    fn ignores_old_password_references_and_preserves_jump() -> Result<()> {
         use crate::config::Profile;
         let mut profile: Profile = serde_json::from_value(serde_json::json!({
             "name": "server", "id": "target", "host": "box", "user": "dev",

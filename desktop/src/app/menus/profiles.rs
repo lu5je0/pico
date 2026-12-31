@@ -124,7 +124,7 @@ impl Desktop {
             return Ok(());
         }
         e.busy = true;
-        self.message = "正在更新系统密钥环…".into();
+        self.message = "正在更新本机密码库…".into();
         cx.spawn_in(w, async move |s, cx| {
             let result = cx
                 .background_executor()

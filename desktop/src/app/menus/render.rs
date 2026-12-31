@@ -27,82 +27,64 @@ impl Desktop {
         stroke: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.overlay == Layer::Sessions {
+            let panel = self.render_recovery(width, height, stroke, cx);
+            return self.overlay_with_panel(panel, false, cx);
+        }
         if self.overlay == Layer::NewTab {
             let panel = self.render_picker(width, height, cx);
             return self.overlay_with_panel(panel, true, cx);
         }
+        let tab_left = |key| {
+            self.tab_index(key)
+                .map_or(5., |i| stroke + self.rail.tab_left(i))
+        };
         let (menu_id, x, size) = match &self.overlay {
-            Layer::Settings => ("pico", 5., 272.),
+            Layer::Settings => ("pico", 5., 312.),
             Layer::Hosts => ("服务器", 5., 366.),
             Layer::Gateways => ("选择跳板机", 5., 415.),
             Layer::GroupServers(_) => ("选择新标签的服务器", 5., 382.),
             Layer::Servers(x) => ("连接服务器", *x as f32 - 20., 382.),
             Layer::Host => ("服务器配置", 5., 415.),
-            Layer::Sessions => {
-                let size = 456.;
-                let right = if cfg!(target_os = "macos") { 5. } else { 89. };
-                let x = if self.settings.tabs.vertical_tabs {
-                    5.
-                } else {
-                    width - size - right
-                };
-                ("恢复会话", x, size)
-            }
-            Layer::Appearance => ("外观", 5., 290.),
-            Layer::SafeArea => ("安全区", 5., 290.),
+            Layer::Appearance => ("外观", 5., 350.),
+            Layer::SafeArea => ("安全区", 5., 350.),
             Layer::Move => ("移到其他标签", 74., 300.),
             Layer::Swap => ("交换分屏", 74., 300.),
             Layer::Hints => ("选择路径", 74., 470.),
-            Layer::Grouping => ("分组方式", 6., 246.),
-            Layer::MoveGroup(_) => ("移至分组", stroke + self.rail.tab_left(self.tab), 265.),
+            Layer::Grouping(..) => ("分组方式", 6., 246.),
+            Layer::MoveGroup(key, _) => ("移至分组", tab_left(*key), 265.),
             Layer::GroupMenu(..) => ("分组", 6., 240.),
             Layer::Name(target, _) => (
                 match target {
                     NameTarget::Tab(_) => "重命名标签",
                     NameTarget::Group(..) => "重命名分组",
-                    NameTarget::NewGroup(_) => "新建分组",
+                    NameTarget::NewGroup { .. } => "新建分组",
                 },
                 6.,
                 268.,
             ),
-            Layer::TabMenu(_) => (
-                "tab-context-menu",
-                stroke + self.rail.tab_left(self.tab),
-                265.,
-            ),
+            Layer::TabMenu(key, _) => ("tab-context-menu", tab_left(*key), 260.),
             Layer::Delete(_) => ("删除服务器", 5., 320.),
             Layer::Install(_) => ("安装 pico-server", 5., 365.),
-            Layer::End(..) => ("结束会话", 5., 365.),
+            Layer::End(..) => ("结束会话", stroke + self.recovery_left(width, 365.), 365.),
             _ => ("切换标签", 74., 320.),
         };
         let size = f32::min(size, width - 14.);
         let x = x.clamp(5., (width - size - 5.).max(5.));
         let rows = self.menu_items(cx);
         let info = match &self.overlay {
-            Layer::Sessions if self.remote_stopping.is_some() => "正在结束远端会话…".into(),
-            Layer::Sessions if self.local_sessions.stopping.is_some() => "正在结束本地会话…".into(),
-            Layer::Sessions if self.local_sessions.querying => "正在查询会话…".into(),
-            Layer::Sessions if self.local_sessions.failed => {
-                "本地会话查询失败，请刷新后重试".into()
-            }
-            Layer::Sessions if self.querying > 0 => format!("正在查询 {} 台服务器…", self.querying),
-            Layer::Sessions if !self.errors.is_empty() => format!(
-                "{} 台未能查询，请检查登录凭据和持久化服务",
-                self.errors.len()
-            ),
-            Layer::Sessions if rows.is_empty() && self.filter.is_empty() => {
-                "暂无可恢复的会话".to_string()
-            }
-            Layer::Sessions if !rows.is_empty() => {
-                "加入后共享画面和输入。右侧 × 可结束会话。".to_string()
-            }
             Layer::Name(NameTarget::Tab(_), _) => "留空可恢复自动标题".into(),
-            Layer::Name(NameTarget::NewGroup(_), _) if !self.settings.tabs.custom_tab_groups => {
+            Layer::Name(NameTarget::NewGroup { .. }, _)
+                if !self.settings.tabs.custom_tab_groups =>
+            {
                 "创建后切换到自定义分组，并移入此标签".into()
             }
-            Layer::Name(NameTarget::NewGroup(_), _) => "创建后移入此标签".into(),
-            Layer::TabMenu(_) => {
-                let tab = &self.tabs[self.tab];
+            Layer::Name(NameTarget::NewGroup { .. }, _) => "创建后移入此标签".into(),
+            Layer::TabMenu(key, _) => {
+                let Some(i) = self.tab_index(*key) else {
+                    return div().into_any_element();
+                };
+                let tab = &self.tabs[i];
                 let pane = tab.active.read(cx);
                 let mut label = if pane.id.is_some() {
                     persistence_host(&self.settings, &pane.target)
@@ -134,7 +116,7 @@ impl Desktop {
             Layer::Delete(id) => self
                 .settings
                 .profile(id)
-                .map(|p| format!("删除 {} 的本机配置和密钥环密码？", p.name))
+                .map(|p| format!("删除 {} 的本机配置和已保存的密码？", p.name))
                 .unwrap_or_default(),
             Layer::End(SessionSource::Local, token) => format!(
                 "这会结束本机 {} 的 Shell 及其中的程序，所有窗口都会断开。",
@@ -152,23 +134,24 @@ impl Desktop {
                     .map_or("远端", |p| p.name.as_str()),
                 &token[..8]
             ),
-            Layer::Appearance => "JetBrains Mono NL   ·   Gruvbox".into(),
-            Layer::SafeArea => "调整整个终端区的留白，左右键微调".into(),
+            Layer::MoveGroup(..) if !self.settings.tabs.custom_tab_groups => {
+                "移入后切换到自定义分组".into()
+            }
+            Layer::SafeArea => "调整每个分屏的四边留白，左右键微调".into(),
             _ if rows.is_empty() => "没有匹配项".into(),
             _ => String::new(),
         };
-        let back = matches!(
-            self.overlay,
-            Layer::Hosts
-                | Layer::Sessions
-                | Layer::Host
-                | Layer::Gateways
-                | Layer::Appearance
-                | Layer::SafeArea
-                | Layer::Install(_)
-                | Layer::Delete(_)
-                | Layer::End(..)
-        );
+        let info = if let Layer::End(source, token) = &self.overlay
+            && let Some(details) = self.session_details(source, token)
+        {
+            format!("{details}\n{info}")
+        } else {
+            info
+        };
+        let back = self
+            .overlay
+            .parent(self.settings.tabs.vertical_tabs)
+            .is_some();
         let button = |name: &'static str, op: Op| {
             div()
                 .id(name)
@@ -185,15 +168,22 @@ impl Desktop {
                 .on_click(cx.listener(move |s, _, w, cx| s.perform(op.clone(), w, cx)))
         };
         // The mouse-down point is already in GPUI window coordinates.
-        // Keep it through submenus, even if selecting a tab scrolled the strip.
+        // Keep it through submenus, even if the tab strip moves.
         let anchor = match &self.overlay {
-            Layer::TabMenu(at) | Layer::MoveGroup(at) | Layer::Name(_, at) => *at,
+            Layer::TabMenu(_, at)
+            | Layer::MoveGroup(_, at)
+            | Layer::Grouping(_, at)
+            | Layer::Name(_, at) => *at,
             Layer::GroupMenu(_, _, at) => Some(*at),
             _ => None,
         };
         let footer = self.settings.tabs.vertical_tabs
-            && matches!(self.overlay, Layer::Grouping | Layer::Name(_, None));
-        let tab_menu = matches!(self.overlay, Layer::TabMenu(_));
+            && matches!(
+                self.overlay,
+                Layer::Grouping(_, None) | Layer::Name(_, None)
+            );
+        let tab_menu = matches!(self.overlay, Layer::TabMenu(..));
+        let appearance = self.overlay == Layer::Appearance;
         let mut menu = div()
             .id(ElementId::Name(SharedString::from(menu_id)))
             .when(anchor.is_none(), |d| {
@@ -205,18 +195,20 @@ impl Desktop {
                 }
             })
             .w(px(size))
-            .max_h(px((height - if footer { 52. } else { 12. }).max(52.)))
+            .max_h(px(
+                (height - if anchor.is_some() { 12. } else { 52. }).max(52.)
+            ))
             .flex()
             .flex_col()
             .occlude()
             .overflow_y_scroll()
-            .p(px(6.))
-            .bg(rgb(0x2d2e2d))
+            .p(px(if tab_menu { 5. } else { 7. }))
+            .bg(rgb(0x2c2d2c))
             .text_color(rgb(0xe4e5e2))
             .border_1()
             .border_color(rgb(0x555654))
             .shadow_lg()
-            .rounded(px(10.))
+            .rounded(px(if tab_menu { 11. } else { 13. }))
             .text_size(px(14.))
             .line_height(px(20.));
         if !tab_menu {
@@ -225,13 +217,14 @@ impl Desktop {
                     .flex()
                     .gap(px(6.))
                     .px(px(4.))
-                    .h(px(32.))
+                    .h(px(36.))
                     .items_center()
                     .flex_shrink_0()
                     .when(back, |d| d.child(button("back", Op::Back)))
                     .child(
                         div()
                             .pl(px(5.))
+                            .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(menu_id),
                     )
@@ -242,9 +235,6 @@ impl Desktop {
                             .text_color(rgb(0xb8c69c))
                             .child(self.filter.clone()),
                     )
-                    .when(self.overlay == Layer::Sessions, |d| {
-                        d.child(button("refresh", Op::Refresh))
-                    })
                     .child(button("close", Op::Go(Layer::None))),
             );
         }
@@ -303,8 +293,8 @@ impl Desktop {
         let divider = || {
             div()
                 .flex_shrink_0()
-                .mx(px(5.))
-                .my(px(4.))
+                .mx(px(7.))
+                .my(px(if tab_menu { 4. } else { 6. }))
                 .h(px(1.))
                 .bg(rgb(0x434442))
         };
@@ -312,64 +302,41 @@ impl Desktop {
             menu = menu.child(divider());
         }
         for (idx, r) in rows.into_iter().enumerate() {
-            if let Op::Inset(side, _) = r.op {
-                let adjust = |id: &'static str, label: &'static str, delta: f32| {
-                    div()
-                        .id((id, idx))
-                        .size(px(27.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .when(self.menu_keyboard.is_none(), |d| {
-                            d.hover(|d| d.bg(rgb(0x515250)))
-                        })
-                        .child(label)
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.selected = idx;
-                            s.perform(Op::Inset(side, delta), w, cx);
-                        }))
-                };
-                menu = menu.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .rounded(px(6.))
-                        .when(self.menu_keyboard.is_some() && idx == self.selected, |d| {
-                            d.bg(rgb(0x3c3e3d))
-                        })
-                        .px(px(10.))
-                        .h(px(35.))
-                        .child(icon(r.icon, 15., 0xb8bcb8))
-                        .child(div().pl(px(10.)).flex_1().child(r.name))
-                        .child(adjust("decrease", "−", -1.))
-                        .child(
-                            div()
-                                .w(px(72.))
-                                .text_center()
-                                .text_size(px(13.))
-                                .child(r.detail),
-                        )
-                        .child(adjust("increase", "+", 1.)),
-                );
+            if r.section && idx != 0 {
+                menu = menu.child(divider());
+            }
+            if let Some(row) = self.inline_control(idx, &r, cx) {
+                menu = menu.child(row);
                 continue;
             }
-            let alert = matches!(r.op, Op::Drop | Op::End | Op::Go(Layer::Delete(_)));
+            let alert = matches!(
+                r.op,
+                Op::Close(_) | Op::Drop | Op::End | Op::Go(Layer::Delete(_))
+            );
             let color = if alert { 0xf1a28f } else { 0xe1e1dc };
+            let arrow = matches!(
+                r.op,
+                Op::Go(
+                    Layer::Hosts
+                        | Layer::Sessions
+                        | Layer::Appearance
+                        | Layer::SafeArea
+                        | Layer::MoveGroup(..)
+                        | Layer::Grouping(..)
+                )
+            );
+            let shortcut = matches!(r.op, Op::Reload | Op::Split(..));
+            let badge = matches!(r.op, Op::Go(Layer::Sessions)) && self.session_dot(cx).is_some();
+            let server = matches!(r.op, Op::Connect(_));
             let detail = r.detail;
             let op = r.op;
-            let group = matches!(op, Op::ResumeGroup(_));
-            let session = group || matches!(op, Op::Resume(..));
-            let nested = r.nested;
             let title = div().text_color(rgb(color)).child(r.name);
             let caption = div()
                 .truncate()
                 .text_size(px(12.))
                 .text_color(rgb(0xb6b9b5))
-                .child(detail);
-            let content = if session {
+                .child(detail.clone());
+            let content = if server {
                 div()
                     .flex()
                     .flex_col()
@@ -385,25 +352,35 @@ impl Desktop {
                     .min_w_0()
                     .items_center()
                     .child(title.flex_1().min_w_0().truncate())
-                    .child(caption.max_w(px(size * 0.51)))
+                    .when(badge, |d| {
+                        d.child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .mr(px(7.))
+                                .bg(rgb(0xeab180)),
+                        )
+                    })
+                    .when(shortcut, |d| d.child(controls::shortcut(detail)))
+                    .when(!shortcut, |d| d.child(caption.max_w(px(size * 0.51))))
+                    .when_some(r.toggle, |d, on| d.child(controls::toggle(on)))
+                    .when(arrow, |d| d.child(icon("right", 14., 0x999c96).ml(px(7.))))
             };
-            let selected = self.menu_keyboard.is_some()
-                && idx == self.selected
-                && self.overlay != Layer::Host
-                && !alert;
+            let selected =
+                self.menu_keyboard.is_some() && idx == self.selected && self.overlay != Layer::Host;
             let mut strip = div()
-                .when(session, |d| {
-                    d.rounded(px(6.))
-                        .pr(px(4.))
-                        .when(selected, |d| d.bg(rgb(0x393b3a)))
-                        .when(self.menu_keyboard.is_none(), |d| {
-                            d.hover(|d| d.bg(rgb(0x464846)))
-                        })
-                })
                 .flex()
                 .items_center()
                 .flex_shrink_0()
-                .h(px(if session { 50. } else { 35. }))
+                .h(px(if server {
+                    51.
+                } else if appearance {
+                    40.
+                } else if tab_menu {
+                    31.
+                } else {
+                    37.
+                }))
                 .child(
                     div()
                         .id(("entry", idx))
@@ -412,54 +389,21 @@ impl Desktop {
                         .min_w_0()
                         .h_full()
                         .items_center()
-                        .gap(px(10.))
+                        .gap(px(if tab_menu { 9. } else { 12. }))
                         .rounded(px(6.))
-                        .px(px(10.))
+                        .px(px(if tab_menu { 9. } else { 11. }))
                         .cursor_pointer()
-                        .when(selected && !session, |d| d.bg(rgb(0x3c3e3d)))
-                        .when(!session && self.menu_keyboard.is_none(), |d| {
+                        .when(selected, |d| d.bg(rgb(0x3c3e3d)))
+                        .when(self.menu_keyboard.is_none(), |d| {
                             d.hover(|d| d.bg(rgb(0x4b4c4a)))
                         })
-                        .when(session, |d| d.pr(px(4.)))
                         .on_click(cx.listener(move |s, _, w, cx| s.perform(op.clone(), w, cx)))
-                        .when(nested, |d| d.pl(px(30.)))
-                        .child(icon(
-                            r.icon,
-                            if group { 20. } else { 15. },
-                            if alert {
-                                color
-                            } else if group {
-                                0xaacd9b
-                            } else {
-                                0xb8bcb8
-                            },
-                        ))
-                        .child(content)
-                        .when_some(r.action, |d, label| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .w(px(60.))
-                                    .text_center()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(0xffd19e))
-                                    .child(label),
-                            )
-                        }),
+                        .when(!r.icon.is_empty(), |d| {
+                            d.child(icon(r.icon, 17., if alert { color } else { 0xbfc2bd }))
+                        })
+                        .child(content),
                 );
             if let Some(extra) = r.extra {
-                let stop = matches!(extra, Op::Stop(..));
-                let name = if let Op::Expand(key) = &extra {
-                    if self.expanded_group.as_ref() == Some(key) {
-                        "down"
-                    } else {
-                        "right"
-                    }
-                } else if stop {
-                    "close"
-                } else {
-                    "edit"
-                };
                 strip = strip.child(
                     div()
                         .id(("extra", idx))
@@ -470,13 +414,16 @@ impl Desktop {
                         .rounded(px(5.))
                         .cursor_pointer()
                         .when(self.menu_keyboard.is_none(), |d| {
-                            d.hover(|d| d.bg(rgb(if stop { 0x70443d } else { 0x575a56 })))
+                            d.hover(|d| d.bg(rgb(0x575a56)))
                         })
-                        .child(icon(name, 15., 0xbebfba))
+                        .child(icon("edit", 15., 0xbebfba))
                         .on_click(cx.listener(move |s, _, w, cx| s.perform(extra.clone(), w, cx))),
                 );
             }
             menu = menu.child(strip);
+        }
+        if appearance {
+            menu = menu.child(divider()).child(controls::palette());
         }
         if !footer_notes.is_empty() {
             menu = menu.child(divider()).children(footer_notes);

@@ -350,11 +350,10 @@ static bool render_frame(Vt *v, size_t count) {
         ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &v->row) != GHOSTTY_SUCCESS)
         return false;
 
-    bool visible = cursor.visible && cursor.viewport_has_value && cursor.viewport_x < cols && cursor.viewport_y < rows;
-    v->frame[0] = visible ? (jint)cursor.viewport_x : -1;
-    v->frame[1] = visible ? (jint)cursor.viewport_y : -1;
-    v->frame[2] = cursor.visual_style == GHOSTTY_CURSOR_STYLE_BAR ? 1 :
-                  cursor.visual_style == GHOSTTY_CURSOR_STYLE_UNDERLINE ? 2 : 0;
+    PicoCursor draw = pico_cursor(&cursor, cols, rows);
+    v->frame[0] = draw.x;
+    v->frame[1] = draw.y;
+    v->frame[2] = draw.shape;
     uint64_t generation = 0;
     ghostty_render_state_get(v->render,GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION,&generation);
     v->frame[3] = (jint)generation;

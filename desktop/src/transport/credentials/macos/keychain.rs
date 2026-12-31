@@ -1,18 +1,15 @@
 //! Generic passwords in the user's default local keychain. Keep all Security
 //! and CoreFoundation objects within synchronous calls on the current thread.
 use super::super::{
-    Password,
-    vault::{Access, Keychain},
+    ACCOUNT, MASTER, Password, System,
+    vault::{Access, new_master},
 };
 use anyhow::{Context, Result, ensure};
-use ring::rand::{SecureRandom, SystemRandom};
 use std::{ffi::c_void, ptr, slice};
 
 type Object = *const c_void;
 const UTF8: u32 = 0x0800_0100;
 const NOT_FOUND: i32 = -25300;
-const MASTER: &str = "pico SSH vault";
-const ACCOUNT: &str = "master-v1";
 const DUPLICATE: i32 = -25299;
 
 // The callback tables are exported structs. Only their addresses cross the
@@ -180,10 +177,12 @@ fn clear(service: &str, record: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct System;
-
-impl Keychain for System {
-    fn master(&self, access: Access, create: bool) -> Result<Password> {
+impl System<'_> {
+    pub(in crate::transport::credentials) fn load_master(
+        &self,
+        access: Access,
+        create: bool,
+    ) -> Result<Password> {
         if let Some(key) = read(MASTER, ACCOUNT, access)? {
             return Ok(key);
         }
@@ -191,10 +190,7 @@ impl Keychain for System {
             create && access == Access::Login,
             "未找到 pico 主密钥，请检查登录钥匙串"
         );
-        let mut key = Password(vec![0; 32]);
-        SystemRandom::new()
-            .fill(&mut key.0)
-            .map_err(|_| anyhow::anyhow!("无法生成主密钥"))?;
+        let key = new_master()?;
         add(MASTER, ACCOUNT, &key.0)?;
         read(MASTER, ACCOUNT, access)?.context("未能回读 pico 主密钥")
     }

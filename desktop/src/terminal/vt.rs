@@ -1,5 +1,6 @@
 //! Owned libghostty-vt terminal and snapshots for one desktop tab.
 use super::clipboard::{Bridge, Callbacks, ClipboardAccess};
+use pico_raster::background::MarginColors;
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -34,34 +35,7 @@ pub struct Placement {
     pub z: i32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Cell {
-    /// A complete UTF-8 grapheme. Empty for unprinted cells and wide spacers.
-    pub text: String,
-    pub fg: u32,
-    pub bg: u32,
-    /// Bold, italic, underline, strike, spacer, wide lead, soft wrap after cell (bits 0 through 6).
-    pub flags: u8,
-}
-
-impl Cell {
-    /// A spacer can also be the last cell before a soft wrap. Only the
-    /// explicit wide lead flag proves a glyph occupies two columns.
-    pub(crate) fn glyph_width(&self) -> usize {
-        if self.flags & 32 != 0 { 2 } else { 1 }
-    }
-}
-
-impl Default for Cell {
-    fn default() -> Self {
-        Self {
-            text: String::new(),
-            fg: 0xecdbb2,
-            bg: 0x252525,
-            flags: 0,
-        }
-    }
-}
+pub use pico_raster::grid::Cell;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -70,7 +44,7 @@ pub struct Frame {
     /// Exactly rows * cols cells, in row-major order.
     pub cells: Arc<[Cell]>,
     pub background_rows: [u64; 16],
-    pub margin_color: u32,
+    pub margins: MarginColors,
     /// Glyph-leading viewport coordinates and shape (block = 0, beam = 1, underline = 2).
     pub cursor: Option<(u16, u16, u8)>,
     pub pending_wrap: bool,
@@ -78,28 +52,7 @@ pub struct Frame {
     pub images: Arc<[Placement]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CursorKind {
-    Block,
-    Beam,
-    Underline,
-    Outline,
-    Preedit,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CursorSpan {
-    pub x: usize,
-    pub y: usize,
-    pub cols: usize,
-    pub kind: CursorKind,
-}
-
-impl CursorSpan {
-    pub fn inverts(self, x: usize, y: usize) -> bool {
-        self.kind == CursorKind::Block && y == self.y && (self.x..self.x + self.cols).contains(&x)
-    }
-}
+pub(crate) use pico_raster::grid::{CursorKind, CursorSpan};
 
 impl Frame {
     // The VT cursor can be left on the previous line while the next printable
@@ -119,20 +72,15 @@ impl Frame {
         if x >= cols || y >= self.rows as usize {
             return None;
         }
-        let width = self.cells.get(y * cols + x)?.glyph_width().min(cols - x);
-        let kind = match (focused, composing, shape) {
-            (false, _, _) => CursorKind::Outline,
-            (true, true, _) => CursorKind::Preedit,
-            (_, _, 1) => CursorKind::Beam,
-            (_, _, 2) => CursorKind::Underline,
-            _ => CursorKind::Block,
+        let flags = self.cells.get(y * cols + x)?.flags;
+        let kind = if !focused {
+            CursorKind::Outline
+        } else if composing {
+            CursorKind::Preedit
+        } else {
+            CursorKind::from_shape(shape)
         };
-        Some(CursorSpan {
-            x,
-            y,
-            cols: width,
-            kind,
-        })
+        Some(CursorSpan::new(x, y, cols, flags, kind))
     }
 }
 
@@ -316,7 +264,7 @@ pub struct Terminal {
     cells: Arc<[Cell]>,
     cell_cols: u16,
     background_rows: [u64; 16],
-    margin_color: u32,
+    margins: MarginColors,
     images: Arc<[Placement]>,
     image_generation: Option<u64>,
     image_cache: ImageCache,
@@ -364,7 +312,7 @@ impl Terminal {
             cells: Arc::default(),
             cell_cols: 0,
             background_rows: [0; 16],
-            margin_color: super::PAPER,
+            margins: MarginColors::solid(super::PAPER),
             images: Arc::default(),
             image_generation: None,
             image_cache: ImageCache::new(),
@@ -689,12 +637,10 @@ impl Terminal {
             }
         }
         if background_changed {
-            self.margin_color = if self.background_rows == [0; 16] {
-                super::PAPER
+            self.margins = if self.background_rows == [0; 16] {
+                MarginColors::solid(super::PAPER)
             } else {
-                pico_raster::background::dominant(info.cols, info.rows, |x, y| {
-                    cells[y * cols + x].bg
-                })
+                MarginColors::sample(info.cols, info.rows, |x, y| cells[y * cols + x].bg)
             };
         }
     }
@@ -722,7 +668,7 @@ impl Terminal {
                 rows: info.rows,
                 cells: vec![Cell::default(); count].into(),
                 background_rows: [0; 16],
-                margin_color: super::PAPER,
+                margins: MarginColors::solid(super::PAPER),
                 cursor: None,
                 pending_wrap: false,
                 extras: Arc::default(),
@@ -740,7 +686,7 @@ impl Terminal {
             rows: info.rows,
             cells: self.cells.clone(),
             background_rows: self.background_rows,
-            margin_color: self.margin_color,
+            margins: self.margins.clone(),
             cursor: (info.x < info.cols && info.y < info.rows)
                 .then_some((info.x, info.y, info.shape)),
             pending_wrap: info.pending_wrap,
@@ -861,19 +807,40 @@ mod tests {
     fn margin_color_tracks_the_editor_across_theme_changes_and_exit() {
         let mut vt = Terminal::new(80, 24);
         let shell = vt.frame();
-        assert_eq!(shell.margin_color, super::super::PAPER);
+        assert_eq!(shell.margins.base, super::super::PAPER);
         vt.write(b"\x1b[?1049h\x1b[48;2;44;46;52m\x1b[2J");
         vt.write(b"\x1b[23;1H\x1b[48;2;33;36;41m\x1b[2KNOR\x1b[24;1H\x1b[0m\x1b[2K");
         let editor = vt.frame();
-        assert_eq!(editor.margin_color, 0x2c2e34);
+        assert_eq!(editor.margins.base, 0x2c2e34);
         assert_eq!(editor.cells[22 * 80].bg, 0x212429);
-        assert_eq!(editor.cells[23 * 80].bg, shell.margin_color);
+        assert_eq!(editor.cells[23 * 80].bg, shell.margins.base);
         vt.write(b"\x1b[1;1H\x1b[?25l");
-        assert_eq!(vt.frame().margin_color, editor.margin_color);
+        assert_eq!(vt.frame().margins, editor.margins);
         vt.write(b"\x1b[48;2;250;246;235m\x1b[2J");
-        assert_eq!(vt.frame().margin_color, 0xfaf6eb);
+        assert_eq!(vt.frame().margins, MarginColors::solid(0xfaf6eb));
         vt.write(b"\x1b[0m\x1b[?1049l");
-        assert_eq!(vt.frame().margin_color, shell.margin_color);
+        assert_eq!(vt.frame().margins, shell.margins);
+    }
+
+    #[test]
+    fn input_band_scrolls_and_clears_on_default_background() {
+        let mut vt = Terminal::new(40, 8);
+        let paper = super::super::PAPER;
+        let input = |first| {
+            MarginColors::sample(40, 8, |_, y| {
+                if (first..first + 3).contains(&y) {
+                    0x3f3f3f
+                } else {
+                    paper
+                }
+            })
+        };
+        vt.write(b"\x1b[48;2;63;63;63m\x1b[5;1H\x1b[2K\r\n\x1b[2K> Ask\r\n\x1b[2K\x1b[0m");
+        assert_eq!(vt.frame().margins, input(4));
+        vt.write(b"\x1b[8;1H\n");
+        assert_eq!(vt.frame().margins, input(3));
+        vt.write(b"\x1b[2J");
+        assert_eq!(vt.frame().margins, MarginColors::solid(paper));
     }
 
     #[test]

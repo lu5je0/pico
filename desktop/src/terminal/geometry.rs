@@ -53,7 +53,7 @@ pub(super) fn preview_scale(
 #[cfg(test)]
 mod viewport_tests {
     fn centered_origin(start: f32, available: f32, used: f32, scale: f32) -> f32 {
-        pico_raster::grid::origin(start, available, used, scale, Default::default(), None)
+        pico_raster::grid::origin(start, available, used, scale, Default::default())
     }
 
     #[test]

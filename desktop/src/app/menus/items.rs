@@ -1,7 +1,7 @@
 //! Build the current menu and merge saved handles with live session lists.
 use super::*;
 
-fn matches_route(p: &Profile, row: &RemoteSession) -> bool {
+pub(super) fn matches_route(p: &Profile, row: &RemoteSession) -> bool {
     let a = &p.address;
     row.matches_target(
         p.jump.is_some(),
@@ -12,7 +12,7 @@ fn matches_route(p: &Profile, row: &RemoteSession) -> bool {
 }
 // Only a live gateway listing can supply a destination missing on this device.
 // A saved route owns its rows even if persistence was explicitly turned off.
-fn gateway_sessions<'a>(
+pub(super) fn gateway_sessions<'a>(
     settings: &'a Settings,
     live: &'a HashMap<String, Vec<RemoteSession>>,
     open: &'a terminal::OpenSessions,
@@ -37,9 +37,6 @@ fn gateway_sessions<'a>(
         })
 }
 
-fn mark(on: bool) -> &'static str {
-    if on { "已开启" } else { "关闭" }
-}
 pub(super) fn address(p: &Profile) -> String {
     let a = &p.address;
     let mut addr = a.host.clone();
@@ -81,262 +78,37 @@ impl Desktop {
             None
         }
     }
-    fn session_item(
-        &self,
-        source: SessionSource,
-        name: &str,
-        id: &str,
-        row: Option<&RemoteSession>,
-    ) -> Item {
-        let action = if row.is_some_and(|r| r.clients > 0) {
-            "加入"
-        } else {
-            "恢复"
-        };
-        let detail = match row {
-            Some(r) => {
-                let unit = if source == SessionSource::Local {
-                    "个窗口"
-                } else {
-                    "台"
-                };
-                let creator = if source == SessionSource::Local {
-                    Some("桌面端".to_owned())
-                } else {
-                    r.creator()
-                }
-                .map(|n| format!("{n} 发起  ·  "))
-                .unwrap_or_default();
-                format!(
-                    "{creator}{} × {}   ·   {} {unit}在线",
-                    r.cols, r.rows, r.clients
-                )
-            }
-            None => "本机记录".into(),
-        };
-        let mut item = Item::new(
-            "shell",
-            format!("{name}   ·   {:.8}", id),
-            detail,
-            Op::Resume(source.clone(), id.into()),
-        )
-        .extra(Op::Stop(source.clone(), id.into()));
-        item.action = Some(action);
-        if let Some(r) = row
-            && let Some(layout) = &r.layout
-        {
-            let scope = if source == SessionSource::Local {
-                "local".into()
-            } else {
-                format!(
-                    "ssh:{}",
-                    source
-                        .gateway_id(&self.settings)
-                        .expect("listing has an owner")
-                )
-            };
-            item.member = Some(groups::Member {
-                source,
-                scope,
-                token: id.to_owned(),
-                name: name.into(),
-                layout: layout.clone(),
-                creator: r.creator().unwrap_or_default(),
-                online: r.clients > 0,
-            });
-        }
-        item
-    }
-    fn group_items(&self, items: Vec<Item>) -> Vec<Item> {
-        let mut out = Vec::with_capacity(items.len());
-        use pico_core::splits::{Candidate, groups};
-        let rows = items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| match &item.member {
-                Some(m) => Candidate(
-                    m.scope.clone(),
-                    m.token.clone(),
-                    m.layout.group.clone(),
-                    m.layout.path.clone(),
-                    m.layout.focus,
-                    false,
-                ),
-                None => Candidate(
-                    String::new(),
-                    i.to_string(),
-                    String::new(),
-                    String::new(),
-                    false,
-                    false,
-                ),
-            })
-            .collect::<Vec<_>>();
-        let mut slots = items.into_iter().map(Some).collect::<Vec<_>>();
-        for bucket in groups(&rows) {
-            let children = bucket
-                .members
-                .iter()
-                .map(|&i| slots[i].take().unwrap())
-                .collect::<Vec<_>>();
-            if children.len() == 1 {
-                out.extend(children);
-                continue;
-            }
-            let group: Vec<_> = children.iter().filter_map(|r| r.member.clone()).collect();
-            let head = &group[0];
-            let key = head.key();
-            let same_host = group.iter().all(|v| v.name == head.name);
-            let name = if same_host {
-                head.name.clone()
-            } else {
-                format!("{} 等", head.name)
-            };
-            let creator = if head.source == SessionSource::Local {
-                "桌面端发起  ·  ".into()
-            } else if !head.creator.is_empty() {
-                format!("{} 发起  ·  ", head.creator)
-            } else {
-                String::new()
-            };
-            let online = if group.iter().any(|m| m.online) {
-                "有设备在线"
-            } else {
-                "已断开"
-            };
-            let mut header = Item::new(
-                "split",
-                name,
-                format!("{creator}{} 个分屏  ·  {online}", group.len()),
-                Op::ResumeGroup(group),
-            )
-            .extra(Op::Expand(key.clone()));
-            header.action = Some("恢复整组");
-            out.push(header);
-            if self.expanded_group.as_ref() == Some(&key) || !self.filter.is_empty() {
-                for mut child in children {
-                    child.nested = true;
-                    let m = child.member.as_ref().unwrap();
-                    child.name = format!(
-                        "{}  ·  {:.8}{}",
-                        m.layout.label(),
-                        m.token,
-                        if m.layout.focus {
-                            "  ·  上次焦点"
-                        } else {
-                            ""
-                        },
-                    );
-                    if !same_host {
-                        child.name.push_str("  ·  ");
-                        child.name.push_str(&m.name);
-                    }
-                    out.push(child);
-                }
-            }
-        }
-        out
-    }
-    fn recovery(&self, cx: &App) -> Vec<Item> {
-        let mut items = Vec::new();
-        let open = cx.global::<terminal::OpenSessions>();
-        for row in &self.local_sessions.rows {
-            if open.contains(None, &row.id) {
-                continue;
-            }
-            items.push(self.session_item(SessionSource::Local, "本机", &row.id, Some(row)));
-        }
-        let mut seen = std::collections::HashSet::new();
-        let handles = self.settings.handles();
-        for p in &self.settings.servers {
-            if !p.persistent {
-                continue;
-            }
-            let key = first_hop(p);
-            let mut add = |id: &str, row: Option<&RemoteSession>| {
-                if !open.contains(Some(&self.settings.via(p).unwrap_or(p).address), id)
-                    && seen.insert((key.clone(), id.to_owned()))
-                {
-                    items.push(self.session_item(
-                        SessionSource::Ssh(p.id.clone()),
-                        &match self.settings.via(p) {
-                            Some(via) => format!("{} · 经 {}", p.name, via.name),
-                            None => format!("{} · 直连", p.name),
-                        },
-                        id,
-                        row,
-                    ));
-                }
-            };
-            if let Some(rows) = self.live.get(&key) {
-                for row in rows.iter().filter(|r| matches_route(p, r)) {
-                    add(&row.id, Some(row))
-                }
-            } else {
-                for h in handles.iter().filter(|h| h.profile == p.id) {
-                    add(&h.id, None)
-                }
-            }
-        }
-        for (gateway, row) in gateway_sessions(&self.settings, &self.live, open) {
-            if seen.insert((gateway.id.clone(), row.id.clone())) {
-                let session = sessions::GatewaySession::new(gateway, row);
-                let name = format!("{} · 经 {}", session.label(), gateway.name);
-                items.push(self.session_item(
-                    SessionSource::Jump(session.into()),
-                    &name,
-                    &row.id,
-                    Some(row),
-                ));
-            }
-        }
-        self.group_items(items)
-    }
     pub(super) fn menu_items(&self, cx: &App) -> Vec<Item> {
         use Op::*;
         let mut rows = vec![];
 
         match &self.overlay {
             Layer::Settings => {
-                rows.push(Item::new(
-                    "recover",
-                    "恢复会话",
-                    if self.session_dot(cx).is_some() {
-                        "有会话"
-                    } else {
-                        ""
-                    },
-                    Go(Layer::Sessions),
-                ));
-                rows.push(Item::new(
-                    "plus",
-                    "连接服务器",
-                    "右键 ＋",
-                    Go(Layer::Servers(25)),
-                ));
+                let count = self
+                    .recovery(cx)
+                    .iter()
+                    .filter(|item| !item.nested())
+                    .count();
                 rows.push(Item::new(
                     "server",
-                    "管理服务器".to_owned(),
+                    "服务器",
                     format!("{} 台", self.settings.servers.len()),
                     Go(Layer::Hosts),
                 ));
                 rows.push(Item::new(
-                    "shell",
-                    "本地终端持久化",
-                    mark(self.settings.local_persistence),
-                    LocalPersistence,
+                    "recover",
+                    "恢复会话",
+                    format!("{count} 个"),
+                    Go(Layer::Sessions),
                 ));
-                rows.push(Item::new(
-                    "settings",
-                    "外观",
-                    format!("{} pt", self.settings.font_size),
-                    Go(Layer::Appearance),
-                ));
-                rows.push(Item::new("refresh", "重新加载配置", "Ctrl B   R", Reload));
+                rows.push(Item::new("paint", "外观", "", Go(Layer::Appearance)).section());
+                rows.push(
+                    Item::new("shell", "本地终端持久化", "", LocalPersistence)
+                        .toggle(self.settings.local_persistence),
+                );
+                rows.push(Item::new("refresh", "重新加载配置", "R", Reload).section());
             }
-            Layer::Sessions => {
-                rows = self.recovery(cx);
-            }
+            Layer::Sessions => unreachable!("recovery has its own panel"),
             Layer::Hosts | Layer::Servers(_) | Layer::GroupServers(_) => {
                 for p in &self.settings.servers {
                     let detail = self
@@ -344,15 +116,12 @@ impl Desktop {
                         .via(p)
                         .map(|v| format!("经 {}", v.name))
                         .unwrap_or_else(|| address(p));
-                    let mut r = Item::new("server", &p.name, detail, Connect(p.id.clone()));
-                    if self.overlay == Layer::Hosts {
-                        r.op = Edit(Some(p.id.clone()))
-                    } else {
-                        r.extra = Some(Edit(Some(p.id.clone())))
-                    }
-                    rows.push(r);
+                    rows.push(
+                        Item::new("server", &p.name, detail, Connect(p.id.clone()))
+                            .extra(Edit(Some(p.id.clone()))),
+                    );
                 }
-                rows.push(Item::new("plus", "添加服务器", "", Edit(None)));
+                rows.push(Item::new("plus", "添加服务器", "", Edit(None)).section());
             }
             Layer::Gateways => {
                 let p = &self.editor.as_ref().unwrap().profile;
@@ -390,7 +159,7 @@ impl Desktop {
                         .unwrap_or("直连"),
                     Jump,
                 ));
-                rows.push(Item::new("history", "持久化", mark(p.persistent), Persist));
+                rows.push(Item::new("history", "持久化", "", Persist).toggle(p.persistent));
                 if !p.address.credential.is_empty() {
                     rows.push(Item::new(
                         "close",
@@ -435,8 +204,8 @@ impl Desktop {
                         .profile(profile)
                         .is_some_and(|p| !self.live.contains_key(&first_hop(p)))
                     && self
-                        .settings
-                        .handles()
+                        .recovery_menu
+                        .handles
                         .iter()
                         .any(|h| h.profile == *profile && h.id == *token)
                 {
@@ -449,61 +218,44 @@ impl Desktop {
                 }
             }
             Layer::Appearance => {
+                let s = &self.settings;
                 rows.push(Item::new(
-                    "sidebar",
-                    "标签页布局",
-                    if self.settings.tabs.vertical_tabs {
-                        "垂直"
-                    } else {
-                        "水平"
-                    },
-                    VerticalTabs,
-                ));
-                rows.push(Item::new(
-                    "plus",
-                    "增大字号",
-                    format!("{} pt", self.settings.font_size),
+                    "",
+                    "终端字号",
+                    format!("{} pt", s.font_size),
                     Font(0.5),
                 ));
-                rows.push(Item::new("down", "减小字号", "−0.5 pt", Font(-0.5)));
                 rows.push(Item::new(
-                    "plus",
-                    "增大标签字号",
-                    format!("{} px", self.settings.tab_font_size),
+                    "",
+                    "标签字号",
+                    format!("{} px", s.tab_font_size),
                     TabFont(0.5),
                 ));
-                rows.push(Item::new("down", "减小标签字号", "−0.5 px", TabFont(-0.5)));
                 rows.push(Item::new(
-                    "plus",
-                    "增加终端边距",
-                    format!("{} px", self.settings.padding),
-                    Padding(1.),
+                    "",
+                    "标签页布局",
+                    "",
+                    VerticalTabs(!s.tabs.vertical_tabs),
                 ));
-                rows.push(Item::new("down", "减少终端边距", "−1 px", Padding(-1.)));
-                rows.push(Item::new(
-                    "settings",
-                    "边距跟随终端背景",
-                    mark(self.settings.adaptive_background),
-                    AdaptiveBackground,
-                ));
-                rows.push(Item::new(
-                    "right",
-                    "安全区",
-                    "四边留白",
-                    Go(Layer::SafeArea),
-                ));
-                rows.push(Item::new(
-                    "settings",
-                    "步进缩放",
-                    mark(self.settings.step_resize),
-                    StepResize,
-                ));
-                rows.push(Item::new(
-                    "settings",
-                    "垂直同步",
-                    mark(self.settings.vsync),
-                    Vsync,
-                ));
+                rows.push(
+                    Item::new("", "终端边距", format!("{} px", s.padding), Padding(1.)).section(),
+                );
+                rows.push(
+                    Item::new("", "边距跟随终端背景", "", AdaptiveBackground)
+                        .toggle(s.adaptive_background),
+                );
+                let insets = if s.safe_area == config::Insets::default() {
+                    "无"
+                } else {
+                    "自定义"
+                };
+                rows.push(Item::new("", "安全区", insets, Go(Layer::SafeArea)));
+                rows.push(
+                    Item::new("", "步进缩放", "", StepResize)
+                        .toggle(s.step_resize)
+                        .section(),
+                );
+                rows.push(Item::new("", "垂直同步", "", Vsync).toggle(s.vsync));
             }
             Layer::SafeArea => {
                 let mut insets = self.settings.safe_area;
@@ -528,7 +280,7 @@ impl Desktop {
                 }
                 rows.push(Item::new("refresh", "四边清零", "", ResetInsets));
             }
-            Layer::Grouping => {
+            Layer::Grouping(..) => {
                 let custom = self.settings.tabs.custom_tab_groups;
                 rows.push(Item::new(
                     if custom { "server" } else { "check" },
@@ -560,7 +312,10 @@ impl Desktop {
                     "新建分组",
                     "移入当前标签",
                     Go(Layer::Name(
-                        NameTarget::NewGroup(self.tabs[self.tab].key),
+                        NameTarget::NewGroup {
+                            key: self.tabs[self.tab].key,
+                            from_move: false,
+                        },
                         Some(*at),
                     )),
                 ));
@@ -573,8 +328,11 @@ impl Desktop {
                     ));
                 }
             }
-            Layer::MoveGroup(anchor) => {
-                let current = &self.tabs[self.tab].sidebar_group;
+            Layer::MoveGroup(key, anchor) => {
+                let Some(i) = self.tab_index(*key) else {
+                    return rows;
+                };
+                let current = &self.tabs[i].sidebar_group;
                 let mut names = std::collections::HashSet::new();
                 for name in self
                     .tabs
@@ -583,79 +341,89 @@ impl Desktop {
                 {
                     if names.insert(name) {
                         rows.push(Item::new(
-                            if current.as_ref() == Some(name) {
+                            if self.settings.tabs.custom_tab_groups
+                                && current.as_ref() == Some(name)
+                            {
                                 "check"
                             } else {
                                 "folder"
                             },
                             name,
                             "",
-                            AssignGroup(Some(name.clone())),
+                            AssignGroup(*key, Some(name.clone())),
                         ));
                     }
                 }
                 rows.push(Item::new(
-                    if current.is_none() { "check" } else { "shell" },
+                    if self.settings.tabs.custom_tab_groups && current.is_none() {
+                        "check"
+                    } else {
+                        "shell"
+                    },
                     "未分组",
                     "",
-                    AssignGroup(None),
+                    AssignGroup(*key, None),
                 ));
-                rows.push(Item::new(
-                    "plus",
-                    "新建分组",
-                    "",
-                    Go(Layer::Name(
-                        NameTarget::NewGroup(self.tabs[self.tab].key),
-                        *anchor,
-                    )),
-                ));
+                rows.push(
+                    Item::new(
+                        "plus",
+                        "新建分组",
+                        "",
+                        Go(Layer::Name(
+                            NameTarget::NewGroup {
+                                key: *key,
+                                from_move: true,
+                            },
+                            *anchor,
+                        )),
+                    )
+                    .section(),
+                );
             }
             Layer::Name(..) => rows.push(Item::new("check", "确定", "Enter", SaveName)),
-            Layer::TabMenu(anchor) => {
-                let key = self.tabs[self.tab].key;
-                if self.in_named_group(cx) {
-                    let label = if self.settings.tabs.vertical_tabs {
-                        "在下方新建标签页"
-                    } else {
-                        "在右侧新建标签页"
-                    };
-                    rows.push(Item::new("plus", label, "", NewTabAfter(key)));
-                }
+            Layer::TabMenu(key, anchor) => {
+                let key = *key;
+                let Some(i) = self.tab_index(key) else {
+                    return rows;
+                };
+                let tabs = &self.settings.tabs;
+                let label = if tabs.vertical_tabs {
+                    "在下方新建标签页"
+                } else {
+                    "在右侧新建标签页"
+                };
+                rows.push(Item::new("newtab", label, "", NewTabAfter(key)));
                 rows.push(Item::new(
                     "edit",
                     "重命名标签",
                     "",
                     Go(Layer::Name(NameTarget::Tab(key), *anchor)),
                 ));
-                if !self.settings.tabs.vertical_tabs {
-                    rows.push(Item::new("layers", "分组方式", "", Go(Layer::Grouping)));
-                }
-                rows.push(Item::new(
-                    "plus",
-                    "新建分组",
-                    "移入此标签",
-                    Go(Layer::Name(NameTarget::NewGroup(key), *anchor)),
-                ));
-                if self.settings.tabs.custom_tab_groups {
+                rows.push(Item::new("split", "左右分屏", "%", Split(key, true)).section());
+                rows.push(Item::new("split-h", "上下分屏", "\"", Split(key, false)));
+                rows.push(
+                    Item::new("move", "移至分组", "", Go(Layer::MoveGroup(key, *anchor))).section(),
+                );
+                if !tabs.vertical_tabs {
+                    let mode = if tabs.custom_tab_groups {
+                        "自定义"
+                    } else {
+                        "按主机"
+                    };
                     rows.push(Item::new(
                         "layers",
-                        "移至分组",
-                        "",
-                        Go(Layer::MoveGroup(*anchor)),
+                        "分组方式",
+                        mode,
+                        Go(Layer::Grouping(key, *anchor)),
                     ));
                 }
-                rows.push(Item::new("close", "关闭标签", "", Close));
-                if self.can_hide_tab(cx) {
-                    rows.push(Item::new(
-                        "hide",
-                        "隐藏并保留会话",
-                        "",
-                        HideTab(self.tabs[self.tab].key),
-                    ));
+                let close = Item::new("close", "关闭标签", "", Close(key));
+                if self.can_hide_tab(i, cx) {
+                    rows.push(Item::new("hide", "隐藏并保留会话", "", HideTab(key)).section());
+                    rows.push(close);
+                } else {
+                    rows.push(close.section());
                 }
-                rows.push(Item::new("shell", "左右分屏", "Ctrl B   %", Split(true)));
-                rows.push(Item::new("shell", "上下分屏", "Ctrl B   \"", Split(false)));
-                rows.push(Item::new("recover", "恢复会话", "", Go(Layer::Sessions)));
             }
             Layer::Tabs | Layer::Move => {
                 for (n, t) in self.tabs.iter().enumerate() {

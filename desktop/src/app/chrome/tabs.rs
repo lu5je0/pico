@@ -273,8 +273,7 @@ impl Desktop {
                     s.drag = Some(Drag::Right(sidebar::RightDrag::tab(key, e.position)));
                     cx.notify();
                 } else {
-                    s.switch(i, w, cx);
-                    s.popup(Layer::TabMenu(Some(e.position)), w, cx);
+                    s.popup(Layer::TabMenu(key, Some(e.position)), w, cx);
                 }
                 cx.stop_propagation();
             }),
@@ -637,6 +636,7 @@ impl Desktop {
         let recover = div()
             .id("recover")
             .relative()
+            .child(self.recovery_anchor(width))
             .w(px(PLUS_WIDTH))
             .h(px(H))
             .flex_shrink_0()
@@ -646,7 +646,16 @@ impl Desktop {
             .rounded(px(5.))
             .cursor_pointer()
             .hover(|d| d.bg(rgba(0xffffff15)))
-            .child(icon("recover", if MAC { 16. } else { 18. }, 0xacadac))
+            .when(self.overlay == Layer::Sessions, |d| d.bg(rgb(0x403b37)))
+            .child(icon(
+                "recover",
+                if MAC { 16. } else { 18. },
+                if self.overlay == Layer::Sessions {
+                    0xffc695
+                } else {
+                    0xacadac
+                },
+            ))
             .when_some(recovery, |d, color| {
                 d.child(
                     div()

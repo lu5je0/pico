@@ -13,9 +13,8 @@ pub struct SshHost {
     /// Optional path passed to OpenSSH's -i. Never holds a private key.
     #[serde(serialize_with = "identity_path")]
     pub identity: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    // macOS vault references are separate from pre-vault Keychain items.
-    #[cfg_attr(target_os = "macos", serde(rename = "vault_credential"))]
+    // Ignore references to the old per-password system entries.
+    #[serde(rename = "vault_credential", skip_serializing_if = "String::is_empty")]
     pub credential: String,
 }
 
@@ -65,6 +64,27 @@ pub enum Target {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitReason {
+    LocalEnded,
+    ShellExited(std::process::ExitStatus),
+    RemoteEnded,
+    SshClosed,
+    Failed(String),
+}
+
+impl std::fmt::Display for ExitReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalEnded => f.write_str("本地会话已结束"),
+            Self::ShellExited(status) => write!(f, "本地 shell 已退出 · {status}"),
+            Self::RemoteEnded => f.write_str("远端会话已结束"),
+            Self::SshClosed => f.write_str("SSH 会话已关闭"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
     Data(Vec<u8>),
@@ -81,7 +101,7 @@ pub enum Event {
     },
     Persistent(String, Option<PathBuf>),
     Sessions(Vec<RemoteSession>),
-    Exit(String),
+    Exit(ExitReason),
 }
 
 /// Dialog answers are tied to a single transaction, even after reconnects.
@@ -105,6 +125,8 @@ pub enum Transfer {
         id: u64,
         success: bool,
         detail: String,
+        /// Final local path, only after a verified ZMODEM download was published.
+        saved: Option<PathBuf>,
     },
 }
 

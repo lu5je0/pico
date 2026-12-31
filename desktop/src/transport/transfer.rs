@@ -61,13 +61,19 @@ impl Filter {
             self.stop("已取消传输", true, out);
         }
     }
-    pub fn choose(&mut self, id: u64, path: Option<PathBuf>, out: &mut VecDeque<u8>) {
+    pub fn choose(
+        &mut self,
+        id: u64,
+        path: anyhow::Result<Option<PathBuf>>,
+        out: &mut VecDeque<u8>,
+    ) {
         let Some(s) = self.active.as_mut().filter(|s| s.id == id && s.picking()) else {
             return;
         };
-        let Some(path) = path else {
-            self.cancel(id, out);
-            return;
+        let path = match path {
+            Ok(Some(path)) => path,
+            Ok(None) => return self.stop("已取消传输", true, out),
+            Err(e) => return self.stop(&format!("文件选择器出错 · {e:#}"), true, out),
         };
         if let Err(error) = s.choose(
             &path,

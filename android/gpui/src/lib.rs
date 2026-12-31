@@ -3,6 +3,7 @@
 mod font;
 use gpui::android::EmbeddedScene;
 use jni_sys::{JNIEnv, jclass, jobject};
+use pico_raster::grid::{CursorKind, CursorSpan};
 use std::cell::RefCell;
 
 thread_local! {
@@ -33,7 +34,7 @@ pub unsafe extern "system" fn Java_io_pico_android_GpuiGrid_prepare(
     pad: i32,
     cx: i32,
     cy: i32,
-    cursor_cols: i32,
+    cursor_flags: i32,
     shape: i32,
     thickness: i32,
     beam: i32,
@@ -90,20 +91,16 @@ pub unsafe extern "system" fn Java_io_pico_android_GpuiGrid_prepare(
             }
         }
         scene.next_layer();
-        let mut cursor = |cx: usize, cy: usize, span: usize, kind: i32, color: u32| {
-            let width = (x((cx + span).min(cols)) - x(cx)).max(1.);
-            let height = (y(cy + 1) - y(cy)).max(1.);
-            let dy = if kind == 2 {
-                (height - thickness.max(1) as f32).max(0.)
-            } else {
-                0.
-            };
-            let dx = if kind == 1 {
-                width.min(beam.max(1) as f32)
-            } else {
-                width
-            };
-            scene.fill([x(cx), y(cy) + dy, dx, height - dy], color);
+        let mut cursor = |span: CursorSpan, color: u32| {
+            let width = (x(span.x + span.cols) - x(span.x)).max(1.);
+            let height = (y(span.y + 1) - y(span.y)).max(1.);
+            span.kind.paint(
+                [x(span.x), y(span.y), width, height],
+                beam.max(1) as f32,
+                thickness.max(1) as f32,
+                1.,
+                |rect| scene.fill(rect, color),
+            );
         };
         for i in 0..extra_count {
             let offset = (rows * cols + i) * 4;
@@ -111,31 +108,22 @@ pub unsafe extern "system" fn Java_io_pico_android_GpuiGrid_prepare(
             if cell >= rows * cols {
                 return -1;
             }
-            let flags = grid[offset + 1];
-            let kind = (flags & 3) as i32;
-            if kind == 0 {
+            let span = CursorSpan::extra(cell, cols, grid[offset + 1]);
+            if span.kind == CursorKind::Block {
                 grid[4 * cell + 1] = grid[offset + 2];
                 // Background runs were already emitted. Preserve the visible
                 // block color for the subsequent glyph compositing pass.
                 grid[4 * cell] = grid[offset + 3];
             }
-            cursor(
-                cell % cols,
-                cell / cols,
-                1 + ((flags >> 2) & 1) as usize,
-                kind,
-                grid[offset + 3],
-            );
+            cursor(span, grid[offset + 3]);
         }
         if (cx as usize) < cols && (cy as usize) < rows {
-            if shape == 0 {
+            let kind = CursorKind::from_shape(shape as u8);
+            if kind == CursorKind::Block {
                 grid[4 * (cy as usize * cols + cx as usize)] = 0xecdbb2;
             }
             cursor(
-                cx as usize,
-                cy as usize,
-                cursor_cols.clamp(1, 2) as usize,
-                shape,
+                CursorSpan::new(cx as usize, cy as usize, cols, cursor_flags as u8, kind),
                 0xecdbb2,
             );
         }

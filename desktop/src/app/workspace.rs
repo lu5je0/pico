@@ -1,9 +1,13 @@
 //! Pane lifetime, tab selection and split operations.
 use super::*;
+use crate::transport::ExitReason;
 
 impl Desktop {
     pub(super) fn active(&self) -> View {
         self.tabs[self.tab].active.clone()
+    }
+    pub(super) fn tab_index(&self, key: usize) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.key == key)
     }
     pub(super) fn find(&self, view: &View) -> Option<usize> {
         self.tabs
@@ -81,22 +85,22 @@ impl Desktop {
                 }
                 Notice::Closed | Notice::Changed => {
                     let pane = p.read(cx);
-                    if matches!(e, Notice::Closed) && pane.is_local() {
-                        let status = pane.exit.as_deref().unwrap_or_default();
-                        if status == "本地会话已结束" || status.starts_with("本地 shell 已退出")
-                        {
-                            if let Some(id) = pane.session_id() {
-                                s.local_sessions.remove(id);
-                            }
-                            s.remove(p, w, cx);
-                            return;
+                    if matches!(e, Notice::Closed)
+                        && matches!(
+                            pane.exit,
+                            Some(ExitReason::LocalEnded | ExitReason::ShellExited(_))
+                        )
+                    {
+                        if let Some(id) = pane.session_id() {
+                            s.local_sessions.remove(id);
                         }
+                        s.remove(p, w, cx);
+                        return;
                     }
                     if matches!(e, Notice::Closed)
-                        && !pane.is_local()
                         && matches!(
-                            pane.exit.as_deref(),
-                            Some("远端会话已结束" | "SSH 会话已关闭")
+                            pane.exit,
+                            Some(ExitReason::RemoteEnded | ExitReason::SshClosed)
                         )
                     {
                         let session = pane.session_id().or_else(|| match &pane.target {
@@ -125,7 +129,7 @@ impl Desktop {
                         && s.settings
                             .profile(profile)
                             .is_some_and(|route| s.settings.matches_target(route, &pane.target))
-                        && let Err(e) = s.settings.remember(profile, host, jump, id)
+                        && let Err(e) = config::remember(profile, host, jump, id)
                     {
                         eprintln!("保存会话失败 · {e}")
                     }
@@ -200,7 +204,7 @@ impl Desktop {
     ) {
         let p = self.create_local(cwd, relay, None, w, cx);
         if let Some(axis) = split {
-            self.insert(p, axis, w, cx)
+            self.insert(self.tab, p, axis, w, cx)
         } else {
             self.add_tab(p, w, cx)
         }
@@ -224,8 +228,15 @@ impl Desktop {
             .unwrap_or_else(|| "Shell".into());
         self.create(Target::Local { cwd, relay, launch }, None, label, w, cx)
     }
-    pub(super) fn insert(&mut self, v: View, axis: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let t = &mut self.tabs[self.tab];
+    pub(super) fn insert(
+        &mut self,
+        i: usize,
+        v: View,
+        axis: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = &mut self.tabs[i];
         t.root.split(&t.active, &v, axis);
         t.active = v;
         self.dismiss(w, cx);
@@ -244,16 +255,23 @@ impl Desktop {
             w.remove_window();
             return;
         }
-        if background || matches!(self.overlay, Layer::Sessions | Layer::End(..)) {
+        if background
+            && self
+                .overlay
+                .tab_key()
+                .is_some_and(|key| self.tab_index(key).is_none())
+        {
+            self.dismiss(w, cx);
+        } else if background || matches!(self.overlay, Layer::Sessions | Layer::End(..)) {
             self.tab = self.tab.min(self.tabs.len() - 1);
             cx.notify();
         } else {
             self.switch(self.tab.min(self.tabs.len() - 1), w, cx)
         }
     }
-    pub(super) fn can_hide_tab(&self, cx: &App) -> bool {
+    pub(super) fn can_hide_tab(&self, i: usize, cx: &App) -> bool {
         // Hiding removes every split. An ordinary PTY would be lost.
-        self.tabs.get(self.tab).is_some_and(|tab| {
+        self.tabs.get(i).is_some_and(|tab| {
             tab.root
                 .leaves()
                 .iter()
@@ -261,15 +279,15 @@ impl Desktop {
         })
     }
 
-    pub(super) fn hide_tab(&mut self, key: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_hide_tab(cx) || self.tabs[self.tab].key != key {
+    pub(super) fn hide_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_hide_tab(i, cx) {
             return;
         }
         let sessions = cx.global_mut::<terminal::OpenSessions>();
-        for v in self.tabs[self.tab].root.leaves() {
+        for v in self.tabs[i].root.leaves() {
             sessions.detach(v.entity_id());
         }
-        self.close_tab(self.tab, w, cx);
+        self.close_tab(i, w, cx);
     }
 
     pub(super) fn close_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
@@ -322,11 +340,21 @@ impl Desktop {
     }
 
     pub(super) fn split(&mut self, axis: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let v = self.active();
+        self.split_tab(self.tab, axis, w, cx)
+    }
+
+    pub(super) fn split_tab(
+        &mut self,
+        i: usize,
+        axis: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let v = self.tabs[i].active.clone();
         match self.ssh_split_view(&v, w, cx) {
-            Ok(Some(view)) => return self.insert(view, axis, w, cx),
+            Ok(Some(view)) => return self.insert(i, view, axis, w, cx),
             Err(e) => {
-                self.popup(Layer::TabMenu(None), w, cx);
+                self.popup(Layer::TabMenu(self.tabs[i].key, None), w, cx);
                 self.message = e.to_string();
                 return;
             }
@@ -340,10 +368,11 @@ impl Desktop {
             .cloned()
         {
             if let Ok(next) = self.create_profile_view(&p, None, w, cx) {
-                self.insert(next, axis, w, cx)
+                self.insert(i, next, axis, w, cx)
             }
         } else {
-            self.local(v.read(cx).cwd(), Some(axis), w, cx)
+            let next = self.create_local(v.read(cx).cwd(), self.local_relay(), None, w, cx);
+            self.insert(i, next, axis, w, cx)
         }
     }
     pub(super) fn apply_pane_appearance(&self, view: &View, cx: &mut Context<Self>) {

@@ -360,14 +360,6 @@ impl Desktop {
         groups
     }
 
-    pub(in crate::app) fn in_named_group(&self, cx: &App) -> bool {
-        let groups = self.host_groups(cx);
-        let show_hosts = self.settings.tabs.vertical_tabs || groups.len() > 1;
-        groups
-            .iter()
-            .any(|g| g.host.named(show_hosts) && g.tabs.contains(&self.tab))
-    }
-
     // The sidebar header and tab menu share connection and group policy.
     // Only the insertion position differs. Never clone a live PTY.
     pub(in crate::app) fn group_add(
@@ -723,6 +715,8 @@ impl Desktop {
             .child(
                 div()
                     .id("side-recover")
+                    .relative()
+                    .child(self.recovery_anchor(available))
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -760,7 +754,9 @@ impl Desktop {
                             0xc2b292
                         },
                     ))
-                    .on_click(cx.listener(|s, _, w, cx| s.popup(Layer::Grouping, w, cx))),
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        s.popup(Layer::Grouping(s.tabs[s.tab].key, None), w, cx)
+                    })),
             );
         let side = div()
             .id("sidebar")

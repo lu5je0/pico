@@ -1,53 +1,11 @@
 //! Darwin's Unix socket peer credentials and local Keychain backend.
-use super::{
-    Password, Worker,
-    vault::{Access, Vault},
-};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use std::{
     mem::size_of,
     os::{fd::AsRawFd, unix::net::UnixStream},
-    time::Instant,
 };
 
 mod keychain;
-
-fn passwords() -> Vault<keychain::System> {
-    Vault {
-        path: crate::config::servers_path().with_file_name("credentials-v1.json"),
-        keychain: keychain::System,
-    }
-}
-
-pub(super) fn keyring(
-    owner: Option<&Worker>,
-    action: &str,
-    record: &str,
-    input: &[u8],
-) -> Result<Vec<u8>> {
-    if let Some(worker) = owner {
-        worker.running()?;
-    }
-    match action {
-        "store" => passwords().store(record, input)?,
-        "clear" => passwords().clear(record)?,
-        "lookup" => {
-            return Ok(std::mem::take(
-                &mut passwords().read(record, Access::Login)?.0,
-            ));
-        }
-        _ => bail!("无效的钥匙串操作"),
-    }
-    Ok(Vec::new())
-}
-
-pub(super) fn unlocked(key: &str, deadline: Instant) -> Option<Password> {
-    if Instant::now() >= deadline {
-        return None;
-    }
-    let value = passwords().read(key, Access::Discovery).ok()?;
-    (Instant::now() < deadline).then_some(value)
-}
 
 fn executable(pid: libc::pid_t) -> Result<[u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize]> {
     let mut path = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];

@@ -51,7 +51,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            build-essential pkg-config file desktop-file-utils \
+            build-essential pkg-config file desktop-file-utils dbus-daemon gnome-keyring \
             libfontconfig1-dev libfreetype6-dev libx11-xcb-dev libxcb1-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libssl-dev libclang-dev
@@ -67,6 +67,13 @@ jobs:
 
       - name: Build from the locked desktop manifest
         run: bash desktop/build.sh
+
+      - name: Verify Linux vault with an isolated Secret Service
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        run: |
+          cargo test --locked --release --bin pico transport::credentials::vault::tests
+          cargo test --locked --release --bin pico isolated_linux_vault -- --ignored
 
       - name: Verify macOS vault and temporary Keychain item
         if: runner.os == 'macOS'

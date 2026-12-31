@@ -600,7 +600,7 @@ impl CopyMode {
                 }
             }
             // Search and visual-mode colors only exist in the decorated copy.
-            let margin_color = pico_raster::background::dominant(cols, rows, |x, y| {
+            let margins = pico_raster::background::MarginColors::sample(cols, rows, |x, y| {
                 if self.left + x < self.width && self.top + y < self.lines() {
                     self.cells[(self.top + y) * self.width + self.left + x].bg
                 } else {
@@ -610,7 +610,7 @@ impl CopyMode {
             self.view = Some(Frame {
                 cols,
                 rows,
-                margin_color,
+                margins,
                 cells: cells.into(),
                 background_rows: [u64::MAX; 16],
                 cursor: Some(((col - self.left) as u16, (row - self.top) as u16, 0)),
@@ -681,12 +681,14 @@ mod tests {
     #[test]
     fn visual_selection_does_not_tint_the_margin() {
         let mut vt = Terminal::new(8, 3);
-        vt.write(b"\x1b[48;2;44;46;52m\x1b[2Jone\r\ntwo\r\nthree");
+        vt.write(b"\x1b[48;2;44;46;52m\x1b[2Jone\r\ntwo\r\n\x1b[48;2;33;36;41m\x1b[2Kthree");
+        let margins = vt.frame().margins;
         let mut mode = CopyMode::capture(&mut vt);
         feed(&mut mode, "g g shift+v 2 j");
         let frame = mode.frame(8, 3);
         assert!(frame.cells.iter().all(|cell| cell.bg == 0x465a63));
-        assert_eq!(frame.margin_color, 0x2c2e34);
+        assert_eq!(frame.margins.base, 0x2c2e34);
+        assert_eq!(frame.margins, margins);
     }
 
     #[test]

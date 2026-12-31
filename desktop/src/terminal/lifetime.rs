@@ -115,8 +115,8 @@ impl OpenSessions {
             pty.end()
         } else if let Some(id) = pane.id.clone()
             && !matches!(
-                pane.exit.as_deref(),
-                Some("本地会话已结束" | "远端会话已结束" | "SSH 会话已关闭")
+                pane.exit,
+                Some(ExitReason::LocalEnded | ExitReason::RemoteEnded | ExitReason::SshClosed)
             )
         {
             // A disconnected tab has no control channel. Use the original

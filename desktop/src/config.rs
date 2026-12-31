@@ -292,12 +292,8 @@ impl Settings {
             }
     }
 
-    pub fn handles(&self) -> Vec<Handle> {
-        let path = state_path();
-        let mut handles: Vec<Handle> = read_or(&path, "[]")
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+    pub fn handles(&self) -> Result<Vec<Handle>> {
+        let mut handles = read_handles(&state_path())?;
         handles.retain(|h| {
             h.id.len() == 32
                 && h.id.bytes().all(|x| x.is_ascii_hexdigit())
@@ -310,34 +306,55 @@ impl Settings {
                         }
                 })
         });
-        handles
+        Ok(handles)
     }
-    pub fn remember(
-        &self,
-        id: &str,
-        address: &SshHost,
-        jump: &Option<SshHost>,
-        token: &str,
-    ) -> Result<()> {
-        let mut all = self.handles();
-        if all.iter().any(|h| h.profile == id && h.id == token) {
+}
+
+fn read_handles(path: &Path) -> Result<Vec<Handle>> {
+    let data =
+        read_or(path, "[]").with_context(|| format!("读取会话记录失败 · {}", path.display()))?;
+    serde_json::from_str(&data).with_context(|| format!("解析会话记录失败 · {}", path.display()))
+}
+
+// Filtering belongs to the menu. Keep other profiles' records when writing.
+pub fn remember(
+    profile: &str,
+    address: &SshHost,
+    gateway: &Option<SshHost>,
+    token: &str,
+) -> Result<()> {
+    save_handle(
+        &state_path(),
+        Handle {
+            profile: profile.into(),
+            address: address.clone(),
+            gateway: gateway.clone(),
+            id: token.into(),
+        },
+    )
+}
+
+fn save_handle(path: &Path, handle: Handle) -> Result<()> {
+    let mut all = read_handles(path)?;
+    if let Some(old) = all
+        .iter_mut()
+        .find(|h| h.profile == handle.profile && h.id == handle.id)
+    {
+        if *old == handle {
             return Ok(());
         }
-        all.push(Handle {
-            profile: id.into(),
-            address: address.clone(),
-            gateway: jump.clone(),
-            id: token.into(),
-        });
-        atomic(&state_path(), &serde_json::to_vec(&all)?)
+        *old = handle;
+    } else {
+        all.push(handle);
     }
+    atomic(path, &serde_json::to_vec(&all)?)
 }
 
 // A window may already have released its Settings when the last pane exits.
 // Delete only the requested handle, preserving records for other windows.
 pub fn forget(profile: &str, token: &str) -> Result<()> {
     let path = state_path();
-    let mut all: Vec<Handle> = serde_json::from_str(&read_or(&path, "[]")?)?;
+    let mut all = read_handles(&path)?;
     let count = all.len();
     all.retain(|h| h.profile != profile || h.id != token);
     if count == all.len() {
@@ -349,6 +366,29 @@ pub fn forget(profile: &str, token: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_writes_preserve_other_profiles_and_reject_bad_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let make = |profile: &str| Handle {
+            profile: profile.into(),
+            address: SshHost::default(),
+            gateway: None,
+            id: "a".repeat(32),
+        };
+        assert!(read_handles(&path).unwrap().is_empty());
+        assert!(read_handles(dir.path()).is_err());
+        for profile in ["a", "b", "a"] {
+            save_handle(&path, make(profile)).unwrap();
+        }
+        assert_eq!(read_handles(&path).unwrap(), [make("a"), make("b")]);
+        for bad in [b"[".as_slice(), &[0xff]] {
+            fs::write(&path, bad).unwrap();
+            assert!(save_handle(&path, make("c")).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bad);
+        }
+    }
+
     fn server(s: &str, via: Option<&str>) -> Profile {
         Profile {
             id: s.into(),

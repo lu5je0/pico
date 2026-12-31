@@ -42,7 +42,7 @@ fn rz_sz_local_pty() {
     let peer = root.join("target");
     fs::create_dir(&peer).unwrap();
     let input = root.join("中文.txt");
-    let output = root.join("copy.txt");
+    let output = root.join("本地副本 #1.txt");
     let contents = (0..100_001usize)
         .map(|i| (i % 251) as u8)
         .collect::<Vec<_>>();
@@ -89,17 +89,21 @@ fn rz_sz_local_pty() {
                 assert_eq!(upload, finished == 0);
                 pty.choose_file(
                     id,
-                    Some(if upload {
+                    Ok(Some(if upload {
                         input.clone()
                     } else {
                         output.clone()
-                    }),
+                    })),
                 );
             }
             Event::Transfer(Transfer::Finished {
-                success, detail, ..
+                success,
+                detail,
+                saved,
+                ..
             }) => {
                 assert!(success, "{detail}");
+                assert_eq!(saved.as_ref(), (finished == 1).then_some(&output));
                 finished += 1;
             }
             Event::Exit(reason) => panic!("{reason}"),

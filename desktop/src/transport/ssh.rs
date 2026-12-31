@@ -3,7 +3,7 @@
 //! socket is never shared with another tab. Only that connection sees Relay RPCs.
 use super::transfer::Scope;
 use super::{
-    Event, Relay, SshHost, credentials,
+    Event, ExitReason, Relay, SshHost, credentials,
     linux::{self, Terminal, Worker},
     session_id,
 };
@@ -52,7 +52,6 @@ const ARM: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../server/assets/relay/pico-server-aarch64"
 ));
-const ENDED: &str = "远端会话已结束";
 const LIST: &str = r#"PICO_ORIGINS=1 exec "$HOME/.local/bin/pico-server" list --json"#;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -182,13 +181,13 @@ impl JumpLogin {
             .is_some_and(|methods| methods.split(|&b| b == b',').any(|m| m == b"password"))
     }
 
-    pub(crate) fn failure(&self, exit: &str) -> Option<String> {
+    pub(crate) fn failure(&self, exit: &ExitReason) -> Option<String> {
         let denied = if self.line.is_empty() {
             self.rejected
         } else {
             self.denied()
         };
-        (exit == ENDED && denied).then(|| {
+        (matches!(exit, ExitReason::RemoteEnded) && denied).then(|| {
             let target = &self.target;
             format!(
                 "{target} 密码验证失败（经 {}），请在服务器设置中修改或清除目标密码",
@@ -359,7 +358,7 @@ impl Control {
                     }
                     Err(_) => "已读取保存的密码，但 SSH 自动登录失败，请核对主机指纹和密码",
                 },
-                Err(_) => "未能从系统凭据库读取此主机的密码",
+                Err(_) => "未能从本机密码库读取此主机的密码",
             };
             worker.emit(Event::Data(
                 format!("\r\n{} · {reason}。请通过 SSH 交互登录。\r\n", host.host).into_bytes(),
@@ -386,12 +385,12 @@ impl Control {
     ) -> Result<()> {
         let reason = if shared {
             let command = format!(r#"exec "$HOME/.local/bin/pico-server" prepare-jump {route}"#);
-            match credentials::jump_password(worker, target) {
+            match credentials::lookup(worker, target) {
                 Ok(password) => match self.request(worker, &command, &password.0) {
                     Ok(reply) if reply.is_empty() => return Ok(()),
                     _ => "跳板机未能接收目标密码",
                 },
-                Err(_) => "未能从系统凭据库读取目标密码",
+                Err(_) => "未能从本机密码库读取目标密码",
             }
         } else {
             "跳板机服务不支持转交目标密码"
@@ -520,28 +519,32 @@ impl Drop for Control {
     }
 }
 
-fn exit_reason(status: ExitStatus, persistent: bool) -> String {
+fn exit_reason(status: ExitStatus, persistent: bool) -> ExitReason {
     if persistent {
-        match status.code() {
-            Some(0 | 4) => ENDED,
+        let message = match status.code() {
+            Some(0 | 4) => return ExitReason::RemoteEnded,
             Some(2) => "会话已在其他连接中打开",
             Some(3 | 255) | None => "服务器连接已断开",
             _ => "无法接入远端持久会话",
-        }
-        .into()
+        };
+        ExitReason::Failed(message.into())
     } else if status.success() {
-        "SSH 会话已关闭".into()
+        ExitReason::SshClosed
     } else {
-        format!("SSH 连接已断开 · {status}")
+        ExitReason::Failed(format!("SSH 连接已断开 · {status}"))
     }
 }
 
 impl Worker {
-    pub(super) fn mux_shell(&mut self, link: &mux::Mux, cwd: &std::path::Path) -> Result<String> {
+    pub(super) fn mux_shell(
+        &mut self,
+        link: &mux::Mux,
+        cwd: &std::path::Path,
+    ) -> Result<ExitReason> {
         self.terminal(link.command(cwd)?, link.term, None)
     }
 
-    fn ordinary_terminal(&mut self, target: &Control) -> Result<String> {
+    fn ordinary_terminal(&mut self, target: &Control) -> Result<ExitReason> {
         let term = linux::prepare_term(Some(self), target.channel(false, Some("sh -s")));
         self.emit(Event::SshReady(target.socket.clone()))?;
         self.terminal(target.channel(true, Some(&mux::login(None)?)), term, None)
@@ -552,7 +555,7 @@ impl Worker {
         command: Command,
         term: &str,
         session: Option<(&str, &Control, Capability)>,
-    ) -> Result<String> {
+    ) -> Result<ExitReason> {
         let mut tty = self.start_with_term(command, term)?;
         if let Some((id, control, capability)) = session {
             self.emit(Event::Persistent(
@@ -579,7 +582,7 @@ impl Worker {
         host: &SshHost,
         jump: Option<&SshHost>,
         relay: &Relay,
-    ) -> Result<String> {
+    ) -> Result<ExitReason> {
         let control = Control::new()?;
         let via = jump.is_some();
         let prepare = new_password_jump(host, via, relay);
@@ -618,7 +621,7 @@ impl Worker {
             if let Some((id, selected)) = selection {
                 let sessions = discovery::parse(&control.request(self, LIST, &[])?)?;
                 if !discovery::verify_session(&sessions, host, via, id, selected)? {
-                    return Ok(ENDED.into());
+                    return Ok(ExitReason::RemoteEnded);
                 }
             }
         }
@@ -626,7 +629,7 @@ impl Worker {
         let (id, args) = match relay {
             Relay::End(id) => {
                 control.request(self, &format!("{command} end {id}"), &[])?;
-                return Ok(ENDED.into());
+                return Ok(ExitReason::RemoteEnded);
             }
             Relay::Resume(id) => (id, format!("resume {id}")),
             Relay::JoinJump(row) => (&row.id, format!("resume {}", row.id)),
@@ -723,6 +726,22 @@ mod tests {
         }
         assert!(LIST.starts_with("PICO_ORIGINS=1 exec "));
     }
+    #[test]
+    fn disconnects_are_not_session_ends() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = |code| ExitStatus::from_raw(code << 8);
+        assert_eq!(exit_reason(status(0), false), ExitReason::SshClosed);
+        for code in [0, 4] {
+            assert_eq!(exit_reason(status(code), true), ExitReason::RemoteEnded);
+        }
+        for code in [1, 2, 3, 255] {
+            assert!(matches!(
+                exit_reason(status(code), true),
+                ExitReason::Failed(_)
+            ));
+        }
+    }
+
     fn password_jump() -> super::super::Target {
         super::super::Target::Ssh {
             host: SshHost {
@@ -746,9 +765,12 @@ mod tests {
             let mut auth = JumpLogin::new(&password_jump()).unwrap();
             assert!(auth.feed(&data[..split]));
             assert!(auth.feed(&data[split..]));
-            let message = auth.failure(ENDED).unwrap();
+            let message = auth.failure(&ExitReason::RemoteEnded).unwrap();
             assert!(message.contains("dev@box 密码验证失败") && message.contains("经 gateway"));
-            assert!(auth.failure("服务器连接已断开").is_none());
+            assert!(
+                auth.failure(&ExitReason::Failed("服务器连接已断开".into()))
+                    .is_none()
+            );
         }
     }
 
@@ -762,7 +784,7 @@ mod tests {
         ] {
             let mut auth = JumpLogin::new(&password_jump()).unwrap();
             assert!(auth.feed(line.as_bytes()));
-            assert!(auth.failure(ENDED).is_none());
+            assert!(auth.failure(&ExitReason::RemoteEnded).is_none());
         }
         let mut auth = JumpLogin::new(&password_jump()).unwrap();
         assert!(!auth.feed(b"\x1b]0;zsh\x07"));

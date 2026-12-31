@@ -60,3 +60,30 @@ fn typed_stars_are_immediate() {
     f.eof(&mut out);
     assert!(f.drain().next().is_none());
 }
+
+#[test]
+fn picker_errors_and_cancellation_keep_distinct_details() {
+    for (choice, expected) in [
+        (Ok(None), "已取消传输"),
+        (
+            Err(anyhow::anyhow!("portal unavailable")),
+            "文件选择器出错 · portal unavailable",
+        ),
+        (Ok(Some(PathBuf::from("relative"))), "请选择绝对路径"),
+    ] {
+        let mut f = Filter::new(Scope::Remote);
+        let mut out = VecDeque::new();
+        f.event(Event::Data(RZ.to_vec()), &mut out);
+        let id = f.active.as_ref().unwrap().id;
+        f.drain().for_each(drop);
+        f.choose(id.wrapping_add(1), Ok(None), &mut out);
+        assert!(f.active.is_some());
+        f.choose(id, choice, &mut out);
+        assert!(
+            f.drain()
+                .any(|event| matches!(event, Event::Transfer(Transfer::Finished {
+            success: false, detail, saved: None, ..
+        }) if detail == expected))
+        );
+    }
+}

@@ -1,19 +1,22 @@
 //! Shared menu state, actions and keyboard navigation.
 mod actions;
+mod controls;
 mod field;
 mod items;
 mod picker;
 mod profiles;
+mod recovery;
 mod render;
 
 use super::*;
 pub(super) use field::Field;
 pub(super) use picker::Picker;
+pub(super) use recovery::RecoveryMenu;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum NameTarget {
     Tab(usize),
-    NewGroup(usize),
+    NewGroup { key: usize, from_move: bool },
     Group(chrome::Host, String),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,9 +31,10 @@ pub(super) enum Layer {
     Move,
     Swap,
     Hints,
-    TabMenu(Option<Point<Pixels>>),
-    Grouping,
-    MoveGroup(Option<Point<Pixels>>),
+    // Keep the clicked tab stable across submenus and background PTY exits.
+    TabMenu(usize, Option<Point<Pixels>>),
+    Grouping(usize, Option<Point<Pixels>>),
+    MoveGroup(usize, Option<Point<Pixels>>),
     GroupMenu(chrome::Host, String, Point<Pixels>),
     Name(NameTarget, Option<Point<Pixels>>),
     Hosts,
@@ -41,6 +45,41 @@ pub(super) enum Layer {
     Delete(String),
     Install(String),
     End(SessionSource, String),
+}
+
+impl Layer {
+    fn parent(&self, vertical_tabs: bool) -> Option<Self> {
+        match *self {
+            Self::Name(
+                NameTarget::NewGroup {
+                    key,
+                    from_move: true,
+                },
+                anchor,
+            ) => Some(Self::MoveGroup(key, anchor)),
+            Self::MoveGroup(key, anchor) | Self::Name(NameTarget::Tab(key), anchor) => {
+                Some(Self::TabMenu(key, anchor))
+            }
+            Self::Grouping(key, anchor) if !vertical_tabs => Some(Self::TabMenu(key, anchor)),
+            Self::Gateways => Some(Self::Host),
+            Self::Sessions | Self::Hosts | Self::Appearance => Some(Self::Settings),
+            Self::Host | Self::Install(_) | Self::Delete(_) => Some(Self::Hosts),
+            Self::End(..) => Some(Self::Sessions),
+            Self::SafeArea => Some(Self::Appearance),
+            _ => None,
+        }
+    }
+
+    pub(super) fn tab_key(&self) -> Option<usize> {
+        match self {
+            Self::TabMenu(key, _)
+            | Self::MoveGroup(key, _)
+            | Self::Grouping(key, _)
+            | Self::Name(NameTarget::Tab(key) | NameTarget::NewGroup { key, .. }, _)
+            | Self::GroupServers(key) => Some(*key),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -93,9 +132,9 @@ enum Op {
     AdaptiveBackground,
     Inset(Side, f32),
     ResetInsets,
-    VerticalTabs,
+    VerticalTabs(bool),
     CustomGroups(bool),
-    AssignGroup(Option<String>),
+    AssignGroup(usize, Option<String>),
     DissolveGroup(chrome::Host),
     SaveName,
     SidebarWidth(u16),
@@ -104,40 +143,59 @@ enum Op {
     LocalPersistence,
     Resume(SessionSource, String),
     ResumeGroup(Vec<groups::Member>),
-    Expand(String),
     Stop(SessionSource, String),
     ForgetHandle(String, String),
     End,
     Tab(usize),
     Hint(String),
     Swap(View),
-    Split(bool),
+    Split(usize, bool),
     NewTabAfter(usize),
     HideTab(usize),
-    Close,
+    Close(usize),
 }
+impl Op {
+    // A stepper occupies a single keyboard stop, regardless of direction.
+    fn step(&self, increase: bool) -> Option<Self> {
+        let sign = if increase { 1. } else { -1. };
+        Some(match *self {
+            Self::Font(d) => Self::Font(sign * d.abs()),
+            Self::TabFont(d) => Self::TabFont(sign * d.abs()),
+            Self::Padding(d) => Self::Padding(sign * d.abs()),
+            Self::Inset(side, d) => Self::Inset(side, sign * d.abs()),
+            _ => return None,
+        })
+    }
+}
+
 struct Item {
+    section: bool,
+    toggle: Option<bool>,
     icon: &'static str,
     name: String,
     detail: String,
     op: Op,
     extra: Option<Op>,
-    member: Option<groups::Member>,
-    nested: bool,
-    action: Option<&'static str>,
 }
 impl Item {
     fn new(icon: &'static str, name: impl Into<String>, detail: impl Into<String>, op: Op) -> Self {
         Self {
+            section: false,
+            toggle: None,
             icon,
             name: name.into(),
             detail: detail.into(),
             op,
             extra: None,
-            member: None,
-            nested: false,
-            action: None,
         }
+    }
+    fn section(mut self) -> Self {
+        self.section = true;
+        self
+    }
+    fn toggle(mut self, on: bool) -> Self {
+        self.toggle = Some(on);
+        self
     }
     fn extra(mut self, op: Op) -> Self {
         self.extra = Some(op);
@@ -146,6 +204,7 @@ impl Item {
 }
 impl Desktop {
     pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.recovery_menu = RecoveryMenu::default();
         self.overlay = Layer::None;
         self.menu_keyboard = None;
         self.picker = None;
@@ -169,7 +228,26 @@ impl Desktop {
             self.message = message;
         }
     }
+    pub(super) fn load_recovery_handles(&mut self) {
+        if !matches!(self.overlay, Layer::Sessions | Layer::End(..)) {
+            return;
+        }
+        match self.settings.handles() {
+            Ok(handles) => self.recovery_menu.handles = handles,
+            Err(e) => {
+                self.recovery_menu.handles.clear();
+                self.message = format!("{e:#}");
+            }
+        }
+    }
+
     pub(super) fn popup(&mut self, layer: Layer, w: &mut Window, cx: &mut Context<Self>) {
+        if layer
+            .tab_key()
+            .is_some_and(|key| self.tab_index(key).is_none())
+        {
+            return self.dismiss(w, cx);
+        }
         self.selected = 0;
         self.menu_keyboard = None;
         self.message.clear();
@@ -183,15 +261,27 @@ impl Desktop {
         self.name_field = match &layer {
             Layer::Name(target, _) => {
                 let (initial, placeholder) = match target {
-                    NameTarget::Tab(_) => (self.tabs[self.tab].title(cx), "自动标题"),
-                    NameTarget::NewGroup(_) => (String::new(), "分组名称"),
+                    NameTarget::Tab(key) => {
+                        let Some(tab) = self.tabs.iter().find(|t| t.key == *key) else {
+                            return self.dismiss(w, cx);
+                        };
+                        (tab.title(cx), "自动标题")
+                    }
+                    NameTarget::NewGroup { .. } => (String::new(), "分组名称"),
                     NameTarget::Group(_, name) => (name.clone(), "分组名称"),
                 };
                 Some(cx.new(|cx| Field::name(initial, placeholder, cx)))
             }
             _ => None,
         };
+        if layer == Layer::Sessions && !matches!(self.overlay, Layer::End(..)) {
+            self.recovery_menu = RecoveryMenu::new(self.overlay == Layer::Settings);
+        } else if !matches!(layer, Layer::End(..) | Layer::Sessions) {
+            self.recovery_menu = RecoveryMenu::default();
+        }
+        self.recovery_menu.search = None;
         self.overlay = layer;
+        self.load_recovery_handles();
         if !keep_editor {
             self.editor = None;
         }
@@ -213,7 +303,6 @@ impl Desktop {
                 | Layer::Servers(_)
                 | Layer::GroupServers(_)
                 | Layer::Hints
-                | Layer::Sessions
                 | Layer::Swap
                 | Layer::Move
         )
@@ -224,6 +313,9 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.overlay == Layer::Sessions {
+            return self.recovery_key(k, w, cx);
+        }
         let first = self.menu_keyboard.is_none();
         if self.picker.is_some() {
             let handled = self.picker_key(k, w, cx);
@@ -268,14 +360,18 @@ impl Desktop {
         }
         let rows = self.menu_items(cx);
         let n = rows.len().max(1);
-        if let Some(Op::Inset(side, _)) = rows.get(self.selected).map(|row| &row.op) {
-            let delta = match k.key.as_str() {
-                "left" | "-" => Some(-1.),
-                "right" | "+" | "=" => Some(1.),
+        if let Some(row) = rows.get(self.selected) {
+            let action = match k.key.as_str() {
+                "f2" if matches!(row.extra, Some(Op::Edit(_))) => row.extra.clone(),
+                "left" | "right" if matches!(row.op, Op::VerticalTabs(_)) => {
+                    Some(Op::VerticalTabs(k.key == "right"))
+                }
+                "left" | "-" => row.op.step(false),
+                "right" | "+" | "=" => row.op.step(true),
                 _ => None,
             };
-            if let Some(delta) = delta {
-                self.perform(Op::Inset(*side, delta), w, cx);
+            if let Some(action) = action {
+                self.perform(action, w, cx);
                 return true;
             }
         }
@@ -286,13 +382,6 @@ impl Desktop {
                     n - 1
                 } else {
                     (self.selected + n - 1) % n
-                }
-            }
-            "right" | "left" if self.overlay == Layer::Sessions => {
-                if let Some(Op::Expand(key)) =
-                    rows.get(self.selected).and_then(|r| r.extra.as_ref())
-                {
-                    self.expanded_group = (k.key == "right").then(|| key.clone());
                 }
             }
             "enter" => {
@@ -316,5 +405,48 @@ impl Desktop {
         }
         cx.notify();
         true
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::{Layer, NameTarget, Op, Side};
+    use gpui::{point, px};
+
+    #[test]
+    fn tab_submenus_keep_the_clicked_tab_and_pointer_on_back() {
+        let anchor = Some(point(px(81.), px(24.)));
+        let key = 17;
+        let new = Layer::Name(
+            NameTarget::NewGroup {
+                key,
+                from_move: true,
+            },
+            anchor,
+        );
+        let groups = Layer::MoveGroup(key, anchor);
+        let rename = Layer::Name(NameTarget::Tab(key), anchor);
+        let grouping = Layer::Grouping(key, anchor);
+        assert_eq!(new.tab_key(), Some(key));
+        assert_eq!(new.parent(true), Some(groups.clone()));
+        for layer in [groups, rename, grouping] {
+            assert_eq!(layer.tab_key(), Some(key));
+            assert_eq!(layer.parent(false), Some(Layer::TabMenu(key, anchor)));
+        }
+        assert_eq!(Layer::Grouping(key, None).parent(true), None);
+    }
+
+    #[test]
+    fn menu_steps_match_mouse_and_keyboard_in_both_directions() {
+        for sign in [-1., 1.] {
+            let up = sign > 0.;
+            assert!(matches!(Op::Font(0.5).step(up), Some(Op::Font(d)) if d == sign * 0.5));
+            assert!(matches!(Op::TabFont(0.5).step(up), Some(Op::TabFont(d)) if d == sign * 0.5));
+            assert!(matches!(Op::Padding(1.).step(up), Some(Op::Padding(d)) if d == sign));
+            assert!(
+                matches!(Op::Inset(Side::Right, 1.).step(up), Some(Op::Inset(Side::Right, d)) if d == sign)
+            );
+            assert!(Op::Close(1).step(up).is_none());
+        }
     }
 }

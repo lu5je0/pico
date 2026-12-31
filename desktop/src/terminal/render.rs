@@ -1,6 +1,7 @@
 //! Reconcile physical size and remote viewport before painting each frame.
 use super::geometry::{cursor_stroke, preview_scale};
 use super::*;
+use pico_raster::{background::MarginColors, grid::decorations};
 use std::sync::Weak;
 
 // Cache only fully shaped, single-glyph cells. A terminal uses fixed cell
@@ -237,19 +238,6 @@ fn covers_terminal(img: &vt::Placement, width: u32, height: u32) -> bool {
         && img.height >= height
 }
 
-fn paint_margins(w: &mut Window, outer: Bounds<Pixels>, inner: Bounds<Pixels>, color: u32) {
-    if color == PAPER || outer.is_empty() {
-        return;
-    }
-    let edges = |r: Bounds<Pixels>| [r.left(), r.top(), r.right(), r.bottom()];
-    for [l, t, r, b] in pico_raster::background::margins(edges(outer), edges(inner)) {
-        w.paint_quad(fill(
-            Bounds::from_corners(point(l, t), point(r, b)),
-            rgb(color),
-        ));
-    }
-}
-
 impl Pane {
     pub fn invalidate_grid(&mut self, cx: &mut Context<Self>) {
         self.frame = None;
@@ -259,8 +247,15 @@ impl Pane {
     pub(super) fn invalidate_copy_glyphs(&mut self) {
         self.glyphs.rows.clear();
     }
-    fn paint(&mut self, area: Bounds<Pixels>, w: &mut Window, cx: &mut Context<Self>) -> u32 {
+    fn paint(
+        &mut self,
+        area: Bounds<Pixels>,
+        hovered: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<MarginColors> {
         self.owner_window = Some(w.window_handle());
+        self.link_hover = None;
         self.repaint.begin_paint();
         let zoom = w.scale_factor().max(1.);
         let snap = |n: f32| (n * zoom).round() / zoom;
@@ -283,7 +278,7 @@ impl Pane {
                     self.resize_retry = true;
                     w.request_animation_frame();
                 }
-                return PAPER;
+                return None;
             }
             self.resize_retry = false;
             self.grid = dims;
@@ -319,7 +314,7 @@ impl Pane {
                     });
                 })
                 .detach();
-                return PAPER;
+                return None;
             }
             self.start(cx);
         }
@@ -334,8 +329,6 @@ impl Pane {
         };
         let (cw, ch, fs) = (cw * fit, ch * fit, fs * fit);
         let (view_cols, view_rows) = self.canvas_size();
-        // A persistent session can report a viewport even when we own it.
-        let follows_grid = !self.previewing() && fit == 1.;
         let (used_w, used_h) = (cw * view_cols as f32, ch * view_rows as f32);
         let area = Bounds::new(
             point(
@@ -345,7 +338,6 @@ impl Pane {
                     used_w,
                     zoom,
                     [self.insets.left, self.insets.right],
-                    (follows_grid && view_cols == cols && cols < 512).then_some(cw),
                 )),
                 px(pico_raster::grid::origin(
                     area.top().into(),
@@ -353,7 +345,6 @@ impl Pane {
                     used_h,
                     zoom,
                     [self.insets.top, self.insets.bottom],
-                    (follows_grid && view_rows == rows && rows < 512).then_some(ch),
                 )),
             ),
             size(px(used_w), px(used_h)),
@@ -364,16 +355,19 @@ impl Pane {
         self.cell = (cw, ch);
         let focused = self.focus.is_focused(w) && w.is_window_active();
         let copying = self.copy_mode.is_some();
+        let hover_cell = if hovered {
+            self.hover_cell(w.mouse_position(), w.modifiers().shift)
+        } else {
+            None
+        };
         let frame = if let Some(mode) = self.copy_mode.as_mut() {
             mode.frame(view_cols, view_rows)
         } else {
             self.frame.get_or_insert_with(|| self.vt.frame())
         };
-        let margin_color = if self.adaptive_background {
-            frame.margin_color
-        } else {
-            PAPER
-        };
+        self.link_hover = hover_cell
+            .and_then(|i| frame.web_link(i))
+            .map(|link| link.cells);
         let cursor = frame.cursor_span(focused, !self.preedit.is_empty());
         self.textures
             .sync(&frame.images, |image| cx.drop_image(image, Some(w)));
@@ -442,53 +436,33 @@ impl Pane {
                 }
             });
             images(w, -1073741824, -1);
+            let scale = w.scale_factor();
             let mut paint_cursor = |span: vt::CursorSpan, color| {
-                let mut r = rect(span.x, span.y, span.cols);
-                match span.kind {
-                    CursorKind::Preedit => {}
-                    CursorKind::Outline => {
-                        // Four solid pixel-aligned strips keep a hollow, full-height
-                        // cursor even at fractional scale, without covering the glyph.
-                        let scale = w.scale_factor();
-                        let t = px((scale.round().max(1.) / scale).min(cw / 2.).min(ch / 2.));
-                        for (x, y, dx, dy) in [
-                            (r.left(), r.top(), r.size.width, t),
-                            (r.left(), r.bottom() - t, r.size.width, t),
-                            (r.left(), r.top() + t, t, r.size.height - 2. * t),
-                            (r.right() - t, r.top() + t, t, r.size.height - 2. * t),
-                        ] {
-                            w.paint_quad(fill(Bounds::new(point(x, y), size(dx, dy)), rgb(color)));
-                        }
-                    }
-                    kind => {
-                        if kind == CursorKind::Beam {
-                            r.size.width = px(cw.min(cursor_stroke(1.5, w.scale_factor())));
-                        } else if kind == CursorKind::Underline {
-                            let thickness = ch.min(cursor_stroke(2., w.scale_factor()));
-                            r.origin.y += px(ch - thickness);
-                            r.size.height = px(thickness);
-                        }
-                        w.paint_quad(fill(r, rgb(color)));
-                    }
-                }
+                let r = rect(span.x, span.y, span.cols);
+                span.kind.paint(
+                    [
+                        r.left().into(),
+                        r.top().into(),
+                        r.size.width.into(),
+                        r.size.height.into(),
+                    ],
+                    cursor_stroke(1.5, scale),
+                    cursor_stroke(2., scale),
+                    cursor_stroke(1., scale),
+                    |[x, y, dx, dy]| {
+                        w.paint_quad(fill(
+                            Bounds::new(point(px(x), px(y)), size(px(dx), px(dy))),
+                            rgb(color),
+                        ))
+                    },
+                );
             };
             for extra in frame.extras.iter() {
-                let i = extra.cell as usize;
-                let kind = match (focused, extra.kind & 3) {
-                    (false, _) => CursorKind::Outline,
-                    (_, 1) => CursorKind::Beam,
-                    (_, 2) => CursorKind::Underline,
-                    _ => CursorKind::Block,
-                };
-                paint_cursor(
-                    vt::CursorSpan {
-                        x: i % cols,
-                        y: i / cols,
-                        cols: if extra.kind & 4 != 0 { 2 } else { 1 },
-                        kind,
-                    },
-                    extra.fill,
-                );
+                let mut span = vt::CursorSpan::extra(extra.cell as usize, cols, extra.kind);
+                if !focused {
+                    span.kind = CursorKind::Outline;
+                }
+                paint_cursor(span, extra.fill);
             }
             if let Some(span) = cursor {
                 paint_cursor(span, 0xecdbb2);
@@ -517,9 +491,13 @@ impl Pane {
             w.paint_layer(area, |w| {
                 for (y, cells) in frame.cells.chunks(cols).enumerate() {
                     let mut cached = self.glyphs.rows[y].take();
-                    // Inverted cells are transient. Never retain them as plain
-                    // text when the cursor moves or selection is released.
-                    let transient = cursor.is_some_and(|c| c.y == y && c.kind == CursorKind::Block)
+                    // Do not replay a selection, cursor or hovered link as plain text.
+                    let link = self
+                        .link_hover
+                        .as_ref()
+                        .filter(|s| s.start < (y + 1) * cols && s.end > y * cols);
+                    let transient = link.is_some()
+                        || cursor.is_some_and(|c| c.y == y && c.kind == CursorKind::Block)
                         || !frame.extras.is_empty()
                         || sel
                             .as_ref()
@@ -585,19 +563,23 @@ impl Pane {
                                 cx,
                             );
                         }
-                        if decorated {
+                        if decorated || link.is_some() {
                             for (x, c) in cells.iter().enumerate() {
-                                if c.flags & 28 == 0 || c.flags & 16 != 0 || c.text.is_empty() {
+                                if c.flags & 16 != 0 || c.text.is_empty() {
                                     continue;
                                 }
-                                for (mask, offset) in [(4, ch - 2.), (8, ch * 0.54)] {
-                                    if c.flags & mask != 0 {
-                                        for col in x..(x + c.glyph_width()).min(cols) {
-                                            let mut r = rect(col, y, 1);
-                                            r.origin.y += px(offset);
-                                            r.size.height = px(1.);
-                                            w.paint_quad(fill(r, rgb(colors(col).0)));
-                                        }
+                                let flags = c.flags
+                                    | if link.is_some_and(|s| s.contains(&(y * cols + x))) {
+                                        4
+                                    } else {
+                                        0
+                                    };
+                                for offset in decorations(flags, ch, 1.) {
+                                    for col in x..(x + c.glyph_width()).min(cols) {
+                                        let mut r = rect(col, y, 1);
+                                        r.origin.y += px(offset);
+                                        r.size.height = px(1.);
+                                        w.paint_quad(fill(r, rgb(colors(col).0)));
                                     }
                                 }
                             }
@@ -653,7 +635,35 @@ impl Pane {
             w.paint_quad(fill(r, rgb(0xebdcb2)));
             let _ = line.paint(r.origin + point(px(2.), px(0.)), px(ch), w, cx);
         }
-        margin_color
+        self.adaptive_background.then(|| {
+            if covered {
+                MarginColors::solid(frame.margins.base)
+            } else {
+                frame.margins.clone()
+            }
+        })
+    }
+
+    fn paint_margins(&self, w: &mut Window, bounds: Bounds<Pixels>, margins: &MarginColors) {
+        let outer = w.content_mask().bounds;
+        if outer.is_empty() {
+            return;
+        }
+        let edges = |r: Bounds<Pixels>| [r.left(), r.top(), r.right(), r.bottom()];
+        margins.paint(
+            edges(outer),
+            edges(bounds.intersect(&self.bounds)),
+            |row| self.bounds.top() + px(self.cell.1 * row as f32),
+            |[l, t, r, b], color| {
+                // The pane already paints PAPER beneath the grid and margins.
+                if color != PAPER {
+                    w.paint_quad(fill(
+                        Bounds::from_corners(point(l, t), point(r, b)),
+                        rgb(color),
+                    ));
+                }
+            },
+        );
     }
 }
 impl Render for Pane {
@@ -686,6 +696,14 @@ impl Render for Pane {
                     p.moved(e, w, cx);
                 }
             }))
+            .on_hover(cx.listener(|p, over: &bool, _, cx| {
+                if !*over && p.link_hover.is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|p, _, w, cx| {
+                p.update_link_hover(w.mouse_position(), w.modifiers().shift, cx);
+            }))
             .on_drop(cx.listener(Self::drop_files))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .child(
@@ -701,15 +719,19 @@ impl Render for Pane {
                         }
                         w.paint_dynamic_canvas(&pixels, cx, move |w, cx| {
                             entity.update(cx, |p, cx| {
-                                let color = w
-                                    .with_content_mask(Some(ContentMask { bounds }), |w| {
-                                        p.paint(bounds, w, cx)
+                                let margins =
+                                    w.with_content_mask(Some(ContentMask { bounds }), |w| {
+                                        p.paint(
+                                            bounds,
+                                            w.is_window_hovered() && hitbox.is_hovered(w),
+                                            w,
+                                            cx,
+                                        )
                                     });
-                                // Keep default cells and transparent images on PAPER.
-                                let outer = w.content_mask().bounds;
-                                paint_margins(w, outer, bounds.intersect(&p.bounds), color);
-                                p.link_hover = p.link_at(w.mouse_position()).is_some();
-                                if p.link_hover {
+                                if let Some(margins) = margins {
+                                    p.paint_margins(w, bounds, &margins);
+                                }
+                                if p.link_hover.is_some() {
                                     w.set_cursor_style(CursorStyle::PointingHand, &hitbox);
                                 }
                             })
@@ -739,7 +761,7 @@ impl Render for Pane {
                 )
             })
             .when_some(self.transfer_card(cx), |node, card| node.child(card))
-            .when_some(self.exit.clone(), |node, reason| {
+            .when_some(self.exit.as_ref(), |node, reason| {
                 node.child(
                     div()
                         .absolute()
@@ -752,7 +774,7 @@ impl Render for Pane {
                         .text_sm()
                         .text_color(rgb(0xfcc73c))
                         .child(if self.end_request() {
-                            reason
+                            reason.to_string()
                         } else {
                             format!("{}   ·   Enter 重连", reason)
                         }),

@@ -168,7 +168,11 @@ impl Field {
     }
 
     pub fn search(cx: &mut Context<Self>) -> Self {
-        let mut field = Self::new(String::new(), "搜索主机名、地址或用户名", cx);
+        Self::inline_search(String::new(), "搜索主机名、地址或用户名", cx)
+    }
+
+    pub(super) fn inline_search(value: String, placeholder: &str, cx: &mut Context<Self>) -> Self {
+        let mut field = Self::new(value, placeholder, cx);
         field.inline = true;
         field
     }

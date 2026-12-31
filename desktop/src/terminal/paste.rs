@@ -408,6 +408,7 @@ impl Pane {
                                     Transfer::Finished {
                                         id,
                                         success: result.is_ok(),
+                                        saved: None,
                                         detail: result.err().map_or_else(
                                             || "已粘贴路径".into(),
                                             |e| format!("{e:#}"),

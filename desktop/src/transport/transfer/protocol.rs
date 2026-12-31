@@ -1,7 +1,7 @@
 //! Desktop adapter for the shared protocol. Only a matching dialog supplies
 //! a path. A completed download is published atomically, after verification.
 use super::{Event, Transfer};
-use pico_core::zmodem::{BAD, Host, IO, Protocol, Result, filename};
+use pico_core::zmodem::{Host, IO, Protocol, Result, filename};
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
@@ -22,6 +22,7 @@ pub(super) struct Wire<'a> {
 struct Files {
     source: Option<File>,
     target: Option<(NamedTempFile, PathBuf)>,
+    saved: Option<PathBuf>,
     progress: Option<Instant>,
     speed: Speed,
 }
@@ -105,8 +106,8 @@ impl Session {
         self.drive(w, |protocol, host| protocol.start(host))
     }
     pub fn choose(&mut self, path: &Path, w: &mut Wire) -> Result<()> {
-        if !self.picking() || !path.is_absolute() {
-            return Err(BAD);
+        if !path.is_absolute() {
+            return Err("请选择绝对路径");
         }
         let base = filename(
             path.file_name()
@@ -150,6 +151,7 @@ impl Session {
             id: self.id,
             success,
             detail: problem.map_or_else(|| self.protocol.success_message(), str::to_owned),
+            saved: self.files.saved.filter(|_| success),
         }));
     }
 }
@@ -197,8 +199,9 @@ impl Host for DesktopHost<'_> {
         } else {
             let (file, path) = self.files.target.take().ok_or(IO)?;
             file.as_file().sync_all().map_err(|_| IO)?;
-            file.persist_noclobber(path)
+            file.persist_noclobber(&path)
                 .map_err(|_| "保存失败，目标已存在或不可写")?;
+            self.files.saved = Some(path);
         }
         Ok(())
     }
@@ -229,6 +232,32 @@ impl Host for DesktopHost<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_publication_never_offers_the_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("taken.txt");
+        let mut session = Session::new(b'S');
+        session.files.target = Some((NamedTempFile::new_in(dir.path()).unwrap(), path.clone()));
+        std::fs::write(&path, "existing").unwrap();
+        let mut wire = Wire {
+            pending: &mut VecDeque::new(),
+            events: &mut Vec::new(),
+        };
+        let error = session
+            .drive(&mut wire, |_, host| host.commit(false))
+            .unwrap_err();
+        session.finish(Some(error), false, &mut wire);
+        assert!(matches!(
+            wire.events.as_slice(),
+            [Event::Transfer(Transfer::Finished {
+                success: false,
+                saved: None,
+                ..
+            })]
+        ));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "existing");
+    }
 
     #[test]
     fn rate_uses_recent_bytes_then_total_average() {

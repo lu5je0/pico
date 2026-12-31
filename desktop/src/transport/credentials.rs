@@ -1,7 +1,5 @@
 //! Passwords are opt-in. Only opaque references are serialized. Use the system
 //! credential store and a private askpass socket, never command lines or env.
-#[cfg(target_os = "linux")]
-use super::linux;
 use super::{
     Relay, SshHost,
     linux::{Terminal, Worker},
@@ -25,10 +23,12 @@ use std::{fs, os::fd::AsRawFd};
 
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "linux")]
+mod secret_service;
 mod vault;
 #[cfg(target_os = "macos")]
-use macos::{keyring, peer, unlocked, verify_parent};
+use macos::{peer, verify_parent};
+use vault::{Access, Keychain, Vault};
 
 const ASKPASS_SOCKET: &str = "PAWSSH_ASKPASS_SOCKET_V1";
 
@@ -45,16 +45,8 @@ fn endpoint(host: &SshHost) -> String {
 }
 
 fn reference(host: &SshHost, credential: &str) -> Result<String> {
-    // Old references may contain a trailing gateway hash. Keep every byte of
-    // the original reference as part of the keyring key.
-    let (id, suffix) = credential.split_once(':').unwrap_or((credential, ""));
     ensure!(
-        id.len() == 32
-            && (credential.len() == 32 || suffix.len() == 64)
-            && id
-                .bytes()
-                .chain(suffix.bytes())
-                .all(|b| b.is_ascii_hexdigit()),
+        credential.len() == 32 && credential.bytes().all(|b| b.is_ascii_hexdigit()),
         "密码引用无效"
     );
     Ok(format!(
@@ -63,17 +55,43 @@ fn reference(host: &SshHost, credential: &str) -> Result<String> {
     ))
 }
 
-#[cfg(target_os = "linux")]
-fn keyring(owner: Option<&Worker>, action: &str, record: &str, input: &[u8]) -> Result<Vec<u8>> {
-    let mut cmd = Command::new(option_env!("PAWSSH_KEYRING").unwrap_or("secret-tool"));
-    cmd.arg(action);
-    if action == "store" {
-        cmd.arg("--label=pico SSH password");
+// Both backends use one system entry. A foreground request can ask for
+// authorization, while discovery must respect its deadline and never unlock.
+const MASTER: &str = "pico SSH vault";
+const ACCOUNT: &str = "master-v1";
+
+struct System<'a> {
+    worker: Option<&'a Worker>,
+    deadline: Option<Instant>,
+}
+
+impl System<'_> {
+    fn check(&self) -> Result<()> {
+        if let Some(worker) = self.worker {
+            worker.running()?;
+        }
+        ensure!(
+            self.deadline.is_none_or(|end| Instant::now() < end),
+            "读取凭据超时"
+        );
+        Ok(())
     }
-    cmd.args(["application", "pawssh", "record", record]);
-    linux::communicate(owner, cmd, input, Instant::now() + Duration::from_secs(15)).map_err(|_| {
-        anyhow::anyhow!("系统密钥环不可用或凭据失效，请检查 Secret Service 和 secret-tool")
-    })
+}
+
+impl Keychain for System<'_> {
+    fn master(&self, access: Access, create: bool) -> Result<Password> {
+        self.check()?;
+        let key = self.load_master(access, create)?;
+        self.check()?;
+        Ok(key)
+    }
+}
+
+fn passwords(worker: Option<&Worker>, deadline: Option<Instant>) -> Vault<System<'_>> {
+    Vault {
+        path: crate::config::servers_path().with_file_name("credentials-v1.json"),
+        keychain: System { worker, deadline },
+    }
 }
 
 fn check_password(bytes: &[u8]) -> Result<()> {
@@ -91,13 +109,13 @@ pub fn save_password(host: &SshHost, password: &str) -> Result<String> {
     ssh::validate(host, None, &Relay::Off)?;
     check_password(password.as_bytes())?;
     let id = session_id();
-    keyring(None, "store", &reference(host, &id)?, password.as_bytes())?;
+    passwords(None, None).store(&reference(host, &id)?, password.as_bytes())?;
     Ok(id)
 }
 
 pub fn clear_password(host: &SshHost) -> Result<()> {
     if !host.credential.is_empty() {
-        keyring(None, "clear", &reference(host, &host.credential)?, &[])?;
+        passwords(None, None).clear(&reference(host, &host.credential)?)?;
     }
     Ok(())
 }
@@ -114,19 +132,8 @@ impl Drop for Password {
 }
 
 pub(super) fn lookup(worker: &Worker, host: &SshHost) -> Result<Password> {
-    let mut value = Password(keyring(
-        Some(worker),
-        "lookup",
-        &reference(host, &host.credential)?,
-        &[],
-    )?);
-    // A local authorization sheet can outlive the tab which requested it.
-    worker.running()?;
-    if value.0.last() == Some(&b'\n') {
-        value.0.pop();
-    }
-    check_password(&value.0)?;
-    Ok(value)
+    let key = reference(host, &host.credential)?;
+    passwords(Some(worker), None).read(&key, Access::Login)
 }
 
 // Background probes never ask the user to unlock a keychain.
@@ -144,59 +151,14 @@ pub(super) fn silent(host: &SshHost, deadline: Instant) -> Option<Password> {
         }
         retry.insert(key.clone(), now + Duration::from_secs(30));
     }
-    #[cfg(target_os = "macos")]
-    let secret = unlocked(&key, deadline)?;
-    #[cfg(target_os = "linux")]
-    let secret = unlocked(None, &key, deadline)?;
+    let secret = passwords(None, Some(deadline))
+        .read(&key, Access::Discovery)
+        .ok()?;
     RETRY
         .lock()
         .ok()?
         .insert(key, now + Duration::from_secs(300));
     Some(secret)
-}
-
-// A new jump login is a foreground request. On macOS, allow Keychain UI
-// and keep the authorized result even when unlocking takes several seconds.
-#[cfg(target_os = "macos")]
-pub(super) use lookup as jump_password;
-
-#[cfg(target_os = "linux")]
-pub(super) fn jump_password(worker: &Worker, host: &SshHost) -> Result<Password> {
-    let key = reference(host, &host.credential)?;
-    unlocked(Some(worker), &key, Instant::now() + Duration::from_secs(2)).context("目标密码不可用")
-}
-
-#[cfg(target_os = "linux")]
-fn unlocked(owner: Option<&Worker>, key: &str, deadline: Instant) -> Option<Password> {
-    let mut cmd = Command::new(option_env!("PAWSSH_KEYRING").unwrap_or("secret-tool"));
-    cmd.env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C").args([
-        "search",
-        "application",
-        "pawssh",
-        "record",
-        key,
-    ]);
-    let deadline = deadline.min(Instant::now() + Duration::from_secs(2));
-    let response = Password(linux::communicate(owner, cmd, &[], deadline).ok()?);
-    parse_search(&response.0)
-}
-
-#[cfg(target_os = "linux")]
-fn parse_search(bytes: &[u8]) -> Option<Password> {
-    let mut fields = bytes.split(|&b| b == b'\n');
-    let header = fields.next()?;
-    if !header.starts_with(b"[")
-        || !header.ends_with(b"]")
-        || !matches!(
-            fields.next()?,
-            b"label = pico SSH password" | b"label = PawSSH SSH password"
-        )
-    {
-        return None;
-    }
-    let secret = fields.next()?.strip_prefix(b"secret = ")?;
-    check_password(secret).ok()?;
-    Some(Password(secret.to_vec()))
 }
 
 pub(super) fn authenticated(host: &SshHost) {
@@ -335,19 +297,8 @@ pub(super) fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
     #[test]
-    fn silent_keyring_read_only_uses_unlocked_values() {
-        let unlocked = "[/1]\nlabel = PawSSH SSH password\nsecret =   空 格  \ncreated = date\n";
-        assert_eq!(
-            parse_search(unlocked.as_bytes()).unwrap().0,
-            "  空 格  ".as_bytes()
-        );
-        assert!(parse_search(b"[/1]\nlabel = PawSSH SSH password\ncreated = date\n").is_none());
-        assert!(parse_search(b"").is_none());
-    }
-    #[test]
-    fn ordinary_and_legacy_references_still_bind_the_target() {
+    fn vault_references_bind_the_target() {
         let mut target = SshHost {
             host: "server".into(),
             user: "dev".into(),
@@ -358,12 +309,13 @@ mod tests {
             reference(&target, &target.credential).unwrap(),
             "44110a0618f5ee7cf86852acc4f263af96e4f3acfdfaf0e8d214c9fda5f9df36"
         );
-        target.credential.push(':');
-        target.credential.push_str(&"b".repeat(64));
         let key = reference(&target, &target.credential).unwrap();
-        assert_eq!(
-            key,
-            "e34f314a9b7f7dadccbfd33d2945c00cbc061fa69268972a1cffc7722ce8ae7a"
+        assert!(
+            reference(
+                &target,
+                &format!("{}:{}", target.credential, "b".repeat(64))
+            )
+            .is_err()
         );
         target.user = "root".into();
         assert_ne!(key, reference(&target, &target.credential).unwrap());

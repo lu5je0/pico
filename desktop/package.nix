@@ -14,7 +14,6 @@
   fontconfig,
   vulkan-loader,
   wayland,
-  libsecret,
   openssh,
   xdg-utils,
   makeWrapper,
@@ -172,9 +171,6 @@ stdenv.mkDerivation (
       cp -a ${cargoArtifacts} target
       chmod -R u+w target
     ''
-    + lib.optionalString linux ''
-      export PAWSSH_KEYRING=${lib.getExe' libsecret "secret-tool"}
-    ''
     + lib.optionalString mac ''
       mkdir -p third_party/ghostty/macos-universal
       unzip -p ${ghostty} ghostty-vt.xcframework/macos-arm64_x86_64/libghostty-vt.a \
@@ -196,7 +192,6 @@ stdenv.mkDerivation (
           wrapProgram "$out/bin/pico" --prefix PATH : "${
             lib.makeBinPath [
               openssh
-              libsecret
               xdg-utils
             ]
           }"

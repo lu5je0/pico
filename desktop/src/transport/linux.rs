@@ -1,7 +1,7 @@
 //! One worker owns the PTY master, the SSH processes and their lifetime.
 //! The UI only enqueues input and wakes poll(2); it never waits on terminal I/O.
 use super::{
-    Event, Relay, Target, control, local,
+    Event, ExitReason, Relay, Target, control, local,
     transfer::{Filter, Scope},
 };
 use anyhow::{Context, Result, ensure};
@@ -71,7 +71,7 @@ fn size(cols: u16, rows: u16, width: u16, height: u16) -> Size {
 enum Action {
     Input(Vec<u8>),
     Resize(Size),
-    Choose(u64, Option<PathBuf>),
+    Choose(u64, Result<Option<PathBuf>>),
     Cancel(u64),
 }
 
@@ -127,7 +127,7 @@ impl Pty {
                     Target::Ssh { host, jump, relay } => worker.ssh(&host, jump.as_ref(), &relay),
                 };
                 worker.state.local_pid.store(0, Ordering::Release);
-                let reason = result.unwrap_or_else(|err| format!("{err:#}"));
+                let reason = result.unwrap_or_else(|err| ExitReason::Failed(format!("{err:#}")));
                 let _ = worker.emit(Event::Exit(reason));
                 worker.state.closing.store(true, Ordering::Release);
             })?;
@@ -179,7 +179,7 @@ impl Pty {
         }
     }
 
-    pub fn choose_file(&self, id: u64, path: Option<PathBuf>) {
+    pub fn choose_file(&self, id: u64, path: Result<Option<PathBuf>>) {
         if self.actions.send(Action::Choose(id, path)).is_ok() {
             self.wake();
         }
@@ -484,7 +484,7 @@ impl Worker {
         cwd: Option<&Path>,
         relay: &Relay,
         launch: Option<Box<control::Launch>>,
-    ) -> Result<String> {
+    ) -> Result<ExitReason> {
         self.running()?;
         let id = match relay {
             Relay::Auto(id) | Relay::Resume(id) => Some(id.clone()),
@@ -501,7 +501,7 @@ impl Worker {
             Relay::Off => {}
             Relay::End(id) => {
                 local::stop_local(id)?;
-                return Ok("本地会话已结束".into());
+                return Ok(ExitReason::LocalEnded);
             }
             Relay::Auto(id) | Relay::Resume(id) => {
                 let resuming = matches!(relay, Relay::Resume(_));
@@ -522,7 +522,7 @@ impl Worker {
                             link.socket.set_nonblocking(true)?;
                             let mut stream = File::from(std::os::fd::OwnedFd::from(link.socket));
                             self.pump(&mut stream, None, None, Scope::Viewport, link.tty.as_ref())?;
-                            Ok("本地会话已结束".into())
+                            Ok(ExitReason::LocalEnded)
                         })();
                         if self.ending()
                             && let Err(err) = local::stop_local(id)
@@ -561,7 +561,12 @@ impl Worker {
         self.direct(cmd, cwd, false)
     }
 
-    fn direct(&mut self, mut cmd: Command, cwd: Option<&Path>, program: bool) -> Result<String> {
+    fn direct(
+        &mut self,
+        mut cmd: Command,
+        cwd: Option<&Path>,
+        program: bool,
+    ) -> Result<ExitReason> {
         #[cfg(target_os = "macos")]
         if env::var_os("LANG").is_none() {
             cmd.env("LANG", "en_US.UTF-8");
@@ -578,7 +583,7 @@ impl Worker {
             .local_pid
             .store(tty.process.0.id() as i32, Ordering::Release);
         let Some(status) = self.interact(&mut tty, None, Scope::Local)? else {
-            return Ok("本地会话已结束".into());
+            return Ok(ExitReason::LocalEnded);
         };
         if let Some(parent) = self.parent.take() {
             use std::os::unix::process::ExitStatusExt;
@@ -588,9 +593,9 @@ impl Worker {
             parent.reply(&serde_json::json!({"exit":code}));
         }
         Ok(if status.success() {
-            "本地会话已结束".into()
+            ExitReason::LocalEnded
         } else {
-            format!("本地 shell 已退出 · {status}")
+            ExitReason::ShellExited(status)
         })
     }
 

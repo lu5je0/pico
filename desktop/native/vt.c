@@ -440,7 +440,7 @@ static PicoSample mc_sample(const void *cells, size_t i) {
 
 const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
     uint16_t cols = v->size.columns, rows = v->size.rows;
-    *info = (FrameInfo){.cols=cols, .rows=rows, .x=UINT16_MAX};
+    *info = (FrameInfo){.cols=cols, .rows=rows};
     if (rows > sizeof(info->dirty) * 8) return NULL;
     size_t count = (size_t)cols * rows;
     if (count != v->count) {
@@ -469,15 +469,10 @@ const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
         ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &v->row) != GHOSTTY_SUCCESS)
         return NULL;
     ghostty_terminal_get(v->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &info->pending_wrap);
-    if (cursor.visible && cursor.viewport_has_value && cursor.viewport_x < cols && cursor.viewport_y < rows) {
-        // DECSCUSR applies to the whole glyph. A CUP command or pending wrap
-        // can leave the real VT cursor on the second cell. Only normalize the
-        // drawing coordinate, preserving the PTY's reported cursor position.
-        info->x = cursor.viewport_x - (cursor.wide_tail && cursor.viewport_x > 0);
-        info->y = cursor.viewport_y;
-    }
-    info->shape = cursor.visual_style == GHOSTTY_CURSOR_STYLE_BAR ? 1 :
-                      cursor.visual_style == GHOSTTY_CURSOR_STYLE_UNDERLINE ? 2 : 0;
+    PicoCursor draw = pico_cursor(&cursor, cols, rows);
+    info->x = (uint16_t)draw.x;
+    info->y = (uint16_t)draw.y;
+    info->shape = draw.shape;
     if (redraw) {
         GhosttyRenderStateDirty all = GHOSTTY_RENDER_STATE_DIRTY_FULL;
         if (ghostty_render_state_set(v->render, GHOSTTY_RENDER_STATE_OPT_DIRTY, &all) != GHOSTTY_SUCCESS)

@@ -1,62 +1,184 @@
-//! Position a whole-cell grid inside the space left by pane insets.
+//! Position whole terminal cells in physical pixels, within the reserved insets.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cell {
+    /// A complete UTF-8 grapheme. Empty for unprinted cells and wide spacers.
+    pub text: String,
+    pub fg: u32,
+    pub bg: u32,
+    /// Bold, italic, underline, strike, spacer, wide lead, soft wrap after cell (bits 0 through 6).
+    pub flags: u8,
+}
+
+impl Cell {
+    /// A spacer can also be the last cell before a soft wrap. Only the
+    /// explicit wide lead flag proves a glyph occupies two columns.
+    pub fn glyph_width(&self) -> usize {
+        glyph_width(self.flags)
+    }
+}
+
+pub fn glyph_width(flags: u8) -> usize {
+    if flags & 32 != 0 { 2 } else { 1 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+    Block,
+    Beam,
+    Underline,
+    Outline,
+    Preedit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorSpan {
+    pub x: usize,
+    pub y: usize,
+    pub cols: usize,
+    pub kind: CursorKind,
+}
+
+impl CursorSpan {
+    pub fn new(x: usize, y: usize, columns: usize, flags: u8, kind: CursorKind) -> Self {
+        Self {
+            x,
+            y,
+            cols: glyph_width(flags).min(columns - x),
+            kind,
+        }
+    }
+
+    /// The extra-cursor protocol packs the wide bit above the shape.
+    pub fn extra(cell: usize, columns: usize, flags: u32) -> Self {
+        let x = cell % columns;
+        Self {
+            x,
+            y: cell / columns,
+            cols: (1 + ((flags >> 2) & 1) as usize).min(columns - x),
+            kind: CursorKind::from_shape(flags as u8),
+        }
+    }
+
+    pub fn inverts(self, x: usize, y: usize) -> bool {
+        self.kind == CursorKind::Block && y == self.y && (self.x..self.x + self.cols).contains(&x)
+    }
+}
+
+impl CursorKind {
+    pub fn from_shape(shape: u8) -> Self {
+        match shape & 3 {
+            1 => Self::Beam,
+            2 => Self::Underline,
+            _ => Self::Block,
+        }
+    }
+
+    /// Emit [left, top, width, height] in the caller's coordinate units.
+    pub fn paint(
+        self,
+        [x, y, w, h]: [f32; 4],
+        beam: f32,
+        underline: f32,
+        border: f32,
+        mut fill: impl FnMut([f32; 4]),
+    ) {
+        match self {
+            Self::Preedit => {}
+            Self::Block => fill([x, y, w, h]),
+            Self::Beam => fill([x, y, w.min(beam), h]),
+            Self::Underline => {
+                let t = h.min(underline);
+                fill([x, y + h - t, w, t]);
+            }
+            Self::Outline => {
+                let t = border.min(w / 2.).min(h / 2.);
+                fill([x, y, w, t]);
+                fill([x, y + h - t, w, t]);
+                if h > 2. * t {
+                    fill([x, y + t, t, h - 2. * t]);
+                    fill([x + w - t, y + t, t, h - 2. * t]);
+                }
+            }
+        }
+    }
+}
+
+/// Underline and strike positions relative to the top of a cell.
+pub fn decorations(flags: u8, height: f32, stroke: f32) -> impl Iterator<Item = f32> {
+    [(4, (height - 2. * stroke).max(0.)), (8, height * 0.54)]
+        .into_iter()
+        .filter_map(move |(mask, offset)| (flags & mask != 0).then_some(offset))
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            fg: 0xecdbb2,
+            bg: 0x252525,
+            flags: 0,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Edge {
     pub inset: f32,
-    // Part of the inset that can consume otherwise unused grid pixels.
-    extra: f32,
+    divider: bool,
 }
 
 impl Edge {
     pub fn new(padding: f32, safe: f32, divider: bool) -> Self {
-        if divider {
-            let inset = padding.max(safe);
-            Self {
-                inset,
-                extra: inset - padding,
-            }
+        let inset = if divider {
+            padding.max(safe)
         } else {
-            Self {
-                inset: padding + safe,
-                extra: 0.,
-            }
-        }
+            padding + safe
+        };
+        Self { inset, divider }
     }
 }
 
-/// The layout has already reserved each edge's minimum. Reconstruct the
-/// centered grid without the divider minimum, then shift it only as needed.
-/// Work in device pixels so an odd spare pixel stays on the trailing edge.
-pub fn origin(
-    start: f32,
-    available: f32,
-    used: f32,
-    scale: f32,
-    [first, last]: [Edge; 2],
-    cell: Option<f32>,
-) -> f32 {
+/// `start` and `available` already exclude the two minimum insets. On split
+/// axes, center across the full pane and clamp to those minima. This also
+/// divides the space released when a whole column or row no longer fits.
+/// Unsplit axes keep the requested outer insets and split only the remainder.
+pub fn origin(start: f32, available: f32, used: f32, scale: f32, [first, last]: [Edge; 2]) -> f32 {
     let spare = ((available - used) * scale).round().max(0.);
-    let leading = (first.extra * scale).round();
-    let trailing = (last.extra * scale).round();
-    let original = spare + leading + trailing;
-    let mut offset = (original / 2.).floor() - leading;
-    // If the minimum cost a whole cell, keep the reclaimed pixels away
-    // from that divider. A fixed remote viewport doesn't drop cells.
-    if let Some(pitch) = cell
-        && original >= (pitch * scale).round()
-    {
-        if leading > 0. && trailing == 0. {
-            offset = 0.;
-        } else if trailing > 0. && leading == 0. {
-            offset = spare;
-        }
-    }
+    let offset = if first.divider || last.divider {
+        let leading = (first.inset * scale).round();
+        let trailing = (last.inset * scale).round();
+        ((leading + spare + trailing) / 2.).floor() - leading
+    } else {
+        (spare / 2.).floor()
+    };
     ((start * scale).round() + offset.clamp(0., spare)) / scale
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_and_decorations_respect_glyph_and_grid_bounds() {
+        use super::{CursorKind, CursorSpan, decorations};
+        let cursor = |x| CursorSpan::new(x, 0, 4, 32, CursorKind::Block);
+        assert_eq!(cursor(1), CursorSpan::extra(1, 4, 4));
+        assert_eq!(cursor(3), CursorSpan::extra(3, 4, 4));
+        assert!(cursor(1).inverts(2, 0));
+        assert_eq!(cursor(3).cols, 1);
+        let mut rects = vec![];
+        for shape in [0, 1, 2] {
+            CursorKind::from_shape(shape).paint([4., 6., 16., 20.], 3., 2., 1., |r| rects.push(r));
+        }
+        assert_eq!(
+            rects,
+            [[4., 6., 16., 20.], [4., 6., 3., 20.], [4., 24., 16., 2.]]
+        );
+        assert_eq!(decorations(12, 20., 2.).collect::<Vec<_>>(), [16., 10.8]);
+        assert_eq!(decorations(4, 1., 2.).next(), Some(0.));
+        assert_eq!(decorations(32, 20., 1.).count(), 0);
+    }
 
     #[test]
     fn divider_consumes_padding_and_spare_pixels_before_moving_the_grid() {
@@ -68,7 +190,7 @@ mod tests {
             let outside = Edge::new(2., 0., false);
             let available = 113. - outside.inset - divider.inset;
             let used = (available / 10.).floor() * 10.;
-            let grid = |a: Edge, b| origin(a.inset, available, used, 1., [a, b], Some(10.));
+            let grid = |a: Edge, b| origin(a.inset, available, used, 1., [a, b]);
             assert_eq!(grid(divider, outside), safe.max(6.));
             assert_eq!(113. - grid(outside, divider) - used, safe.max(7.));
         }
@@ -88,7 +210,6 @@ mod tests {
                 used,
                 scale,
                 [first, Edge::default()],
-                Some(10.),
             );
             assert_eq!((x * scale).round(), expected);
         }
@@ -97,8 +218,60 @@ mod tests {
     #[test]
     fn opposing_dividers_share_spare_space_and_respect_both_minima() {
         let edges = [Edge::new(0., 6., true), Edge::new(0., 2., true)];
-        assert_eq!(origin(6., 101., 100., 1., edges, Some(10.)), 6.);
-        assert_eq!(origin(6., 101., 80., 1., edges, None), 14.);
-        assert_eq!(origin(6., 100., 100., 2., edges, Some(10.)), 6.);
+        assert_eq!(origin(6., 101., 100., 1., edges), 6.);
+        assert_eq!(origin(6., 101., 80., 1., edges), 14.);
+        assert_eq!(origin(6., 100., 100., 2., edges), 6.);
+    }
+
+    #[test]
+    fn retina_split_balances_the_status_line_with_a_lost_column() {
+        // 1498 physical pixels, 87 columns of 17 px. The 19 remaining pixels
+        // used to land 15/4 at the outer edge and divider, respectively.
+        for edges in [
+            [Edge::new(0., 1., false), Edge::new(0., 2., true)],
+            [Edge::new(0., 2., true), Edge::new(0., 1., false)],
+            [Edge::new(0., 2., false), Edge::new(0., 2., true)],
+        ] {
+            let available = 749. - edges[0].inset - edges[1].inset;
+            let x = origin(57. + edges[0].inset, available, 739.5, 2., edges);
+            let left = (x - 57.) * 2.;
+            assert_eq!((left, 1498. - left - 1479.), (9., 10.));
+        }
+    }
+
+    #[test]
+    fn split_centers_across_cell_boundaries_without_crossing_either_minimum() {
+        for scale in [1., 1.5, 2.] {
+            for (a, b) in [(false, true), (true, false), (true, true)] {
+                for (first, last) in [(0., 2.), (4., 4.), (16., 3.), (3., 16.)] {
+                    let edges = [Edge::new(2., first, a), Edge::new(2., last, b)];
+                    let l = (edges[0].inset * scale).round();
+                    let r = (edges[1].inset * scale).round();
+                    for span in 130..230 {
+                        let available = span as f32 - l - r;
+                        for pitch in [17., 37.] {
+                            let used = (available / pitch).floor() * pitch;
+                            let left =
+                                (origin(l / scale, available / scale, used / scale, scale, edges)
+                                    * scale)
+                                    .round();
+                            let right = span as f32 - used - left;
+                            assert!(left >= l && right >= r);
+                            assert!(
+                                (left - right).abs() <= 1.
+                                    || left == l && left > right
+                                    || right == r && right > left
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsplit_axis_preserves_asymmetric_outer_insets() {
+        let edges = [Edge::new(2., 10., false), Edge::new(2., 0., false)];
+        assert_eq!(origin(12., 109., 100., 1., edges), 16.);
     }
 }

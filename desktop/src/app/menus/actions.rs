@@ -17,18 +17,9 @@ impl Desktop {
         use Op::*;
         match op {
             Local(cwd) => self.local(cwd, None, w, cx),
-            Back => match self.overlay {
-                Layer::MoveGroup(anchor) => self.popup(Layer::TabMenu(anchor), w, cx),
-                Layer::Gateways => self.popup(Layer::Host, w, cx),
-                Layer::Sessions | Layer::Hosts | Layer::Appearance => {
-                    self.popup(Layer::Settings, w, cx)
-                }
-                Layer::Host | Layer::Install(_) | Layer::Delete(_) => {
-                    self.popup(Layer::Hosts, w, cx)
-                }
-                Layer::End(..) => self.popup(Layer::Sessions, w, cx),
-                Layer::SafeArea => self.popup(Layer::Appearance, w, cx),
-                _ => self.dismiss(w, cx),
+            Back => match self.overlay.parent(self.settings.tabs.vertical_tabs) {
+                Some(parent) => self.popup(parent, w, cx),
+                None => self.dismiss(w, cx),
             },
             Go(Layer::None) => self.dismiss(w, cx),
             Go(layer) => {
@@ -53,9 +44,6 @@ impl Desktop {
                 w,
                 cx,
             )?,
-            Expand(key) => {
-                self.expanded_group = (self.expanded_group.as_ref() != Some(&key)).then_some(key);
-            }
             ResumeGroup(group) => self.resume_group(group, w, cx)?,
             Resume(source, token) => self.resume_session(source, token, w, cx)?,
             Edit(None) => self.edit_host(None, w, cx),
@@ -121,8 +109,12 @@ impl Desktop {
                 self.dissolve_group(id, cx)?;
                 self.dismiss(w, cx)
             }
-            AssignGroup(name) => {
-                self.tabs[self.tab].sidebar_group = name;
+            AssignGroup(key, name) => {
+                let i = self.tab_index(key).context("标签已关闭")?;
+                if !self.settings.tabs.custom_tab_groups {
+                    self.apply(CustomGroups(true), w, cx)?;
+                }
+                self.tabs[i].sidebar_group = name;
                 self.dismiss(w, cx)
             }
             SaveName => {
@@ -151,12 +143,8 @@ impl Desktop {
                         "请填写 1–48 个字符的名称，不能使用「未分组」"
                     );
                     match target {
-                        NameTarget::NewGroup(key) => {
-                            let i = self
-                                .tabs
-                                .iter()
-                                .position(|t| t.key == key)
-                                .context("标签已关闭")?;
+                        NameTarget::NewGroup { key, .. } => {
+                            let i = self.tab_index(key).context("标签已关闭")?;
                             anyhow::ensure!(
                                 !self
                                     .tabs
@@ -177,7 +165,7 @@ impl Desktop {
             }
             Save(connect) => self.save_host(connect, w, cx)?,
             Font(_) | TabFont(_) | Padding(_) | AdaptiveBackground | Inset(..) | ResetInsets
-            | VerticalTabs | CustomGroups(_) | SidebarWidth(_) | StepResize | Vsync
+            | VerticalTabs(_) | CustomGroups(_) | SidebarWidth(_) | StepResize | Vsync
             | LocalPersistence => {
                 let mut s = self.settings.clone();
                 match op {
@@ -191,14 +179,14 @@ impl Desktop {
                     }
                     ResetInsets => s.safe_area = config::Insets::default(),
                     CustomGroups(custom) => s.tabs.custom_tab_groups = custom,
-                    VerticalTabs => s.tabs.vertical_tabs = !s.tabs.vertical_tabs,
+                    VerticalTabs(vertical) => s.tabs.vertical_tabs = vertical,
                     SidebarWidth(cols) => s.tabs.sidebar_columns = cols,
                     StepResize => s.step_resize = !s.step_resize,
                     Vsync => s.vsync = !s.vsync,
                     LocalPersistence => s.local_persistence = !s.local_persistence,
                     _ => unreachable!(),
                 }
-                if matches!(op, VerticalTabs | CustomGroups(_) | SidebarWidth(_)) {
+                if matches!(op, VerticalTabs(_) | CustomGroups(_) | SidebarWidth(_)) {
                     s.save_tab_state()?;
                 } else {
                     s.save_preferences()?;
@@ -236,14 +224,15 @@ impl Desktop {
                 }
                 _ => {}
             },
-            Split(axis) => self.split(axis, w, cx),
-            NewTabAfter(key) => {
-                if let Some(i) = self.tabs.iter().position(|tab| tab.key == key) {
-                    self.group_add(i, i + 1, w, cx)?;
-                }
+            Split(key, axis) => {
+                self.split_tab(self.tab_index(key).context("标签已关闭")?, axis, w, cx)
             }
-            HideTab(key) => self.hide_tab(key, w, cx),
-            Close => self.close_tab(self.tab, w, cx),
+            NewTabAfter(key) => {
+                let i = self.tab_index(key).context("标签已关闭")?;
+                self.group_add(i, i + 1, w, cx)?;
+            }
+            HideTab(key) => self.hide_tab(self.tab_index(key).context("标签已关闭")?, w, cx),
+            Close(key) => self.close_tab(self.tab_index(key).context("标签已关闭")?, w, cx),
             Tab(n) => {
                 if self.overlay == Layer::Move {
                     let v = self.active();
@@ -255,7 +244,7 @@ impl Desktop {
                         }
                     }
                     self.tab = idx;
-                    self.insert(v, true, w, cx)
+                    self.insert(idx, v, true, w, cx)
                 } else {
                     self.switch(n, w, cx)
                 }

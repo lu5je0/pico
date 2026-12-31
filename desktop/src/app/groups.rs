@@ -10,9 +10,6 @@ pub(super) struct Member {
     pub token: String,
     pub layout: Layout,
     pub scope: String,
-    pub name: String,
-    pub creator: String,
-    pub online: bool,
 }
 impl Member {
     pub fn key(&self) -> String {

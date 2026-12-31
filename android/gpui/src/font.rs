@@ -1,7 +1,10 @@
 //! Font bytes belong to the APK once per process. FreeType faces and glyph
 //! caches belong to their GL thread and are destroyed with that thread.
 use jni_sys::{JNIEnv, jbyteArray, jclass, jobject};
-use pico_raster::{Rasterizer, STYLES};
+use pico_raster::{
+    Rasterizer, STYLES,
+    grid::{decorations, glyph_width},
+};
 use std::{cell::RefCell, sync::OnceLock};
 
 static FONTS: [OnceLock<Box<[u8]>>; STYLES] = [const { OnceLock::new() }; STYLES];
@@ -122,16 +125,13 @@ pub unsafe extern "system" fn Java_io_pico_android_GpuiGrid_renderMask(
         }
         // Decorations cover the cell, including spaces, independently of ink.
         if flags & 12 != 0 {
-            let end =
-                (pad + (cw * if flags & 32 != 0 { 2. } else { 1. }).round() as i32).min(width);
+            let end = (pad + (cw * glyph_width(flags as u8) as f32).round() as i32).min(width);
             let stroke = (px / 16.).round().max(1.) as i32;
-            for (flag, dy) in [(4, line - 2. * stroke as f32), (8, line * 0.54)] {
-                if flags & flag != 0 {
-                    let start = (pad + dy.round() as i32).max(0);
-                    for row in start..(start + stroke).min(height) {
-                        pixels[(row * width + pad) as usize..(row * width + end) as usize]
-                            .fill(u32::MAX);
-                    }
+            for dy in decorations(flags as u8, line, stroke as f32) {
+                let start = pad + dy.round() as i32;
+                for row in start..(start + stroke).min(height) {
+                    pixels[(row * width + pad) as usize..(row * width + end) as usize]
+                        .fill(u32::MAX);
                 }
             }
             return 0;

@@ -3,6 +3,7 @@
 pub mod background;
 pub mod grid;
 mod lines;
+pub mod links;
 use freetype_sys as ft;
 use std::{collections::HashMap, ptr};
 

@@ -27,7 +27,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
     static { System.loadLibrary("pico_gpui"); }
     // Four input words per cell, replaced by up to two 28-byte instances per cell plus cursor.
     private static native long prepare(ByteBuffer buffer, int cols, int rows, float left, float top,
-        float cw, float ch, int tileWidth, int tileHeight, int pad, int cx, int cy, int cursorCols, int shape,
+        float cw, float ch, int tileWidth, int tileHeight, int pad, int cx, int cy, int cursorFlags, int shape,
         int stroke, int beam, int paper, int extraCount);
     private static native int registerFont(int style, byte[] data);
     private static native long renderMask(ByteBuffer buffer,int width,int height,int pad,
@@ -469,18 +469,9 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
         }
         glBindTexture(GL_TEXTURE_2D,atlas);
         if(f.font!=lastFont||f.cw!=lastW||f.ch!=lastH)resetAtlas(f,1024);
-        // Use the same lead cell for the dark glyph and its block. A spacer
-        // at a soft wrap has no wide lead to its left and stays one cell.
-        int cx=f.cells[0],cy=f.cells[1],shape=f.cells[2],cursorCols=1;
+        int cx=f.cells[0],cy=f.cells[1],shape=f.cells[2];
         if(f.composing||cx<0||cx>=f.cols||cy<firstRow||cy>=endRow)cx=-1;
-        if(cx>=0&&shape!=1){
-            int flags=4+5*(cy*f.cols+cx)+3;
-            if(cx>0&&(f.cells[flags]&SPACER)!=0&&(f.cells[flags-5]&WIDE)!=0){
-                cx--;
-                flags-=5;
-            }
-            if(cx+1<f.cols&&(f.cells[flags]&WIDE)!=0)cursorCols=2;
-        }
+        int cursorFlags=cx<0?0:f.cells[4+5*(cy*f.cols+cx)+3];
         int cursor=cx>=0&&shape==0?cy*f.cols+cx:-1;
         if(!populate(f,cursor)){
             glyphs.clear();
@@ -495,7 +486,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
         // are relative to the first word of this buffer.
         if(extraCount>0)words.put(f.extras);
         long counts=prepare(buffer,f.cols,endRow-firstRow,f.left,f.top+firstRow*f.ch,f.cw,f.ch,tileW,tileH,pad,
-            cx,cy-firstRow,cursorCols,shape,f.stroke,f.beam,Ui.BLACK,extraCount);
+            cx,cy-firstRow,cursorFlags,shape,f.stroke,f.beam,Ui.BLACK,extraCount);
         if(counts<0)throw new IllegalStateException("Invalid terminal grid");
         int n=(int)counts,backgrounds=(int)(counts>>>32);
         glBindBuffer(GL_ARRAY_BUFFER,instances);

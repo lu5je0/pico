@@ -10,11 +10,10 @@
           libs = with pkgs; [ fontconfig freetype libxkbcommon libxcb vulkan-loader wayland ];
         in {
           default = pkgs.mkShell {
-            nativeBuildInputs = with pkgs; [ cargo rustc pkg-config rustfmt libsecret ];
+            nativeBuildInputs = with pkgs; [ cargo rustc pkg-config rustfmt ];
             buildInputs = libs;
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libs;
             PAWSSH_RUNPATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.wayland ];
-            PAWSSH_KEYRING = "${pkgs.lib.getExe' pkgs.libsecret "secret-tool"}";
           };
         };
     in { devShells = nixpkgs.lib.genAttrs systems shell; };
