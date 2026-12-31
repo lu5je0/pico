@@ -1,4 +1,5 @@
 //! Tab strip, motion and window controls.
+mod bands;
 use super::*;
 use crate::app::{
     icons::icon,
@@ -10,6 +11,24 @@ const H: f32 = if MAC { 24. } else { 28. };
 const MENU_WIDTH: f32 = 35.;
 const MENU_GAP: f32 = 5.;
 const MIN_TAB: f32 = if MAC { 60. } else { 70. };
+
+fn tab_divider(scale: f32, center: f32, progress: f32, opacity: f32) -> AnyElement {
+    let height = 13. * progress;
+    // Rounding the two edges separately can turn identical lines into
+    // alternating one- and two-pixel strokes on the same display.
+    let physical = (1.5 * scale).round().max(1.);
+    let left = (center * scale - physical * 0.5).round() / scale;
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px((BAR_HEIGHT - height) * 0.5))
+        .h(px(height))
+        .w(px(physical / scale))
+        .rounded_full()
+        .bg(rgba(0xffffff25))
+        .opacity(progress * opacity)
+        .into_any_element()
+}
 
 #[cfg(target_os = "linux")]
 fn drag_svg(title: &str) -> String {
@@ -87,7 +106,7 @@ pub(super) fn tab_title(
     width: f32,
     em: f32,
     color: u32,
-    directory: Option<String>,
+    directory: Option<(String, u32)>,
 ) -> Div {
     let mask = spinner(&text);
     let mut title = div()
@@ -152,7 +171,7 @@ pub(super) fn tab_title(
     }
     title = title.child(div().whitespace_nowrap().child(text));
     let remaining = px(available - 8.) - line.width;
-    if let Some(mut path) = directory
+    if let Some((mut path, tint)) = directory
         && remaining >= px(em)
     {
         let shaped = shape(&path);
@@ -171,7 +190,7 @@ pub(super) fn tab_title(
             div()
                 .ml(px(6.))
                 .whitespace_nowrap()
-                .text_color(rgb(0xa69b87))
+                .text_color(rgb(tint))
                 .child(path),
         );
     }
@@ -191,6 +210,9 @@ impl Desktop {
                 tab.title(cx)
             },
             active: i == self.tab,
+            directory: None,
+            accent: 0xffb784,
+            divider: false,
             dot: if p.exit.is_some() {
                 Some(0xfe6142)
             } else if p.id.is_some() {
@@ -209,7 +231,6 @@ impl Desktop {
         i: usize,
         key: usize,
         x: f32,
-        step: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         chip.on_hover(cx.listener(move |s, over: &bool, _, cx| {
@@ -231,7 +252,9 @@ impl Desktop {
                     origin: x,
                     press: e.position,
                     start: i,
-                    width: step,
+                    slots: s.rail.positions.clone(),
+                    group: None,
+                    target: motion::GroupTarget::Keep,
                 });
                 cx.stop_propagation()
             }),
@@ -285,10 +308,11 @@ impl Desktop {
         let bg = if self.settings.tabs.vertical_tabs {
             sidebar::BACKGROUND
         } else if w.is_window_active() {
-            0x393a39
+            0x27272a
         } else {
-            0x2c2c2c
+            0x232326
         };
+        let recovery = self.session_dot(cx);
         let bar = div()
             .id("title")
             .relative()
@@ -326,17 +350,20 @@ impl Desktop {
             .child(
                 Self::menu_button(self.overlay == Layer::Settings)
                     .relative()
-                    .when_some(self.session_dot(cx), |d, color| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(3.))
-                                .right(px(2.))
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(rgb(color)),
-                        )
-                    })
+                    .when_some(
+                        recovery.filter(|_| self.settings.tabs.vertical_tabs),
+                        |d, color| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(3.))
+                                    .right(px(2.))
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(rgb(color)),
+                            )
+                        },
+                    )
                     .on_click(cx.listener(|s, _, w, cx| s.popup(Layer::Settings, w, cx))),
             )
             .child(div().w(px(MENU_GAP)).flex_shrink_0());
@@ -363,6 +390,7 @@ impl Desktop {
                 super::RAIL_LEFT - MENU_WIDTH - MENU_GAP,
                 edge,
                 BAR_HEIGHT,
+                0.,
             );
             let room =
                 (width - edge - if MAC { 22. } else { 106. } - if self.prefix { 68. } else { 0. })
@@ -388,13 +416,14 @@ impl Desktop {
         let count = self.tabs.len();
         let space = (width
             - super::RAIL_LEFT
-            - PLUS_WIDTH
-            - if cfg!(target_os = "macos") { 12. } else { 98. })
+            - 2. * PLUS_WIDTH
+            - GAP
+            - if MAC { 12. } else { 98. }
+            - if self.prefix { 68. } else { 0. })
         .max(MIN_TAB);
         let capacity = (((space + GAP) / (MIN_TAB + GAP)).floor() as usize)
             .max(1)
             .min(count);
-        let tw = ((space + GAP) / capacity as f32 - GAP).clamp(MIN_TAB, MAX_WIDTH);
         if self.tab < self.tab_start {
             self.tab_start = self.tab
         }
@@ -402,15 +431,25 @@ impl Desktop {
             self.tab_start = self.tab + 1 - capacity
         }
         self.tab_start = self.tab_start.min(count - capacity);
-        self.rail
-            .update(w.viewport_size(), width, tw + GAP, self.tab_start, capacity);
-        let labels = (self.tab_start..self.tab_start + capacity)
+        let mut labels: Vec<_> = (self.tab_start..self.tab_start + capacity)
             .map(|i| self.tab_label(i, cx))
             .collect();
+        let now = std::time::Instant::now();
+        let layout = (width, w.scale_factor(), self.tab_start);
+        let snap = self.motion.should_snap(layout);
+        let mut lifted = div().absolute().inset_0();
+        let positions =
+            self.layout_bands(&mut rail, &mut lifted, &mut labels, space, w, cx, now, snap);
+        let tw = positions.width;
+        self.rail.update(w.viewport_size(), width, positions);
         let drag = match self.drag {
-            Some(Drag::Tab { origin, press, .. })
-                if self.rail.inside(w.mouse_position())
-                    && f32::from(w.mouse_position().x - press.x).abs() >= 4. =>
+            Some(Drag::Tab {
+                origin,
+                press,
+                group: None,
+                ..
+            }) if self.rail.inside(w.mouse_position())
+                && f32::from(w.mouse_position().x - press.x).abs() >= 4. =>
             {
                 Some((
                     self.tabs[self.tab].key,
@@ -420,19 +459,16 @@ impl Desktop {
             }
             _ => None,
         };
-        let strip = self.motion.sample(
-            labels,
-            (width, w.scale_factor(), self.tab_start),
-            tw,
-            drag,
-            std::time::Instant::now(),
-        );
+        let strip = self
+            .motion
+            .sample(labels, layout, &self.rail.positions, drag, now);
         #[cfg(target_os = "macos")]
         mac::tab_controls(
             w,
             super::RAIL_LEFT - MENU_WIDTH - MENU_GAP,
             super::RAIL_LEFT + strip.plus + PLUS_WIDTH,
             BAR_HEIGHT,
+            PLUS_WIDTH + 6.,
         );
         if strip.moving {
             w.request_animation_frame();
@@ -440,49 +476,85 @@ impl Desktop {
         for tick in strip.chips {
             let i = tick.label.index;
             let key = tick.label.key;
-            let room = (tick.width - 34. - if tick.label.dot.is_some() { 12. } else { 0. }).max(0.);
+            // Center the title and directory on the tab itself. Keep both
+            // edges clear even when the close button fades in on hover.
+            let inset_x = if tick.width < 90. { 20. } else { 24. };
+            let room = (tick.width - 2. * inset_x).max(0.);
             let title = tab_title(
                 w,
                 tick.label.title,
                 room,
                 self.settings.tab_font_size,
                 tick.fg,
-                None,
+                tick.label.directory.map(|d| {
+                    (
+                        d,
+                        if tick.label.active {
+                            0xc0c2c8
+                        } else {
+                            0x959ba5
+                        },
+                    )
+                }),
             );
             let x = tick.x;
+            let inset = 5. + (1. - tick.selection) * (H * 0.5 - 6.);
+            let clipped = tick.visible_width + 0.01 < tick.width;
             let chip = div()
                 .id(("tab", key))
                 .absolute()
                 .top(px((BAR_HEIGHT - H) * 0.5))
-                .left(px(x))
+                .left(px(if clipped { 0. } else { x }))
                 .flex()
-                .items_center()
                 .justify_center()
-                .rounded(px(if MAC { 6. } else { 7. }))
+                .items_center()
+                .rounded(px(5.))
                 .w(px(tick.width))
                 .h(px(H))
                 .overflow_hidden()
                 .opacity(tick.opacity)
-                .bg(rgb(tick.bg))
-                .text_color(rgb(tick.fg))
-                .when(!tick.closing, |chip| {
-                    Self::tab_events(chip, i, key, x, tw + GAP, cx)
+                .bg(rgba(0xffffff00 | (tick.hover * 13.) as u32))
+                .when(drag.is_some_and(|(k, _)| k == key), |chip| {
+                    chip.bg(rgb(0x353538)).shadow_md()
                 })
+                .when(tick.selection > 0., |chip| {
+                    let accent = tick.label.accent;
+                    chip.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(5.))
+                            .opacity(tick.selection)
+                            .bg(linear_gradient(
+                                90.,
+                                linear_color_stop(rgba((accent << 8) | 43), 0.),
+                                linear_color_stop(rgba(0xffffff09), 1.),
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(4.))
+                                    .top(px(inset))
+                                    .bottom(px(inset))
+                                    .w(px(2.5))
+                                    .rounded_full()
+                                    .bg(rgb(accent)),
+                            ),
+                    )
+                })
+                .text_color(rgb(tick.fg))
+                .when(!tick.closing, |chip| Self::tab_events(chip, i, key, x, cx))
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .w_full()
-                        .pl(px(9.))
-                        .pr(px(25.))
-                        .overflow_hidden()
                         .when_some(tick.label.dot, |d, color| {
                             d.child(
                                 div()
-                                    .flex_shrink_0()
-                                    .size(px(6.))
-                                    .mr(px(6.))
+                                    .absolute()
+                                    .left(px(-10.))
+                                    .size(px(5.))
                                     .rounded_full()
                                     .bg(rgb(color)),
                             )
@@ -500,22 +572,58 @@ impl Desktop {
                         .flex()
                         .justify_center()
                         .items_center()
-                        .when(!tick.closing, |d| {
-                            d.cursor_pointer()
-                                .hover(|d| d.bg(rgba(0xffffff32)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    cx.stop_propagation();
-                                    s.close_tab(i, w, cx)
-                                }))
-                        })
+                        .opacity(tick.close_opacity)
+                        .when(
+                            !tick.closing && (tick.label.active || self.motion.hover == Some(key)),
+                            |d| {
+                                d.cursor_pointer()
+                                    .hover(|d| d.bg(rgba(0xffffff32)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        cx.stop_propagation();
+                                        s.close_tab(i, w, cx)
+                                    }))
+                            },
+                        )
                         .child(icon(
                             "close",
                             if MAC { 10. } else { 11.5 },
                             tick.close_color,
                         )),
                 );
-            rail = rail.child(chip);
+            let held = self
+                .rail
+                .positions
+                .slide
+                .as_ref()
+                .is_some_and(|s| s.held.contains(&i));
+            let layer = if held { &mut lifted } else { &mut rail };
+            if tick.divider > 0. {
+                layer.extend([tab_divider(
+                    w.scale_factor(),
+                    x + tick.visible_width + GAP * 0.5,
+                    tick.divider,
+                    tick.opacity,
+                )]);
+            }
+            layer.extend([if clipped {
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top_0()
+                    .h_full()
+                    .w(px(tick.visible_width))
+                    .overflow_hidden()
+                    .child(chip)
+                    .into_any_element()
+            } else {
+                chip.into_any_element()
+            }]);
+        }
+        if self.rail.positions.slide.is_some() {
+            rail = rail.child(lifted);
         }
         let add = Self::add_button(cx, 0xacadac)
             .absolute()
@@ -526,7 +634,35 @@ impl Desktop {
                 s.motion.plus_hover = *over;
                 cx.notify()
             }));
-        self.finish_bar(bar.child(rail.child(add)), cx)
+        let history = div()
+            .id("recover")
+            .relative()
+            .w(px(PLUS_WIDTH))
+            .h(px(H))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgba(0xffffff15)))
+            .child(icon("history", if MAC { 16. } else { 18. }, 0xc2c4c9))
+            .when_some(recovery, |d, color| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .right(px(2.))
+                        .size(px(5.))
+                        .rounded_full()
+                        .bg(rgb(color)),
+                )
+            })
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.refresh_sessions(cx);
+                s.popup(Layer::Sessions, w, cx)
+            }));
+        self.finish_bar(bar.child(rail.child(add)).child(history), cx)
     }
 
     fn add_button(cx: &mut Context<Self>, color: u32) -> Stateful<Div> {

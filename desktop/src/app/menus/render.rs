@@ -31,13 +31,23 @@ impl Desktop {
             let panel = self.render_picker(width, height, cx);
             return self.overlay_with_panel(panel, true, cx);
         }
-        let (title, x, size) = match &self.overlay {
+        let (menu_id, x, size) = match &self.overlay {
             Layer::Settings => ("pico", 5., 272.),
             Layer::Hosts => ("服务器", 5., 366.),
             Layer::Gateways => ("选择跳板机", 5., 415.),
+            Layer::GroupServers(_) => ("选择新标签的服务器", 5., 382.),
             Layer::Servers(x) => ("连接服务器", *x as f32 - 20., 382.),
             Layer::Host => ("服务器配置", 5., 415.),
-            Layer::Sessions => ("恢复会话", 5., 456.),
+            Layer::Sessions => {
+                let size = 456.;
+                let right = if cfg!(target_os = "macos") { 5. } else { 89. };
+                let x = if self.settings.tabs.vertical_tabs {
+                    5.
+                } else {
+                    width - size - right
+                };
+                ("恢复会话", x, size)
+            }
             Layer::Appearance => ("外观", 5., 290.),
             Layer::SafeArea => ("安全区", 5., 290.),
             Layer::Move => ("移到其他标签", 74., 300.),
@@ -55,7 +65,11 @@ impl Desktop {
                 6.,
                 268.,
             ),
-            Layer::TabMenu(_) => ("当前标签", stroke + self.rail.tab_left(self.tab), 265.),
+            Layer::TabMenu(_) => (
+                "tab-context-menu",
+                stroke + self.rail.tab_left(self.tab),
+                265.,
+            ),
             Layer::Delete(_) => ("删除服务器", 5., 320.),
             Layer::Install(_) => ("安装 pico-server", 5., 365.),
             Layer::End(..) => ("结束会话", 5., 365.),
@@ -177,9 +191,11 @@ impl Desktop {
             Layer::GroupMenu(_, _, at) => Some(*at),
             _ => None,
         };
-        let footer = matches!(self.overlay, Layer::Grouping | Layer::Name(_, None));
+        let footer = self.settings.tabs.vertical_tabs
+            && matches!(self.overlay, Layer::Grouping | Layer::Name(_, None));
+        let tab_menu = matches!(self.overlay, Layer::TabMenu(_));
         let mut menu = div()
-            .id(ElementId::Name(SharedString::from(title)))
+            .id(ElementId::Name(SharedString::from(menu_id)))
             .when(anchor.is_none(), |d| {
                 let d = d.absolute().left(px(x));
                 if footer {
@@ -202,8 +218,9 @@ impl Desktop {
             .shadow_lg()
             .rounded(px(10.))
             .text_size(px(14.))
-            .line_height(px(20.))
-            .child(
+            .line_height(px(20.));
+        if !tab_menu {
+            menu = menu.child(
                 div()
                     .flex()
                     .gap(px(6.))
@@ -216,7 +233,7 @@ impl Desktop {
                         div()
                             .pl(px(5.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .child(menu_id),
                     )
                     .child(
                         div()
@@ -230,17 +247,25 @@ impl Desktop {
                     })
                     .child(button("close", Op::Go(Layer::None))),
             );
+        }
+        // A tab context menu starts at the pointer with its first action.
+        // Keep route details and any error below the actions, only if present.
+        let mut footer_notes = Vec::new();
         for (msg, col) in [(info, 0xafb2ae), (self.message.clone(), 0xf2b483)] {
-            if !msg.is_empty() {
-                menu = menu.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(10.))
-                        .py(px(5.))
-                        .text_size(px(12.))
-                        .text_color(rgb(col))
-                        .child(msg),
-                )
+            if msg.is_empty() {
+                continue;
+            }
+            let note = div()
+                .flex_shrink_0()
+                .px(px(10.))
+                .py(px(5.))
+                .text_size(px(12.))
+                .text_color(rgb(col))
+                .child(msg);
+            if tab_menu {
+                footer_notes.push(note);
+            } else {
+                menu = menu.child(note);
             }
         }
         if let Some(field) = &self.name_field {
@@ -275,14 +300,17 @@ impl Desktop {
                 )
             }
         }
-        menu = menu.child(
+        let divider = || {
             div()
                 .flex_shrink_0()
                 .mx(px(5.))
                 .my(px(4.))
                 .h(px(1.))
-                .bg(rgb(0x434442)),
-        );
+                .bg(rgb(0x434442))
+        };
+        if !tab_menu {
+            menu = menu.child(divider());
+        }
         for (idx, r) in rows.into_iter().enumerate() {
             if let Op::Inset(side, _) = r.op {
                 let adjust = |id: &'static str, label: &'static str, delta: f32| {
@@ -449,6 +477,9 @@ impl Desktop {
                 );
             }
             menu = menu.child(strip);
+        }
+        if !footer_notes.is_empty() {
+            menu = menu.child(divider()).children(footer_notes);
         }
         if let Some(at) = anchor {
             return self.overlay_with_panel(anchored().position(at).child(menu), false, cx);

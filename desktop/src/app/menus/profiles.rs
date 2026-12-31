@@ -4,6 +4,40 @@ use crate::{config::same_host, transport::SshHost};
 use anyhow::Context as _;
 
 impl Desktop {
+    // Keep the source identity, not its position: a different tab may exit
+    // while the server picker or credential dialog is open.
+    fn server_tab_anchor(&self) -> Option<usize> {
+        match self.overlay {
+            Layer::GroupServers(key) => Some(key),
+            Layer::Host => self.editor.as_ref().and_then(|e| e.after_tab),
+            _ => None,
+        }
+    }
+
+    pub(super) fn connect_from_menu(
+        &mut self,
+        p: &Profile,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let after = self
+            .server_tab_anchor()
+            .map(|key| {
+                self.tabs
+                    .iter()
+                    .position(|t| t.key == key)
+                    .context("原标签已关闭")
+            })
+            .transpose()?;
+        let next = self.create_profile_view(p, None, w, cx)?;
+        if let Some(i) = after {
+            self.insert_group_tab(i, i + 1, next, w, cx);
+        } else {
+            self.add_tab(next, w, cx);
+        }
+        Ok(())
+    }
+
     pub(super) fn edit_host(&mut self, p: Option<Profile>, w: &mut Window, cx: &mut Context<Self>) {
         let p = p.unwrap_or_else(|| Profile {
             id: transport::session_id(),
@@ -12,6 +46,7 @@ impl Desktop {
             jump: None,
             persistent: true,
         });
+        let after_tab = self.server_tab_anchor();
         self.popup(Layer::Host, w, cx);
         let a = &p.address;
         let mut fields = vec![];
@@ -36,6 +71,7 @@ impl Desktop {
         self.editor = Some(Editor {
             fields,
             profile: p,
+            after_tab,
             clear: false,
             busy: false,
         });
@@ -141,7 +177,13 @@ impl Desktop {
         self.live.clear();
         self.refresh_sessions(cx);
         if connect {
-            self.connect(&p, None, w, cx)
+            if let Err(err) = self.connect_from_menu(&p, w, cx) {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.busy = false;
+                }
+                self.message = err.to_string();
+                cx.notify();
+            }
         } else {
             self.popup(Layer::Hosts, w, cx)
         }

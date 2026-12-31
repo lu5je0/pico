@@ -14,7 +14,7 @@ struct Glyph {
 }
 #[derive(Default)]
 pub(super) struct GlyphCache {
-    metrics: (f32, f32, f32),
+    metrics: (f32, f32, f32, f32, f32),
     layout: Option<(Bounds<Pixels>, f32, usize)>,
     rows: Vec<Option<gpui::CachedGlyphs>>,
     fallback: Option<SharedString>,
@@ -22,11 +22,12 @@ pub(super) struct GlyphCache {
     other: HashMap<(u8, char), Glyph>,
 }
 impl GlyphCache {
-    fn prepare(&mut self, fs: f32, ch: f32, scale: f32, fallback: Option<&str>) {
-        if self.metrics != (fs, ch, scale) || self.fallback.as_ref().map(|s| s.as_ref()) != fallback
+    fn prepare(&mut self, fs: f32, cw: f32, ch: f32, scale: f32, fit: f32, fallback: Option<&str>) {
+        if self.metrics != (fs, cw, ch, scale, fit)
+            || self.fallback.as_ref().map(|s| s.as_ref()) != fallback
         {
             self.fallback = fallback.map(|s| SharedString::from(s.to_owned()));
-            self.metrics = (fs, ch, scale);
+            self.metrics = (fs, cw, ch, scale, fit);
             self.primary.resize(fs * scale, ch * scale);
             self.rows.clear();
             self.other.clear();
@@ -43,14 +44,24 @@ impl GlyphCache {
         w: &mut Window,
         cx: &mut App,
     ) {
-        let (fs, ch, scale) = self.metrics;
+        let (fs, cw, ch, scale, fit) = self.metrics;
         let inset =
             |cell, advance: Pixels| px(super::geometry::wide_inset(cell, advance.into(), scale));
         let single = text.chars().next().filter(|c| c.len_utf8() == text.len());
         // Resolve bundled glyphs before asking the system to shape fonts
         // outside the family. Never split a combining or emoji cluster.
         if let Some(c) = single {
-            match self.primary.glyph(pico_raster::bundled, c, style as usize) {
+            match self
+                .primary
+                .cell_glyph(pico_raster::bundled, c, style as usize, || {
+                    // GPUI snaps each origin independently. Measure to the next
+                    // snapped edge, including when fitting a remote viewport.
+                    let extent = |start: Pixels, step: f32| {
+                        (f32::from(start + px(step)) * scale).round()
+                            - (f32::from(start) * scale).round()
+                    };
+                    (extent(origin.x, cw), extent(origin.y, ch), scale * fit)
+                }) {
                 Ok(Some(m)) => {
                     if m.alpha.is_empty() {
                         return;
@@ -458,8 +469,14 @@ impl Pane {
             if let Some(span) = cursor {
                 paint_cursor(span, 0xecdbb2);
             }
-            self.glyphs
-                .prepare(fs, ch, w.scale_factor(), self.fallback_font.as_deref());
+            self.glyphs.prepare(
+                fs,
+                cw,
+                ch,
+                w.scale_factor(),
+                fit,
+                self.fallback_font.as_deref(),
+            );
             let layout = (area, cw, cols);
             if self.glyphs.layout != Some(layout) {
                 self.glyphs.rows.clear();
@@ -570,8 +587,14 @@ impl Pane {
             images(w, 0, i32::MAX);
         }
         if !self.preedit.is_empty() && self.preedit.is_ascii() {
-            self.glyphs
-                .prepare(fs, ch, w.scale_factor(), self.fallback_font.as_deref());
+            self.glyphs.prepare(
+                fs,
+                cw,
+                ch,
+                w.scale_factor(),
+                fit,
+                self.fallback_font.as_deref(),
+            );
             let mut r = self.ime;
             r.size.width = px(cw * self.preedit.len() as f32);
             r.origin.x = r.left().min(area.right() - r.size.width).max(area.left());

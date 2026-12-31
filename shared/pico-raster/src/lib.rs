@@ -1,5 +1,6 @@
 //! Pixel masks for the terminal's four bundled faces. No platform font matching,
 //! GL, UI types or OS-specific font metrics enter this layer.
+mod lines;
 use freetype_sys as ft;
 use std::{collections::HashMap, ptr};
 
@@ -155,6 +156,7 @@ impl Faces {
 /// entries denote coverage, never a FreeType error.
 #[derive(Default)]
 pub struct Rasterizer {
+    lines: lines::Lines,
     size: u32,
     line: f32,
     faces: Option<Faces>,
@@ -176,7 +178,23 @@ impl Rasterizer {
         }
     }
 
-    pub fn glyph(
+    /// The grid supplies snapped physical dimensions and pixels per point.
+    /// Only box characters need the (potentially fractional) grid calculation.
+    #[inline]
+    pub fn cell_glyph(
+        &mut self,
+        source: FontSource,
+        ch: char,
+        style: usize,
+        cell: impl FnOnce() -> (f32, f32, f32),
+    ) -> Result<Option<&Mask>, String> {
+        if let Some(arms) = lines::arms(ch) {
+            return Ok(Some(self.lines.get(ch, arms, cell)));
+        }
+        self.glyph(source, ch, style)
+    }
+
+    fn glyph(
         &mut self,
         source: FontSource,
         ch: char,

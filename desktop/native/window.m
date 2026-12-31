@@ -25,6 +25,7 @@ void pico_window_style(void *view, double dx, double dy) {
 // its normal window drag and the traffic lights keep their native hit targets.
 @interface PicoTabControls : NSView
 @property(nonatomic, weak) NSView *target;
+@property(nonatomic) BOOL trailing;
 @end
 
 @implementation PicoTabControls
@@ -41,25 +42,36 @@ void pico_window_style(void *view, double dx, double dy) {
 - (void)scrollWheel:(NSEvent *)e { [self.target scrollWheel:e]; }
 @end
 
-void pico_tab_controls(void *view, double left, double right, double height) {
-    NSView *target = (__bridge NSView *)view;
-    NSView *bar = [target.window standardWindowButton:NSWindowCloseButton].superview;
-    if (!bar) return;
+static void tab_control_region(NSView *target, NSView *bar, NSRect rect, BOOL trailing) {
     PicoTabControls *controls = nil;
     for (NSView *child in bar.subviews) {
-        if ([child isKindOfClass:PicoTabControls.class]) {
+        if ([child isKindOfClass:PicoTabControls.class] && ((PicoTabControls *)child).trailing == trailing) {
             controls = (PicoTabControls *)child;
             break;
         }
     }
+    if (NSIsEmptyRect(rect)) {
+        [controls removeFromSuperview];
+        return;
+    }
     if (!controls) {
         controls = [[PicoTabControls alloc] initWithFrame:NSZeroRect];
         controls.target = target;
+        controls.trailing = trailing;
         [bar addSubview:controls];
     }
-    NSRect rect = NSMakeRect(left, NSMaxY(target.bounds) - height, right - left, height);
     NSRect frame = [bar convertRect:rect fromView:target];
     if (!NSEqualRects(controls.frame, frame)) controls.frame = frame;
+}
+
+void pico_tab_controls(void *view, double left, double right, double height, double trailing) {
+    NSView *target = (__bridge NSView *)view;
+    NSView *bar = [target.window standardWindowButton:NSWindowCloseButton].superview;
+    if (!bar) return;
+    CGFloat y = NSMaxY(target.bounds) - height;
+    tab_control_region(target, bar, NSMakeRect(left, y, right - left, height), NO);
+    // The recovery button sits across a draggable gap from the tab strip.
+    tab_control_region(target, bar, NSMakeRect(NSMaxX(target.bounds) - trailing, y, trailing, height), YES);
 }
 
 bool pico_window_resizing(void *view) {
@@ -71,6 +83,20 @@ bool pico_window_resizing(void *view) {
 static NSPoint screenPoint(NSView *view, double x, double y) {
     NSPoint p = NSMakePoint(x, view.bounds.size.height - y);
     return [view.window convertPointToScreen:[view convertPoint:p toView:nil]];
+}
+
+// Both NSEvent and screenPoint use AppKit's global coordinates, including
+// screens arranged above or to the left of the primary screen.
+uint32_t pico_opening_display(void *view, double x, double y) {
+    NSPoint p = view ? screenPoint((__bridge NSView *)view, x, y) : NSEvent.mouseLocation;
+    NSScreen *selected = NSScreen.mainScreen;
+    for (NSScreen *screen in NSScreen.screens) {
+        if (NSPointInRect(p, screen.frame)) {
+            selected = screen;
+            break;
+        }
+    }
+    return [selected.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
 }
 
 static NSWindow *tabDestination(NSView *source, NSPoint p) {
@@ -100,12 +126,16 @@ NSInteger pico_window_number(void *view) {
 void pico_offset_window(void *source, void *destination) {
     NSWindow *from = ((__bridge NSView *)source).window;
     NSWindow *to = ((__bridge NSView *)destination).window;
-    if (!from.screen || !to) return;
+    // Cascade only on the same display. A cross-screen drop already
+    // created the new window on its destination display.
+    if (!from.screen || from.screen != to.screen) return;
     NSRect area = from.screen.visibleFrame;
     CGFloat x = MIN(MAX(NSMinX(from.frame) + 40, NSMinX(area)), NSMaxX(area) - 128);
     CGFloat y = MAX(MIN(NSMaxY(from.frame) - 40, NSMaxY(area)), NSMinY(area) + 128);
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (to.isVisible) [to setFrameTopLeftPoint:NSMakePoint(x, y)];
+        if (to.isVisible && NSEqualRects(to.screen.visibleFrame, area)) {
+            [to setFrameTopLeftPoint:NSMakePoint(x, y)];
+        }
     });
 }
 

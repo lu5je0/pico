@@ -181,12 +181,14 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let relay = if self.settings.local_persistence {
+        self.local_with_policy(cwd, split, self.local_relay(), w, cx);
+    }
+    pub(super) fn local_relay(&self) -> Relay {
+        if self.settings.local_persistence {
             Relay::Auto(transport::session_id())
         } else {
             Relay::Off
-        };
-        self.local_with_policy(cwd, split, relay, w, cx);
+        }
     }
     pub(super) fn local_with_policy(
         &mut self,
@@ -274,16 +276,29 @@ impl Desktop {
         if i >= self.tabs.len() {
             return;
         }
-        for v in self.tabs[i].root.leaves() {
-            self.subscriptions.remove(&v.entity_id());
+        self.remove_tabs(i..i + 1, w, cx);
+    }
+
+    pub(super) fn remove_tabs(
+        &mut self,
+        range: std::ops::Range<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Preserve the current pane if it stayed behind and focus only once.
+        if self.tab >= range.end {
+            self.tab -= range.len();
+        } else if range.contains(&self.tab) {
+            self.tab = range.start;
         }
-        self.tabs.remove(i);
+        for tab in self.tabs.drain(range) {
+            for v in tab.root.leaves() {
+                self.subscriptions.remove(&v.entity_id());
+            }
+        }
         if self.tabs.is_empty() {
             w.remove_window();
             return;
-        }
-        if i < self.tab {
-            self.tab -= 1
         }
         self.switch(self.tab.min(self.tabs.len() - 1), w, cx)
     }
@@ -324,13 +339,7 @@ impl Desktop {
             .and_then(|id| self.settings.profile(id))
             .cloned()
         {
-            let policy = if p.persistent {
-                Relay::Auto(transport::session_id())
-            } else {
-                Relay::Off
-            };
-            if let Ok(t) = self.settings.target(&p, policy) {
-                let next = self.create(t, Some(p.id), p.name, w, cx);
+            if let Ok(next) = self.create_profile_view(&p, None, w, cx) {
                 self.insert(next, axis, w, cx)
             }
         } else {

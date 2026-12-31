@@ -253,6 +253,34 @@ impl Desktop {
         }
     }
 
+    pub(in crate::app) fn dissolve_group(&mut self, id: Host, cx: &App) -> Result<()> {
+        let groups = self.host_groups(cx);
+        let group = groups
+            .iter()
+            .find(|g| g.host == id)
+            .ok_or_else(|| anyhow::anyhow!("分组已关闭"))?;
+        // The persistent split tree and active tab are independent of UI groups.
+        for &i in &group.tabs {
+            match &id {
+                Host::Custom(Some(_)) => self.tabs[i].sidebar_group = None,
+                Host::Custom(None) | Host::Ungrouped => return Ok(()),
+                _ => self.tabs[i].skip_host_group = true,
+            }
+        }
+        self.sidebar.folded.remove(&id);
+        self.sidebar.aliases.remove(&id);
+        self.sidebar.positions.remove(&id);
+        self.sidebar.order.retain(|host| host != &id);
+        self.sidebar
+            .folded
+            .remove(&if matches!(id, Host::Custom(_)) {
+                Host::Custom(None)
+            } else {
+                Host::Ungrouped
+            });
+        Ok(())
+    }
+
     pub(in crate::app) fn rename_group(&mut self, id: Host, name: String, cx: &App) -> Result<()> {
         let groups = self.host_groups(cx);
         anyhow::ensure!(groups.iter().any(|g| g.host == id), "分组已关闭");

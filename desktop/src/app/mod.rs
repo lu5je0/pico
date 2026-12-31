@@ -77,17 +77,34 @@ pub(crate) enum First {
     Local(Option<PathBuf>),
     Ssh(String),
     Pane(View),
-    Detached(Tab, f32),
+    Detached(Vec<Tab>, usize, f32),
 }
-pub(crate) fn open(first: First, cx: &mut App) {
-    if let Err(err) = create_window(first, cx) {
+// The originating window owns keyboard and menu commands. An external
+// launch has no originating window and uses the pointer's screen on macOS.
+fn opening_display(_source: Option<&Window>, _cx: &App) -> Option<DisplayId> {
+    #[cfg(target_os = "macos")]
+    {
+        match _source {
+            Some(w) => w.display(_cx).map(|d| d.id()),
+            None => mac::pointer_display(None, _cx),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+pub(crate) fn open(first: First, source: Option<&Window>, cx: &mut App) {
+    if let Err(err) = create_window(first, opening_display(source, cx), cx) {
         eprintln!("无法打开 pico 窗口 · {err:#}");
         if cx.windows().is_empty() {
             std::process::exit(1)
         }
     }
 }
-fn create_window(first: First, cx: &mut App) -> Result<WindowHandle<Desktop>> {
+fn create_window(
+    first: First,
+    display_id: Option<DisplayId>,
+    cx: &mut App,
+) -> Result<WindowHandle<Desktop>> {
     let settings = Settings::load()?;
     let margin = if sizing::wayland() {
         2. * chrome::SHADOW_MARGIN
@@ -96,13 +113,18 @@ fn create_window(first: First, cx: &mut App) -> Result<WindowHandle<Desktop>> {
     };
     let bounds = if cfg!(target_os = "macos") {
         // Integral origins prevent NSWindow from rounding both outer edges outwards.
-        let mut b = Bounds::centered(None, size(px(1021.), px(816. + chrome::BAR_HEIGHT)), cx);
+        let mut b = Bounds::centered(
+            display_id,
+            size(px(1021.), px(816. + chrome::BAR_HEIGHT)),
+            cx,
+        );
         b.origin = b.origin.map(|v| v.floor());
         b
     } else {
         Bounds::centered(None, size(px(1113. + margin), px(883. + margin)), cx)
     };
     let options = WindowOptions {
+        display_id,
         titlebar: cfg!(target_os = "macos").then(|| TitlebarOptions {
             title: None,
             appears_transparent: true,
@@ -174,9 +196,9 @@ impl Desktop {
         cx.observe_global::<terminal::OpenSessions>(Self::sessions_changed)
             .detach();
         match first {
-            First::Detached(tab, delta) => {
+            First::Detached(tabs, active, delta) => {
                 s.pt = (s.pt + delta).clamp(6., 40.);
-                s.receive_tab(tab, 0, w, cx);
+                s.receive_tabs(tabs, active, 0, w, cx);
             }
             First::Pane(p) => {
                 s.watch(&p, w, cx);

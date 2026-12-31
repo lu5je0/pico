@@ -1,4 +1,5 @@
 //! Window frame, resize hit areas and drag gestures.
+mod group_drag;
 mod resize;
 mod sidebar;
 pub(super) use sidebar::{Host, Sidebar};
@@ -25,7 +26,9 @@ pub enum Drag {
         #[cfg(target_os = "linux")]
         preview: Option<Subscription>,
         start: usize,
-        width: f32,
+        slots: motion::TabPositions,
+        group: Option<Box<group_drag::GroupDrag>>,
+        target: motion::GroupTarget,
     },
     Sidebar(sidebar::Resize),
     Divider {
@@ -37,6 +40,32 @@ pub enum Drag {
     },
 }
 impl Desktop {
+    fn horizontal_drag_target(
+        &self,
+        key: usize,
+        target: motion::GroupTarget,
+    ) -> Option<&Option<String>> {
+        if self.rail.is_vertical()
+            || !self.settings.tabs.custom_tab_groups
+            || self.tabs.get(self.tab)?.key != key
+        {
+            return None;
+        }
+        match target {
+            motion::GroupTarget::Keep => None,
+            motion::GroupTarget::Outside => Some(&None),
+            motion::GroupTarget::Member(i) => Some(&self.tabs.get(i)?.sidebar_group),
+        }
+    }
+
+    fn drag_title(&self, cx: &App) -> String {
+        if let Some(Drag::Tab { group: Some(g), .. }) = &self.drag {
+            g.title.clone()
+        } else {
+            self.tabs[self.tab].title(cx)
+        }
+    }
+
     fn drag_layer(&self, w: &Window, cx: &mut Context<Self>) -> Div {
         let pos = w.mouse_position();
         let sz = w.viewport_size();
@@ -69,7 +98,7 @@ impl Desktop {
                         .text_color(rgb(0xeeeeee))
                         .text_size(px(14.))
                         .child("↗")
-                        .child(div().truncate().child(self.tabs[self.tab].title(cx))),
+                        .child(div().truncate().child(self.drag_title(cx))),
                 )
             })
     }
@@ -97,14 +126,29 @@ impl Desktop {
         {
             self.change_sidebar(resize.cols, w, cx);
         }
-        if let Drag::Tab { key, press, .. } = drag {
+        if let Drag::Tab {
+            key,
+            press,
+            group,
+            target,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            drop(drag);
+            preview,
+            ..
+        } = drag
+        {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            drop(preview);
             self.motion.hover = None;
-            if !self.rail.inside(e.position) {
-                self.drop_tab(key, e.position, w, cx);
-            } else if self.rail.is_vertical() && sidebar::dragged(press, e.position) {
-                self.move_to_sidebar_group(key, e.position);
+            if let Some(group) = group {
+                self.finish_group(*group, e.position, w, cx);
+            } else if !self.rail.inside(e.position) {
+                self.drop_tabs(vec![key], false, e.position, w, cx);
+            } else if sidebar::dragged(press, e.position) {
+                if self.rail.is_vertical() {
+                    self.move_to_sidebar_group(key, e.position);
+                } else if let Some(name) = self.horizontal_drag_target(key, target) {
+                    self.tabs[self.tab].sidebar_group = name.clone();
+                }
             }
         }
         cx.stop_propagation();
@@ -141,21 +185,39 @@ impl Desktop {
                 key,
                 press,
                 start,
-                width,
+                slots,
+                group,
+                target,
                 ..
             }) => {
-                if self.tabs.get(self.tab).map(|t| t.key) != Some(*key) {
+                if let Some(g) = group {
+                    if !g.valid(&self.tabs) {
+                        self.drag = None;
+                        cx.notify();
+                        return;
+                    }
+                    g.moving |= sidebar::dragged(*press, e.position);
+                    if !g.moving {
+                        return;
+                    }
+                    g.slide = None;
+                } else if self.tabs.get(self.tab).map(|t| t.key) != Some(*key) {
                     self.drag = None;
                     cx.notify();
                     return;
                 }
                 if !self.rail.inside(e.position) {
+                    let title = || {
+                        group
+                            .as_ref()
+                            .map_or_else(|| self.tabs[self.tab].title(cx), |g| g.title.clone())
+                    };
                     #[cfg(target_os = "linux")]
                     if sizing::wayland() {
                         if preview.is_some() {
                             return;
                         }
-                        let title = self.tabs[self.tab].title(cx);
+                        let title = title();
                         match tabs::drag_cursor(_w, cx, &title) {
                             Ok(cursor) => *preview = Some(cursor),
                             Err(error) => {
@@ -168,21 +230,39 @@ impl Desktop {
                     }
                     #[cfg(target_os = "macos")]
                     preview
-                        .get_or_insert_with(|| mac::TabPreview::new(&self.tabs[self.tab].title(cx)))
+                        .get_or_insert_with(|| mac::TabPreview::new(&title()))
                         .move_to(_w, e.position);
                     cx.notify();
                     return;
                 }
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 preview.take();
+                let dx = f32::from(e.position.x - press.x);
+                if let Some(g) = group {
+                    g.update(slots, dx);
+                    cx.notify();
+                    return;
+                }
                 if let Some(new) = self.rail.reorder(&mut self.tabs, self.tab, e.position) {
                     self.tab = new;
                     cx.notify();
                     return;
                 }
-                let new = (*start as i32
-                    + (f32::from(e.position.x - press.x) / *width).round() as i32)
-                    .clamp(0, self.tabs.len() as i32 - 1) as usize;
+                let new = if self.settings.tabs.custom_tab_groups
+                    && sidebar::dragged(*press, e.position)
+                {
+                    let (index, membership) = slots.grouped_drop(
+                        *start,
+                        dx,
+                        self.rail.strip_x(e.position),
+                        self.tabs.len(),
+                    );
+                    *target = membership;
+                    index
+                } else {
+                    *target = motion::GroupTarget::Keep;
+                    slots.nearest(*start, dx, self.tabs.len())
+                };
                 if self.tab != new {
                     let t = self.tabs.remove(self.tab);
                     self.tabs.insert(new, t);
@@ -310,12 +390,12 @@ impl Render for Desktop {
         }
         if self.settings.tabs.vertical_tabs != self.rail.is_vertical() {
             self.motion = motion::Motion::default();
+            self.sidebar.reset_selection();
         }
         let (side, side_width) = if self.settings.tabs.vertical_tabs {
             let (side, width) = self.vertical_sidebar(safe_width, height, inset + stroke, w, cx);
             (Some(side), width)
         } else {
-            self.sidebar.reset_selection();
             (None, 0.)
         };
         let bar = self
@@ -379,6 +459,7 @@ impl Render for Desktop {
                 #[cfg(target_os = "macos")]
                 let d = d
                     .on_action(mac::confirm_quit)
+                    .on_action(mac::minimize_window)
                     .when(self.editor.is_none() && self.name_field.is_none(), |d| {
                         d.on_action(cx.listener(Self::global_command))
                     });

@@ -18,10 +18,21 @@ const MARGIN: f32 = 8.;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(in crate::app) enum Host {
     Custom(Option<String>),
+    Ungrouped,
     Local,
     Profile(String),
     Remote(String, String, u16),
     Mux(String),
+}
+
+impl Host {
+    pub(super) fn named(&self, show_hosts: bool) -> bool {
+        match self {
+            Self::Custom(name) => name.is_some(),
+            Self::Ungrouped => false,
+            _ => show_hosts,
+        }
+    }
 }
 
 impl Pane {
@@ -56,10 +67,10 @@ impl Pane {
     }
 }
 
-struct Group {
-    host: Host,
-    name: String,
-    tabs: Vec<usize>,
+pub(super) struct Group {
+    pub(super) host: Host,
+    pub(super) name: String,
+    pub(super) tabs: Vec<usize>,
     dot: Option<u32>,
     top: f32,
 }
@@ -87,6 +98,31 @@ impl Sidebar {
         self.hits.clear();
     }
 
+    pub(super) fn toggle_fold(&mut self, host: &Host) {
+        if !self.folded.remove(host) {
+            self.folded.insert(host.clone());
+        }
+    }
+
+    pub(super) fn is_folded(&self, host: &Host) -> bool {
+        self.folded.contains(host)
+    }
+
+    // Clicking a heading may fold the active tab. A subsequent tab switch
+    // (including keyboard shortcuts) reveals the new selection.
+    pub(super) fn reveal(&mut self, key: usize, host: &Host) -> bool {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|(k, h)| *k == key && h == host)
+        {
+            return false;
+        }
+        self.folded.remove(host);
+        self.selected = Some((key, host.clone()));
+        true
+    }
+
     fn layout(&mut self, groups: &mut [Group], active: usize, key: usize, viewport: f32) {
         self.positions
             .retain(|h, _| groups.iter().any(|g| &g.host == h));
@@ -95,12 +131,7 @@ impl Sidebar {
             group.top = top;
             top += HEADER;
             if let Some(i) = group.tabs.iter().position(|&idx| idx == active) {
-                let selected = (key, group.host.clone());
-                let changed = self.selected.as_ref() != Some(&selected);
-                if changed {
-                    self.folded.remove(&group.host);
-                    self.selected = Some(selected);
-                }
+                let changed = self.reveal(key, &group.host);
                 if changed || viewport != self.viewport {
                     let row = top + i as f32 * ROW;
                     let start = if i == 0 && viewport >= HEADER + ROW {
@@ -203,7 +234,7 @@ fn compact_directory(directory: &str, home: Option<&str>, title: &str) -> Option
 }
 
 impl Pane {
-    fn tab_directory(&self, title: &str) -> Option<String> {
+    pub(super) fn tab_directory(&self, title: &str) -> Option<String> {
         let path = self.reported_directory();
         if path.is_empty() {
             return None;
@@ -245,7 +276,14 @@ impl Desktop {
         } else {
             None
         };
-        let title = tabs::tab_title(w, label.title, (width - 24.).max(0.), em, fg, directory);
+        let title = tabs::tab_title(
+            w,
+            label.title,
+            (width - 24.).max(0.),
+            em,
+            fg,
+            directory.map(|path| (path, 0xa69b87)),
+        );
         div()
             .flex()
             .items_center()
@@ -264,24 +302,40 @@ impl Desktop {
             })
             .child(title.flex_shrink_0())
     }
-    fn host_groups(&self, cx: &App) -> Vec<Group> {
+    pub(super) fn host_groups(&self, cx: &App) -> Vec<Group> {
         let mut groups: Vec<Group> = Vec::new();
         let mut indices = HashMap::new();
+        let preview = match &self.drag {
+            Some(Drag::Tab {
+                key,
+                group: None,
+                target,
+                ..
+            }) => self.horizontal_drag_target(*key, *target),
+            _ => None,
+        };
         for (i, tab) in self.tabs.iter().enumerate() {
             let pane = tab.active.read(cx);
             let host = if self.settings.tabs.custom_tab_groups {
-                Host::Custom(tab.sidebar_group.clone())
+                let name = if i == self.tab {
+                    preview.unwrap_or(&tab.sidebar_group).as_ref()
+                } else {
+                    tab.sidebar_group.as_ref()
+                };
+                Host::Custom(name.cloned())
+            } else if tab.skip_host_group {
+                Host::Ungrouped
             } else {
                 pane.host_group(&self.settings)
             };
             let idx = *indices.entry(host.clone()).or_insert_with(|| {
                 groups.push(Group {
-                    host,
-                    name: if self.settings.tabs.custom_tab_groups {
-                        tab.sidebar_group.clone().unwrap_or_else(|| "未分组".into())
-                    } else {
-                        pane.group_name()
+                    name: match &host {
+                        Host::Custom(Some(name)) => name.clone(),
+                        Host::Custom(None) | Host::Ungrouped => "未分组".into(),
+                        _ => pane.group_name(),
                     },
+                    host,
                     tabs: Vec::new(),
                     dot: None,
                     top: 0.,
@@ -306,35 +360,66 @@ impl Desktop {
         groups
     }
 
-    fn group_add(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app) fn in_named_group(&self, cx: &App) -> bool {
+        let groups = self.host_groups(cx);
+        let show_hosts = self.settings.tabs.vertical_tabs || groups.len() > 1;
+        groups
+            .iter()
+            .any(|g| g.host.named(show_hosts) && g.tabs.contains(&self.tab))
+    }
+
+    // The sidebar header and tab menu share connection and group policy.
+    // Only the insertion position differs. Never clone a live PTY.
+    pub(in crate::app) fn group_add(
+        &mut self,
+        index: usize,
+        at: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let Some(tab) = self.tabs.get(index) else {
-            return;
+            return Ok(());
         };
-        let group = tab.sidebar_group.clone();
-        let count = self.tabs.len();
         let view = tab.active.clone();
         let pane = view.read(cx);
-        match pane.host_group(&self.settings) {
-            Host::Local => self.local(pane.cwd(), None, w, cx),
+        let next = match pane.host_group(&self.settings) {
+            Host::Local => self.create_local(pane.cwd(), self.local_relay(), None, w, cx),
             Host::Profile(id) => {
-                if let Some(profile) = self.settings.profile(&id).cloned() {
-                    self.connect(&profile, None, w, cx)
-                }
+                let profile = self
+                    .settings
+                    .profile(&id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("配置不存在"))?;
+                self.create_profile_view(&profile, None, w, cx)?
             }
-            Host::Mux(_) => match self.ssh_split_view(&view, w, cx) {
-                Ok(Some(v)) => self.add_tab(v, w, cx),
-                Err(e) => {
-                    self.popup(Layer::Servers(25), w, cx);
-                    self.message = e.to_string();
-                }
-                Ok(None) => {}
-            },
-            Host::Remote(..) => self.popup(Layer::Servers(25), w, cx),
-            Host::Custom(_) => unreachable!(),
+            Host::Mux(_) => self
+                .ssh_split_view(&view, w, cx)?
+                .ok_or_else(|| anyhow::anyhow!("SSH 连接已断开"))?,
+            Host::Remote(..) => {
+                self.popup(Layer::GroupServers(tab.key), w, cx);
+                return Ok(());
+            }
+            Host::Custom(_) | Host::Ungrouped => unreachable!(),
+        };
+        self.insert_group_tab(index, at, next, w, cx);
+        Ok(())
+    }
+
+    pub(in crate::app) fn insert_group_tab(
+        &mut self,
+        source: usize,
+        at: usize,
+        next: View,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut tab = Tab::new(next);
+        if self.settings.tabs.custom_tab_groups {
+            tab.sidebar_group
+                .clone_from(&self.tabs[source].sidebar_group);
         }
-        if self.settings.tabs.custom_tab_groups && self.tabs.len() > count {
-            self.tabs[self.tab].sidebar_group = group;
-        }
+        self.tabs.insert(at, tab);
+        self.switch(at, w, cx);
     }
 
     fn header(&self, group: &Group, scroll: f32, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -373,9 +458,7 @@ impl Desktop {
                 }),
             )
             .on_click(cx.listener(move |s, _, _, cx| {
-                if !s.sidebar.folded.remove(&host) {
-                    s.sidebar.folded.insert(host.clone());
-                }
+                s.sidebar.toggle_fold(&host);
                 cx.notify()
             }))
             .child(icon(if collapsed { "right" } else { "down" }, 13., 0xb9ac93).flex_shrink_0())
@@ -412,7 +495,10 @@ impl Desktop {
                     .child(icon("plus", 17., 0xd7c7a5))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         cx.stop_propagation();
-                        s.group_add(source, w, cx)
+                        if let Err(err) = s.group_add(source, s.tabs.len(), w, cx) {
+                            s.popup(Layer::Servers(25), w, cx);
+                            s.message = err.to_string();
+                        }
                     })),
             )
     }
@@ -524,7 +610,7 @@ impl Desktop {
                         )
                     }),
             );
-        Self::tab_events(chip, i, key, 0., ROW, cx)
+        Self::tab_events(chip, i, key, 0., cx)
     }
 
     pub(super) fn vertical_sidebar(

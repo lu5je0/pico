@@ -65,7 +65,7 @@ impl Desktop {
         let pane = self.active();
         match action {
             Command::Settings => self.popup(Layer::Settings, w, cx),
-            Command::NewOSWindow => open(First::Local(pane.read(cx).cwd()), cx),
+            Command::NewOSWindow => open(First::Local(pane.read(cx).cwd()), Some(w), cx),
             Command::NewTab => self.local(pane.read(cx).cwd(), None, w, cx),
             Command::NewWindow => self.split(true, w, cx),
             Command::CloseOSWindow => w.remove_window(),

@@ -156,6 +156,22 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match self.create_profile_view(p, policy, w, cx) {
+            Ok(v) => self.add_tab(v, w, cx),
+            Err(err) => {
+                self.message = err.to_string();
+                cx.notify()
+            }
+        }
+    }
+
+    pub(super) fn create_profile_view(
+        &mut self,
+        p: &Profile,
+        policy: Option<Relay>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<View> {
         let policy = policy.unwrap_or_else(|| {
             if p.persistent {
                 Relay::Auto(transport::session_id())
@@ -163,16 +179,8 @@ impl Desktop {
                 Relay::Off
             }
         });
-        match self.settings.target(p, policy) {
-            Ok(t) => {
-                let v = self.create(t, Some(p.id.clone()), p.name.clone(), w, cx);
-                self.add_tab(v, w, cx);
-            }
-            Err(err) => {
-                self.message = err.to_string();
-                cx.notify()
-            }
-        }
+        let target = self.settings.target(p, policy)?;
+        Ok(self.create(target, Some(p.id.clone()), p.name.clone(), w, cx))
     }
     pub(super) fn open_session(
         &self,

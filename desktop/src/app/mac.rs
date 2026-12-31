@@ -9,9 +9,10 @@ use std::ffi::c_void;
 
 unsafe extern "C" {
     fn pico_window_prepare();
+    fn pico_opening_display(view: *mut c_void, x: f64, y: f64) -> u32;
     fn pico_notify_prepare();
     fn pico_window_style(view: *mut c_void, dx: f64, dy: f64);
-    fn pico_tab_controls(view: *mut c_void, left: f64, right: f64, height: f64);
+    fn pico_tab_controls(view: *mut c_void, left: f64, right: f64, height: f64, trailing: f64);
     fn pico_window_resizing(view: *mut c_void) -> bool;
     fn pico_tab_target(view: *mut c_void, x: *mut f64, y: *mut f64) -> isize;
     fn pico_window_number(view: *mut c_void) -> isize;
@@ -21,7 +22,7 @@ unsafe extern "C" {
     fn pico_close_preview(preview: *mut c_void);
 }
 
-gpui::actions!(pico, [ConfirmQuit]);
+gpui::actions!(pico, [ConfirmQuit, MinimizeWindow]);
 
 #[derive(Default)]
 struct QuitPrompt(bool);
@@ -29,7 +30,10 @@ impl Global for QuitPrompt {}
 
 pub(crate) fn install_menu(cx: &mut App) {
     use super::global_menu::MENUS;
-    let mut keys = vec![KeyBinding::new("cmd-q", ConfirmQuit, None)];
+    let mut keys = vec![
+        KeyBinding::new("cmd-q", ConfirmQuit, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+    ];
     let menus = MENUS
         .iter()
         .map(|(name, entries)| Menu {
@@ -48,6 +52,10 @@ pub(crate) fn install_menu(cx: &mut App) {
         .collect();
     cx.bind_keys(keys);
     cx.set_menus(menus);
+}
+
+pub(super) fn minimize_window(_: &MinimizeWindow, w: &mut Window, _: &mut App) {
+    w.minimize_window();
 }
 
 pub(super) fn confirm_quit(_: &ConfirmQuit, w: &mut Window, cx: &mut App) {
@@ -87,15 +95,40 @@ fn view(w: &Window) -> Option<*mut c_void> {
         _ => None,
     }
 }
+// With no drag, use the pointer at launch. For a drop capture the actual
+// release location before the asynchronous handoff can move the pointer.
+pub(super) fn pointer_display(
+    drop: Option<(&Window, Point<Pixels>)>,
+    cx: &App,
+) -> Option<gpui::DisplayId> {
+    let (view, x, y) = match drop {
+        Some((w, p)) => (view(w)?, p.x.to_f64(), p.y.to_f64()),
+        None => (std::ptr::null_mut(), 0., 0.),
+    };
+    let number = unsafe { pico_opening_display(view, x, y) };
+    cx.displays()
+        .into_iter()
+        .map(|d| d.id())
+        .find(|id| u32::from(*id) == number)
+}
+
 pub(super) fn style(w: &Window, step: Option<(f32, f32)>) {
     if let Some(view) = view(w) {
         let (dx, dy) = step.unwrap_or((1., 1.));
         unsafe { pico_window_style(view, dx as f64, dy as f64) }
     }
 }
-pub(super) fn tab_controls(w: &Window, left: f32, right: f32, height: f32) {
+pub(super) fn tab_controls(w: &Window, left: f32, right: f32, height: f32, trailing: f32) {
     if let Some(view) = view(w) {
-        unsafe { pico_tab_controls(view, left.into(), right.into(), height.into()) }
+        unsafe {
+            pico_tab_controls(
+                view,
+                left.into(),
+                right.into(),
+                height.into(),
+                trailing.into(),
+            )
+        }
     }
 }
 

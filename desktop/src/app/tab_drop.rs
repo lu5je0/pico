@@ -14,8 +14,7 @@ pub(super) struct Rail {
     inset: f32,
     width: f32,
     step: f32,
-    start: usize,
-    capacity: usize,
+    pub positions: motion::TabPositions,
     sidebar: Option<(f32, Vec<SideRow>)>,
 }
 
@@ -24,20 +23,12 @@ impl Rail {
         self.sidebar.is_some()
     }
 
-    pub fn update(
-        &mut self,
-        viewport: Size<Pixels>,
-        width: f32,
-        step: f32,
-        start: usize,
-        capacity: usize,
-    ) {
+    pub fn update(&mut self, viewport: Size<Pixels>, width: f32, positions: motion::TabPositions) {
         *self = Self {
             inset: (f32::from(viewport.width) - width) / 2.,
             width,
-            step,
-            start,
-            capacity,
+            step: positions.width + motion::GAP,
+            positions,
             sidebar: None,
         };
     }
@@ -85,7 +76,13 @@ impl Rail {
         if self.sidebar.is_some() {
             return self.width + 4.;
         }
-        super::chrome::RAIL_LEFT + index.saturating_sub(self.start) as f32 * self.step
+        super::chrome::RAIL_LEFT
+            + self
+                .positions
+                .cells
+                .get(index.saturating_sub(self.positions.start))
+                .map(|c| c.left)
+                .unwrap_or_default()
     }
 
     // Allow small deviations at the strip's edges while dragging horizontally.
@@ -106,6 +103,22 @@ impl Rail {
             && (-edge..self.width + edge).contains(&x)
     }
 
+    pub(super) fn strip_x(&self, p: Point<Pixels>) -> f32 {
+        f32::from(p.x) - self.inset - super::chrome::RAIL_LEFT
+    }
+
+    fn block_slot(&self, p: Point<Pixels>, count: usize) -> usize {
+        if self.sidebar.is_some() || !self.inside(p) {
+            return count;
+        }
+        let x = self.strip_x(p);
+        self.positions
+            .blocks
+            .iter()
+            .find(|b| x < b.center())
+            .map_or(count, |b| b.tabs.start.min(count))
+    }
+
     fn slot(&self, p: Point<Pixels>, count: usize) -> usize {
         if !self.inside(p) || self.step <= 0. {
             return count;
@@ -117,21 +130,25 @@ impl Rail {
                 .find(|r| y < r.top + self.step / 2.)
                 .map_or(count, |r| r.index.min(count));
         }
-        let x = f32::from(p.x) - self.inset - super::chrome::RAIL_LEFT;
-        let offset = ((x / self.step).round() as usize).min(self.capacity);
-        (self.start + offset).min(count)
+        let x = self.strip_x(p);
+        let offset = self
+            .positions
+            .cells
+            .partition_point(|cell| x >= cell.center() + motion::GAP / 2.);
+        (self.positions.start + offset).min(count)
     }
 }
 
 impl Desktop {
-    pub(super) fn receive_tab(
+    pub(super) fn receive_tabs(
         &mut self,
-        tab: Tab,
+        tabs: Vec<Tab>,
+        active: usize,
         index: usize,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for view in tab.root.leaves() {
+        for view in tabs.iter().flat_map(|tab| tab.root.leaves()) {
             self.watch(&view, w, cx);
             view.update(cx, |p, cx| {
                 p.pt = self.pt;
@@ -140,13 +157,14 @@ impl Desktop {
                 cx.notify()
             });
         }
-        self.tabs.insert(index, tab);
-        self.switch(index, w, cx);
+        self.tabs.splice(index..index, tabs);
+        self.switch(index + active, w, cx);
     }
 
-    pub(super) fn drop_tab(
+    pub(super) fn drop_tabs(
         &mut self,
-        key: usize,
+        keys: Vec<usize>,
+        whole_group: bool,
         pos: Point<Pixels>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -155,6 +173,10 @@ impl Desktop {
             return;
         };
         let hit = Pointer::at_release(w, pos);
+        #[cfg(target_os = "macos")]
+        let display_id = mac::pointer_display(Some((w, pos)), cx);
+        #[cfg(not(target_os = "macos"))]
+        let display_id = None;
         // A Wayland pointer remains grabbed by the source through button-up.
         // Wait for the compositor's leave/enter pair, without blocking input.
         let wait = if matches!(hit, Pointer::Compositor) {
@@ -179,40 +201,63 @@ impl Desktop {
                             .map(|p| (h, p))
                     });
                 let _ = source.update(cx, |s, w, cx| {
-                    let Some(i) = s.tabs.iter().position(|t| t.key == key) else {
+                    // Other tabs or a background PTY may have exited during handoff.
+                    let Some(i) = s.tabs.iter().position(|t| Some(&t.key) == keys.first()) else {
                         return;
                     };
-                    let tab = s.tabs[i].clone();
+                    let range = i..i + keys.len();
+                    let Some(batch) = s.tabs.get(range.clone()) else {
+                        return;
+                    };
+                    if !batch.iter().map(|t| t.key).eq(keys) {
+                        return;
+                    }
+                    let mut tabs = batch.to_vec();
+                    let active = if range.contains(&s.tab) { s.tab - i } else { 0 };
                     let moved = if let Some((handle, position)) = destination {
                         handle.update(cx, |other, target, cx| {
-                            let mut tab = tab;
-                            let index = if let Some((name, slot)) =
+                            let index = if whole_group {
+                                position.map_or(other.tabs.len(), |p| {
+                                    other.rail.block_slot(p, other.tabs.len())
+                                })
+                            } else if let Some((name, slot)) =
                                 position.and_then(|p| other.sidebar_drop(p, None))
                             {
-                                tab.sidebar_group = name;
+                                tabs[0].sidebar_group = name;
                                 slot
                             } else {
                                 position.map_or(other.tabs.len(), |p| {
+                                    if other.settings.tabs.custom_tab_groups
+                                        && !other.rail.is_vertical()
+                                        && other.rail.inside(p)
+                                        && let Some(slot) =
+                                            other.rail.positions.before_group(other.rail.strip_x(p))
+                                    {
+                                        tabs[0].sidebar_group = None;
+                                        return slot.min(other.tabs.len());
+                                    }
                                     other.rail.slot(p, other.tabs.len())
                                 })
                             };
-                            other.receive_tab(tab, index, target, cx);
+                            other.receive_tabs(tabs, active, index, target, cx);
                             target.activate_window();
                         })
-                    } else if s.tabs.len() > 1 {
-                        create_window(First::Detached(tab, s.pt - s.settings.font_size), cx).map(
-                            |_new| {
-                                #[cfg(target_os = "macos")]
-                                let _ =
-                                    _new.update(cx, |_, target, _| mac::offset_window(w, target));
-                            },
+                    } else if whole_group || s.tabs.len() > 1 {
+                        create_window(
+                            First::Detached(tabs, active, s.pt - s.settings.font_size),
+                            display_id,
+                            cx,
                         )
+                        .map(|_new| {
+                            #[cfg(target_os = "macos")]
+                            let _ = _new.update(cx, |_, target, _| mac::offset_window(w, target));
+                        })
                     } else {
                         return;
                     };
                     // Never destroy the source or the shell on a failed handoff.
                     match moved {
-                        Ok(()) => s.close_tab(i, w, cx),
+                        Ok(()) => s.remove_tabs(range, w, cx),
                         Err(err) => eprintln!("无法移动标签页 · {err:#}"),
                     }
                 });
@@ -322,7 +367,11 @@ mod tests {
     #[test]
     fn short_drag_can_detach_or_enter_an_adjacent_window() {
         let mut rail = Rail::default();
-        rail.update(size(px(900.), px(700.)), 900., 200., 0, 4);
+        rail.update(
+            size(px(900.), px(700.)),
+            900.,
+            super::motion::TabPositions::new(200. - super::motion::GAP, 0, [0.; 4]),
+        );
         assert!(rail.inside(point(px(180.), px(30.))));
         assert!(!rail.inside(point(px(180.), px(32.))));
         assert!(!rail.inside(point(px(180.), px(-1.))));
@@ -335,11 +384,32 @@ mod tests {
     fn keyboard_menu_tracks_the_visible_slot_on_resize() {
         let mut rail = Rail::default();
         let left = super::super::chrome::RAIL_LEFT;
-        rail.update(size(px(1100.), px(700.)), 1098., 204., 0, 4);
+        rail.update(
+            size(px(1100.), px(700.)),
+            1098.,
+            super::motion::TabPositions::new(204. - super::motion::GAP, 0, [0.; 4]),
+        );
         assert_eq!(rail.tab_left(1), left + 204.);
-        rail.update(size(px(640.), px(700.)), 494., 82.5, 3, 4);
+        rail.update(
+            size(px(640.), px(700.)),
+            494.,
+            super::motion::TabPositions::new(82.5 - super::motion::GAP, 3, [0.; 4]),
+        );
         assert_eq!(rail.tab_left(3), left);
         assert_eq!(rail.tab_left(4), left + 82.5);
+    }
+
+    #[test]
+    fn group_headers_do_not_shift_drop_or_menu_indices() {
+        let mut rail = Rail::default();
+        let left = super::super::chrome::RAIL_LEFT;
+        let positions = super::motion::TabPositions::new(100., 0, [80., 0., 80., 0.]);
+        let third = left + positions.cells[2].left;
+        rail.update(size(px(900.), px(700.)), 900., positions);
+        assert_eq!(rail.tab_left(2), third);
+        for (x, index) in [(third - 60., 2), (third + 30., 2), (third + 80., 3)] {
+            assert_eq!(rail.slot(point(px(x), px(14.)), 4), index);
+        }
     }
 
     #[test]
@@ -376,7 +446,11 @@ mod tests {
     fn strip_drop_respects_shadows_and_hidden_tabs() {
         let mut rail = Rail::default();
         let left = super::super::chrome::RAIL_LEFT;
-        rail.update(size(px(900.), px(700.)), 802., 100., 3, 6);
+        rail.update(
+            size(px(900.), px(700.)),
+            802.,
+            super::motion::TabPositions::new(100. - super::motion::GAP, 3, [0.; 6]),
+        );
         assert!(rail.inside(point(px(97.), px(67.))));
         assert!(!rail.inside(point(px(120.), px(25.))));
         assert!(!rail.inside(point(px(120.), px(112.))));

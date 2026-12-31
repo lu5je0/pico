@@ -123,7 +123,7 @@ impl Desktop {
             Action::CopyMode => v.update(cx, |p, cx| p.enter_copy(cx)),
             Action::NewTab => self.local(v.read(cx).cwd(), None, w, cx),
             Action::NewTabPicker => self.popup(Layer::NewTab, w, cx),
-            Action::NewWindow => open(First::Local(v.read(cx).cwd()), cx),
+            Action::NewWindow => open(First::Local(v.read(cx).cwd()), Some(w), cx),
             Action::ClosePane => self.remove(&v, w, cx),
             Action::NextTab => self.switch((self.tab + 1) % n, w, cx),
             Action::PreviousTab => self.switch((self.tab + n - 1) % n, w, cx),
@@ -155,7 +155,7 @@ impl Desktop {
             }
             Action::DetachWindow => {
                 if n > 1 || self.tabs[self.tab].root.leaves().len() > 1 {
-                    match create_window(First::Pane(v.clone()), cx) {
+                    match create_window(First::Pane(v.clone()), opening_display(Some(w), cx), cx) {
                         Ok(_) => self.remove(&v, w, cx),
                         Err(e) => {
                             self.popup(Layer::Settings, w, cx);

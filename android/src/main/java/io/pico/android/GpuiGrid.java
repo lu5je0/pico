@@ -31,7 +31,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
         int stroke, int beam, int paper, int extraCount);
     private static native int registerFont(int style, byte[] data);
     private static native long renderMask(ByteBuffer buffer,int width,int height,int pad,
-        float font,float cellWidth,float lineHeight,int codepoint,int flags);
+        float font,float cellWidth,float lineHeight,int codepoint,int flags,int boxWidth,int boxHeight);
     private static final String[] FACES={"Regular","SemiBold","Italic","SemiBoldItalic"};
     private static final boolean[] loaded=new boolean[FACES.length];
     private static synchronized void ensureFace(Context context,int style) {
@@ -288,8 +288,18 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
         glUniform1f(atlasSize,extent);
     }
     // Rasterize a tile only on an atlas miss. Cursor and tint stay on the GPU.
-    private long glyph(int cp,int combining,int style) {
+    private long glyph(int cp,int combining,int style,Frame f,int cell) {
         long key=cp|((long)combining<<21)|((long)style<<42);
+        // Fractional grids alternate between two integer widths/heights.
+        // Only box glyphs need atlas variants for the snapped cell edges.
+        int w=0,h=0;
+        if(cp>=0x2500&&cp<=0x257f&&combining==0){
+            int col=cell%f.cols,row=cell/f.cols-firstRow;
+            float top=f.top+firstRow*f.ch;
+            w=Math.round(f.left+(col+1)*f.cw)-Math.round(f.left+col*f.cw);
+            h=Math.round(top+(row+1)*f.ch)-Math.round(top+row*f.ch);
+            key|=(long)(w&1)<<48|(long)(h&1)<<49;
+        }
         Long old=glyphs.get(key);
         if(old!=null)return old;
         int index=glyphs.size(),pitch=extent/tileW;
@@ -298,7 +308,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
         long crop=-1;
         if(combining==0) {
             ensureFace(getContext(),style&3);
-            crop=renderMask(mask,tileW,tileH,pad,lastFont,lastW,lastH,cp,style);
+            crop=renderMask(mask,tileW,tileH,pad,lastFont,lastW,lastH,cp,style,w,h);
         }
         boolean terminal=crop>=0;
         if(crop==-1) {
@@ -347,7 +357,7 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
             long id=-1;
             if(cp!=0x10eeee&&(flags&SPACER)==0&&((cp!=0&&cp!=32)||(flags&12)!=0)){
                 id=glyph(cp>0&&Character.isValidCodePoint(cp)?cp:32,
-                    extra>0&&Character.isValidCodePoint(extra)?extra:0,flags&(STYLE|WIDE));
+                    extra>0&&Character.isValidCodePoint(extra)?extra:0,flags&(STYLE|WIDE),f,i);
                 if(id==-1)return false;
             }
             words.put(f.cells[k+2]).put(i==cursor?0xff191919:f.cells[k+1]).put((int)id).put((int)(id>>>32));

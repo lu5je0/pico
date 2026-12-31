@@ -21,6 +21,7 @@ pub(super) enum Layer {
     None,
     Settings,
     Servers(i32),
+    GroupServers(usize),
     NewTab,
     Sessions,
     Tabs,
@@ -64,6 +65,7 @@ impl Side {
 pub struct Editor {
     fields: Vec<Entity<Field>>,
     profile: Profile,
+    after_tab: Option<usize>,
     clear: bool,
     busy: bool,
 }
@@ -93,6 +95,7 @@ enum Op {
     VerticalTabs,
     CustomGroups(bool),
     AssignGroup(Option<String>),
+    DissolveGroup(chrome::Host),
     SaveName,
     SidebarWidth(u16),
     StepResize,
@@ -108,6 +111,7 @@ enum Op {
     Hint(String),
     Swap(View),
     Split(bool),
+    NewTabAfter(usize),
     HideTab(usize),
     Close,
 }
@@ -206,6 +210,7 @@ impl Desktop {
                 | Layer::Gateways
                 | Layer::Hosts
                 | Layer::Servers(_)
+                | Layer::GroupServers(_)
                 | Layer::Hints
                 | Layer::Sessions
                 | Layer::Swap

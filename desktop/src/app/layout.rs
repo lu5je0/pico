@@ -10,6 +10,7 @@ pub struct Tab {
     // UI grouping is independent of the persistent split layout ID.
     pub custom_title: Option<String>,
     pub sidebar_group: Option<String>,
+    pub skip_host_group: bool,
     pub group: String,
     pub saved: Option<crate::transport::layouts::Snapshot>,
     pub writer: crate::transport::layouts::Writer,
@@ -23,6 +24,7 @@ impl Tab {
         Self {
             custom_title: None,
             sidebar_group: None,
+            skip_host_group: false,
             group: crate::transport::session_id(),
             saved: None,
             writer: Default::default(),

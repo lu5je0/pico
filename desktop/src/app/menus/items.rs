@@ -337,7 +337,7 @@ impl Desktop {
             Layer::Sessions => {
                 rows = self.recovery(cx);
             }
-            Layer::Hosts | Layer::Servers(_) => {
+            Layer::Hosts | Layer::Servers(_) | Layer::GroupServers(_) => {
                 for p in &self.settings.servers {
                     let detail = self
                         .settings
@@ -538,15 +538,17 @@ impl Desktop {
                 ));
             }
             Layer::GroupMenu(id, name, at) => {
-                rows.push(Item::new(
-                    "edit",
-                    "重命名分组",
-                    name,
-                    Go(Layer::Name(
-                        NameTarget::Group(id.clone(), name.clone()),
-                        Some(*at),
-                    )),
-                ));
+                if !matches!(id, chrome::Host::Ungrouped) {
+                    rows.push(Item::new(
+                        "edit",
+                        "重命名分组",
+                        name,
+                        Go(Layer::Name(
+                            NameTarget::Group(id.clone(), name.clone()),
+                            Some(*at),
+                        )),
+                    ));
+                }
                 rows.push(Item::new(
                     "plus",
                     "新建分组",
@@ -556,6 +558,14 @@ impl Desktop {
                         Some(*at),
                     )),
                 ));
+                if !matches!(id, chrome::Host::Custom(None) | chrome::Host::Ungrouped) {
+                    rows.push(Item::new(
+                        "layers",
+                        "解散分组",
+                        "保留标签",
+                        DissolveGroup(id.clone()),
+                    ));
+                }
             }
             Layer::MoveGroup(anchor) => {
                 let current = &self.tabs[self.tab].sidebar_group;
@@ -597,21 +607,30 @@ impl Desktop {
             Layer::Name(..) => rows.push(Item::new("check", "确定", "Enter", SaveName)),
             Layer::TabMenu(anchor) => {
                 let key = self.tabs[self.tab].key;
+                if self.in_named_group(cx) {
+                    let label = if self.settings.tabs.vertical_tabs {
+                        "在下方新建标签页"
+                    } else {
+                        "在右侧新建标签页"
+                    };
+                    rows.push(Item::new("plus", label, "", NewTabAfter(key)));
+                }
                 rows.push(Item::new(
                     "edit",
                     "重命名标签",
                     "",
                     Go(Layer::Name(NameTarget::Tab(key), *anchor)),
                 ));
-                if self.settings.tabs.vertical_tabs {
-                    rows.push(Item::new(
-                        "plus",
-                        "新建分组",
-                        "移入此标签",
-                        Go(Layer::Name(NameTarget::NewGroup(key), *anchor)),
-                    ));
+                if !self.settings.tabs.vertical_tabs {
+                    rows.push(Item::new("layers", "分组方式", "", Go(Layer::Grouping)));
                 }
-                if self.settings.tabs.vertical_tabs && self.settings.tabs.custom_tab_groups {
+                rows.push(Item::new(
+                    "plus",
+                    "新建分组",
+                    "移入此标签",
+                    Go(Layer::Name(NameTarget::NewGroup(key), *anchor)),
+                ));
+                if self.settings.tabs.custom_tab_groups {
                     rows.push(Item::new(
                         "layers",
                         "移至分组",

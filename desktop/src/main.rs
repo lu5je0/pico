@@ -122,7 +122,7 @@ fn main() {
             }
         })
         .detach();
-        open(first, cx);
+        open(first, None, cx);
         #[cfg(target_os = "linux")]
         if let Some(listener) = listener
             && let Ok(requests) = instance::listen(listener)
@@ -135,7 +135,7 @@ fn main() {
                     };
                     if cx
                         .update(|cx| {
-                            open(first, cx);
+                            open(first, None, cx);
                             cx.activate(true);
                         })
                         .is_err()

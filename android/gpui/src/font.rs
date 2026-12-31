@@ -54,6 +54,8 @@ pub unsafe extern "system" fn Java_io_pico_android_GpuiGrid_renderMask(
     line: f32,
     code: i32,
     flags: i32,
+    box_width: i32,
+    box_height: i32,
 ) -> i64 {
     let Some(ch) = char::from_u32(code as u32) else {
         return -2;
@@ -83,7 +85,19 @@ pub unsafe extern "system" fn Java_io_pico_android_GpuiGrid_renderMask(
     };
     RASTER.with_borrow_mut(|r| {
         r.resize(px, line);
-        let m = match r.glyph(|i| FONTS[i].get().unwrap(), ch, style) {
+        let m = match r.cell_glyph(
+            |i| FONTS[i].get().unwrap(),
+            ch,
+            style,
+            || {
+                // Phone grids scale with the font, including shared previews.
+                (
+                    box_width as f32,
+                    box_height as f32,
+                    (px / 14.).round().max(1.),
+                )
+            },
+        ) {
             Ok(Some(m)) => m,
             Ok(None) => return -1,
             Err(_) => return -2,

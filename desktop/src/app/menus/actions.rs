@@ -48,12 +48,11 @@ impl Desktop {
                 w,
                 cx,
             ),
-            Connect(id) => self.connect(
+            Connect(id) => self.connect_from_menu(
                 &self.settings.profile(&id).context("配置不存在")?.clone(),
-                None,
                 w,
                 cx,
-            ),
+            )?,
             Expand(key) => {
                 self.expanded_group = (self.expanded_group.as_ref() != Some(&key)).then_some(key);
             }
@@ -117,6 +116,10 @@ impl Desktop {
                     self.settings.servers = next.servers;
                     self.connect(&p, Some(Relay::Install(transport::session_id())), w, cx)
                 }
+            }
+            DissolveGroup(id) => {
+                self.dissolve_group(id, cx)?;
+                self.dismiss(w, cx)
             }
             AssignGroup(name) => {
                 self.tabs[self.tab].sidebar_group = name;
@@ -207,6 +210,11 @@ impl Desktop {
                 w.set_vsync(self.settings.vsync);
                 self.zoom(self.settings.font_size + delta, cx);
                 self.sync_layout(cx);
+                if matches!(op, CustomGroups(false)) {
+                    for tab in &mut self.tabs {
+                        tab.skip_host_group = false;
+                    }
+                }
                 if matches!(op, CustomGroups(_)) {
                     self.dismiss(w, cx);
                 }
@@ -227,6 +235,11 @@ impl Desktop {
                 _ => {}
             },
             Split(axis) => self.split(axis, w, cx),
+            NewTabAfter(key) => {
+                if let Some(i) = self.tabs.iter().position(|tab| tab.key == key) {
+                    self.group_add(i, i + 1, w, cx)?;
+                }
+            }
             HideTab(key) => self.hide_tab(key, w, cx),
             Close => self.close_tab(self.tab, w, cx),
             Tab(n) => {
