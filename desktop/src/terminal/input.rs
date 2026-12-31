@@ -131,6 +131,9 @@ impl EntityInputHandler for Pane {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !s.is_empty() {
+            self.pointer_on_input(cx);
+        }
         if !self.preedit.is_empty() {
             self.preedit.clear();
             cx.notify();
@@ -149,6 +152,9 @@ impl EntityInputHandler for Pane {
             return;
         }
         self.preedit = s.replace(['\r', '\n'], "");
+        if !self.preedit.is_empty() {
+            self.pointer_on_input(cx);
+        }
         cx.notify()
     }
     fn bounds_for_range(

@@ -964,10 +964,18 @@ impl Platform for MacPlatform {
     /// Match cursor style to one of the styles available
     /// in macOS's [NSCursor](https://developer.apple.com/documentation/appkit/nscursor).
     fn set_cursor_style(&self, style: CursorStyle) {
+        thread_local! {
+            static HIDDEN: Cell<bool> = const { Cell::new(false) };
+        }
         unsafe {
             if style == CursorStyle::None {
+                HIDDEN.set(true);
                 let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves:YES];
                 return;
+            }
+            // A click or a scroll can restore the same cursor without moving it.
+            if HIDDEN.replace(false) {
+                let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves:NO];
             }
 
             let new_cursor: id = match style {

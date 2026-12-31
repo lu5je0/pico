@@ -255,6 +255,7 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> Option<MarginColors> {
         self.owner_window = Some(w.window_handle());
+        self.pointer_hover(hovered && w.is_window_active() && !cx.has_active_drag(), cx);
         self.link_hover = None;
         self.repaint.begin_paint();
         let zoom = w.scale_factor().max(1.);
@@ -678,6 +679,7 @@ impl Render for Pane {
             .size_full()
             .overflow_hidden()
             .track_focus(&focus)
+            .on_key_down(cx.listener(|p, _, _, cx| p.pointer_on_input(cx)))
             .when(!self.drawn_mouse_mode, |el| el.cursor_text())
             .pt(px(self.insets.top.inset))
             .pr(px(self.insets.right.inset))
@@ -697,6 +699,7 @@ impl Render for Pane {
                 }
             }))
             .on_hover(cx.listener(|p, over: &bool, _, cx| {
+                p.pointer_hover(*over, cx);
                 if !*over && p.link_hover.is_some() {
                     cx.notify();
                 }
@@ -731,7 +734,9 @@ impl Render for Pane {
                                 if let Some(margins) = margins {
                                     p.paint_margins(w, bounds, &margins);
                                 }
-                                if p.link_hover.is_some() {
+                                if matches!(p.pointer, mouse::Pointer::Hidden) {
+                                    w.set_cursor_style(CursorStyle::None, &hitbox);
+                                } else if p.link_hover.is_some() {
                                     w.set_cursor_style(CursorStyle::PointingHand, &hitbox);
                                 }
                             })

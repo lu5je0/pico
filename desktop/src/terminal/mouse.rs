@@ -2,6 +2,83 @@
 use super::geometry::mouse_coord;
 use super::*;
 
+#[derive(Default)]
+pub(super) enum Pointer {
+    #[default]
+    Outside,
+    Visible,
+    Waiting {
+        deadline: Instant,
+        _timer: Task<()>,
+    },
+    Hidden,
+}
+
+impl Pane {
+    pub(crate) fn set_mouse_hide_wait(&mut self, seconds: f64) {
+        if self.mouse_hide_wait != seconds {
+            self.mouse_hide_wait = seconds;
+            self.pointer = Pointer::Outside;
+        }
+    }
+
+    pub(super) fn pointer_on_input(&mut self, cx: &mut Context<Self>) {
+        if self.mouse_hide_wait < 0. && matches!(self.pointer, Pointer::Visible) {
+            self.pointer = Pointer::Hidden;
+            cx.notify();
+        }
+    }
+
+    // Only pointer activity extends the deadline. Reuse the same sleeping task
+    // throughout a burst of motion, and cancel it when the pointer leaves.
+    fn pointer_activity(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.pointer, Pointer::Hidden) {
+            cx.notify();
+        }
+        if self.mouse_hide_wait <= 0. {
+            self.pointer = Pointer::Visible;
+            return;
+        }
+        let wait = Duration::from_secs_f64(self.mouse_hide_wait);
+        let next = Instant::now() + wait;
+        if let Pointer::Waiting { deadline, .. } = &mut self.pointer {
+            *deadline = next;
+            return;
+        }
+        let timer = cx.spawn(async move |this, cx| {
+            let mut delay = wait;
+            loop {
+                Timer::after(delay).await;
+                let next = this.update(cx, |p, cx| {
+                    let Pointer::Waiting { deadline, .. } = p.pointer else {
+                        return None;
+                    };
+                    if let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                        return Some(left);
+                    }
+                    p.pointer = Pointer::Hidden;
+                    cx.notify();
+                    None
+                });
+                let Ok(Some(left)) = next else { break };
+                delay = left;
+            }
+        });
+        self.pointer = Pointer::Waiting {
+            deadline: next,
+            _timer: timer,
+        };
+    }
+
+    pub(super) fn pointer_hover(&mut self, over: bool, cx: &mut Context<Self>) {
+        if !over {
+            self.pointer = Pointer::Outside;
+        } else if matches!(self.pointer, Pointer::Outside) {
+            self.pointer_activity(cx);
+        }
+    }
+}
+
 pub(super) struct Wheel {
     speed: f32,
     lines: f32,
@@ -120,6 +197,7 @@ impl Pane {
         true
     }
     pub(super) fn down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.pointer_activity(cx);
         self.link_press = None;
         self.focus.focus(w);
         cx.emit(Notice::Focus);
@@ -177,6 +255,7 @@ impl Pane {
         cx.notify()
     }
     pub(super) fn moved(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pointer_activity(cx);
         if self
             .link_press
             .as_ref()
@@ -208,6 +287,7 @@ impl Pane {
         }
     }
     pub(super) fn up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pointer_activity(cx);
         if self.copying() {
             return;
         }
@@ -235,6 +315,7 @@ impl Pane {
         cx.notify()
     }
     pub(super) fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pointer_activity(cx);
         self.link_press = None;
         if self.copying() {
             self.scroll_copy(

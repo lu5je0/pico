@@ -257,6 +257,7 @@ Linux 通过会话总线为每个窗口单独导出 `com.canonical.dbusmenu`。X
 font_size = 12.5
 tab_font_size = 14
 padding = 0
+mouse_hide_wait = 3.0
 adaptive_background = true
 step_resize = true
 safe_area = { top = 0, right = 0, bottom = 0, left = 0 }
@@ -272,7 +273,8 @@ font_size = 13
 vsync = true
 ```
 
-- 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`adaptive_background`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
+- 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`mouse_hide_wait`、`adaptive_background`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
+- `mouse_hide_wait` 只控制终端区域的鼠标指针。正数表示鼠标闲置多少秒后隐藏，默认 `3.0`，打字不会重新计时。设为 `0` 关闭自动隐藏，设为负数（如 `-1`）则在按键或输入法输入时立即隐藏。移动、点击或滚动鼠标都会重新显示指针。
 - 同一条规则的条件需全部满足。省略的条件不限，数组内任意值匹配即可。`host` 匹配本机短主机名，忽略大小写，与 SSH 目标无关。`os` 可选 `linux` 或 `macos`。
 - `screen = "main"` 指内置屏，`"external"` 指外接屏，和主屏幕设置无关。macOS 使用系统的内置标记，Linux 将 eDP、LVDS、DSI 接口识别为内置屏。无法获得屏幕信息时仅匹配不限制屏幕的规则。Wayland 跨屏时，在窗口完全离开原屏幕后切换。
 - 每个配置项从上到下取首条匹配且包含该项的规则，未覆盖的项使用全局值。`safe_area` 整体匹配，四边以逻辑像素为单位。将更具体的规则排在前面。

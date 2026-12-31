@@ -395,6 +395,7 @@ impl Desktop {
         view.update(cx, |p, cx| {
             p.pt = self.pt;
             p.adaptive_background = self.settings.adaptive_background;
+            p.set_mouse_hide_wait(self.settings.mouse_hide_wait);
             p.fallback_font.clone_from(&self.settings.fallback_font);
             cx.notify()
         })

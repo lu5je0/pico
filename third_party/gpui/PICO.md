@@ -14,6 +14,8 @@ archive when updating.
   window via X11 KDE properties or KWin's Wayland appmenu protocol. The
   desktop app owns the D-Bus connection and X11 registrar subscription.
 - macOS menu key equivalents map Enter to AppKit's carriage return.
+- On macOS, leaving `CursorStyle::None` clears the AppKit hide request even
+  when a wheel or button event restores the same cursor without motion.
 - On Linux, a focus change publishes the incoming input handler's caret in
   the same frame. Deferred updates skip the outgoing handler. Wayland treats
   an empty preedit as the end of composition so it can accept the new caret.

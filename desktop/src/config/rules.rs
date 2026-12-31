@@ -22,6 +22,7 @@ pub struct Preferences {
     pub vsync: bool,
     pub local_persistence: bool,
     pub padding: f32,
+    pub mouse_hide_wait: f64,
     pub adaptive_background: bool,
     pub border: bool,
 }
@@ -37,6 +38,7 @@ impl Default for Preferences {
                 && env::var_os("PICO_METAL_VSYNC").as_deref() == Some(std::ffi::OsStr::new("1")),
             local_persistence: true,
             padding: 0.,
+            mouse_hide_wait: 3.,
             adaptive_background: true,
             border: true,
         }
@@ -73,6 +75,12 @@ impl Preferences {
             );
         }
         ensure!(self.safe_area.valid(), "每边安全区必须在 0 到 160 之间");
+        ensure!(
+            self.mouse_hide_wait.is_finite()
+                && std::time::Duration::try_from_secs_f64(self.mouse_hide_wait.max(0.))
+                    .is_ok_and(|wait| std::time::Instant::now().checked_add(wait).is_some()),
+            "mouse_hide_wait 必须是有效的秒数"
+        );
         Ok(())
     }
 }
@@ -332,6 +340,9 @@ impl Rules {
         if new.padding != old.padding {
             set("padding", Value::from(new.padding as f64));
         }
+        if new.mouse_hide_wait != old.mouse_hide_wait {
+            set("mouse_hide_wait", Value::from(new.mouse_hide_wait));
+        }
         for (key, before, after) in [
             ("vsync", old.vsync, new.vsync),
             ("step_resize", old.step_resize, new.step_resize),
@@ -402,6 +413,28 @@ padding = 3
         assert_eq!(external.safe_area.right, 2.);
         assert_eq!(rules.resolve(None).font_size, 12.5);
         assert_eq!(rules.resolve(Some(true)), main);
+        Ok(())
+    }
+    #[test]
+    fn mouse_hide_wait_supports_idle_typing_and_disabled_modes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(Rules::load(dir.path())?.resolve(None).mouse_hide_wait, 3.);
+        fs::write(
+            dir.path().join("config.toml"),
+            "mouse_hide_wait = 0\n[[rules]]\nwhen = {screen='main'}\nmouse_hide_wait = -1\n",
+        )?;
+        let rules = Rules::load(dir.path())?;
+        let mut main = rules.resolve(Some(true));
+        assert_eq!(main.mouse_hide_wait, -1.);
+        assert_eq!(rules.resolve(None).mouse_hide_wait, 0.);
+        main.mouse_hide_wait = 0.25;
+        rules.save(dir.path(), Some(true), &main)?;
+        let reloaded = Rules::load(dir.path())?;
+        assert_eq!(reloaded.resolve(Some(true)), main);
+        assert_eq!(reloaded.resolve(Some(false)).mouse_hide_wait, 0.);
+        for value in ["nan", "inf", "1e50"] {
+            assert!(Rules::parse(format!("mouse_hide_wait = {value}"), "pc", "linux").is_err());
+        }
         Ok(())
     }
     #[test]
