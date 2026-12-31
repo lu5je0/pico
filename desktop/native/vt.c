@@ -34,7 +34,7 @@ typedef struct {
 } RenderCell;
 
 typedef struct {
-    uint16_t cols, rows, x, y;
+    uint16_t cols, rows, x, y, ime_x, ime_y;
     uint8_t shape;
     bool pending_wrap;
     // dimensions() caps the grid at 1024 rows.
@@ -472,6 +472,8 @@ const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
     PicoCursor draw = pico_cursor(&cursor, cols, rows);
     info->x = (uint16_t)draw.x;
     info->y = (uint16_t)draw.y;
+    info->ime_x = draw.ime_x;
+    info->ime_y = draw.ime_y;
     info->shape = draw.shape;
     if (redraw) {
         GhosttyRenderStateDirty all = GHOSTTY_RENDER_STATE_DIRTY_FULL;

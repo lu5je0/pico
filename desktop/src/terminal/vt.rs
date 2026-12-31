@@ -47,6 +47,7 @@ pub struct Frame {
     pub margins: MarginColors,
     /// Glyph-leading viewport coordinates and shape (block = 0, beam = 1, underline = 2).
     pub cursor: Option<(u16, u16, u8)>,
+    pub ime_position: Option<(u16, u16)>,
     pub pending_wrap: bool,
     pub(crate) extras: Arc<[ExtraCursor]>,
     pub images: Arc<[Placement]>,
@@ -58,7 +59,7 @@ impl Frame {
     // The VT cursor can be left on the previous line while the next printable
     // grapheme is already destined for column zero. At the bottom it scrolls.
     pub fn ime_cell(&self) -> Option<(usize, usize)> {
-        let (x, y, _) = self.cursor?;
+        let (x, y) = self.ime_position?;
         if self.pending_wrap {
             Some((0, (y + 1).min(self.rows.saturating_sub(1)) as usize))
         } else {
@@ -112,6 +113,8 @@ struct FrameInfo {
     rows: u16,
     x: u16,
     y: u16,
+    ime_x: u16,
+    ime_y: u16,
     shape: u8,
     pending_wrap: bool,
     dirty: [u64; 16],
@@ -670,6 +673,7 @@ impl Terminal {
                 background_rows: [0; 16],
                 margins: MarginColors::solid(super::PAPER),
                 cursor: None,
+                ime_position: None,
                 pending_wrap: false,
                 extras: Arc::default(),
                 images: Arc::default(),
@@ -689,6 +693,8 @@ impl Terminal {
             margins: self.margins.clone(),
             cursor: (info.x < info.cols && info.y < info.rows)
                 .then_some((info.x, info.y, info.shape)),
+            ime_position: (info.ime_x < info.cols && info.ime_y < info.rows)
+                .then_some((info.ime_x, info.ime_y)),
             pending_wrap: info.pending_wrap,
             extras: if info.extra_count == 0 {
                 Arc::default()
@@ -912,6 +918,7 @@ mod tests {
         vt.write(b"\x1b[1;3H"); // Deliberately place the real cursor on the tail.
         let tail = vt.frame();
         assert_eq!(tail.cursor, Some((1, 0, 0)));
+        assert_eq!(tail.ime_cell(), Some((2, 0)));
         let span = tail.cursor_span(true, false).unwrap();
         assert_eq!(span, expected);
         assert!(span.inverts(1, 0) && span.inverts(2, 0));
@@ -1105,6 +1112,37 @@ mod tests {
         assert_eq!(next.cells[0], first.cells[0]);
         vt.resize(0, 0, 0, 0);
         assert_eq!(vt.frame().cells.len(), 1);
+    }
+
+    #[test]
+    fn ime_follows_hidden_cursor_without_painting_it() {
+        let mut vt = Terminal::new(120, 32);
+        // Pi positions the terminal cursor for the IME but draws its own caret.
+        vt.write(b"\x1b[?2026h\x1b[29;1Habc\x1b[29;4H\x1b[?25l\x1b[?2026l");
+        let frame = vt.frame();
+        assert_eq!(frame.ime_cell(), Some((3, 28)));
+        assert_eq!(frame.cursor, None);
+        assert!(frame.cursor_span(true, true).is_none());
+        vt.write(b"\x1b[30;8H");
+        assert_eq!(vt.frame().ime_cell(), Some((7, 29)));
+        vt.write(b"\x1b[?25h");
+        let frame = vt.frame();
+        assert_eq!(frame.cursor, Some((7, 29, 0)));
+        assert_eq!(frame.ime_cell(), Some((7, 29)));
+    }
+
+    #[test]
+    fn ime_hidden_cursor_respects_wide_text_wrap_and_viewport() {
+        let mut vt = Terminal::new(6, 3);
+        vt.write("\x1b[?25l1234中".as_bytes());
+        assert_eq!(vt.frame().ime_cell(), Some((0, 1)));
+        vt.write("文".as_bytes());
+        assert_eq!(vt.frame().ime_cell(), Some((2, 1)));
+        vt.write(b"\r\n3\r\n4");
+        vt.scroll(1);
+        assert_eq!(vt.frame().ime_cell(), None);
+        assert!(vt.bottom());
+        assert_eq!(vt.frame().ime_cell(), Some((1, 2)));
     }
 
     #[test]

@@ -390,7 +390,7 @@ impl Pane {
         let rect =
             |x: usize, y: usize, n: usize| Bounds::new(pos(x, y), size(px(cw * n as f32), px(ch)));
         let base = font(FONT);
-        // Avoid publishing a transient (0,0) while a TUI hides the cursor to redraw.
+        // Keep the last anchor only while the insertion point is outside the viewport.
         if let Some((x, y)) = frame.ime_cell() {
             let next = rect(x, y, 1);
             if focused && (!self.ime_focused || self.ime != next) {

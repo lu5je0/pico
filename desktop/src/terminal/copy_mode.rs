@@ -614,6 +614,7 @@ impl CopyMode {
                 cells: cells.into(),
                 background_rows: [u64::MAX; 16],
                 cursor: Some(((col - self.left) as u16, (row - self.top) as u16, 0)),
+                ime_position: None,
                 pending_wrap: false,
                 extras: Arc::default(),
                 images: Arc::default(),
