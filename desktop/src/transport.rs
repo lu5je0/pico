@@ -1,4 +1,4 @@
-//! PTY transport API. Configuration contains only opaque OS credential references.
+//! PTY transport API. Configuration contains only opaque credential references.
 //! Linux and macOS share the worker, OpenSSH and transfer protocol.
 use serde::{Deserialize, Serialize};
 use std::{io::Read, path::PathBuf};
@@ -14,6 +14,8 @@ pub struct SshHost {
     #[serde(serialize_with = "identity_path")]
     pub identity: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    // macOS vault references are separate from pre-vault Keychain items.
+    #[cfg_attr(target_os = "macos", serde(rename = "vault_credential"))]
     pub credential: String,
 }
 

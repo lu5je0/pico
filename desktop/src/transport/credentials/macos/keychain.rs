@@ -1,7 +1,7 @@
 //! Generic passwords in the user's default local keychain. Keep all Security
 //! and CoreFoundation objects within synchronous calls on the current thread.
 use super::super::{
-    Password, check_password,
+    Password,
     vault::{Access, Keychain},
 };
 use anyhow::{Context, Result, ensure};
@@ -11,7 +11,6 @@ use std::{ffi::c_void, ptr, slice};
 type Object = *const c_void;
 const UTF8: u32 = 0x0800_0100;
 const NOT_FOUND: i32 = -25300;
-const LEGACY: &str = "pico SSH password";
 const MASTER: &str = "pico SSH vault";
 const ACCOUNT: &str = "master-v1";
 const DUPLICATE: i32 = -25299;
@@ -62,6 +61,7 @@ unsafe extern "C" {
     static kSecUseAuthenticationUISkip: Object;
     fn SecItemAdd(query: Object, result: *mut Object) -> i32;
     fn SecItemCopyMatching(query: Object, result: *mut Object) -> i32;
+    #[cfg(test)]
     fn SecItemDelete(query: Object) -> i32;
 }
 
@@ -169,6 +169,7 @@ fn read(service: &str, record: &str, access: Access) -> Result<Option<Password>>
     }
 }
 
+#[cfg(test)]
 fn clear(service: &str, record: &str) -> Result<()> {
     let dict = query(service, record)?;
     let status = unsafe { SecItemDelete(dict.0) };
@@ -196,16 +197,6 @@ impl Keychain for System {
             .map_err(|_| anyhow::anyhow!("无法生成主密钥"))?;
         add(MASTER, ACCOUNT, &key.0)?;
         read(MASTER, ACCOUNT, access)?.context("未能回读 pico 主密钥")
-    }
-
-    fn legacy(&self, record: &str) -> Result<Password> {
-        let value = read(LEGACY, record, Access::Login)?.context("未找到保存的 SSH 密码")?;
-        check_password(&value.0)?;
-        Ok(value)
-    }
-
-    fn remove_legacy(&self, record: &str) -> Result<()> {
-        clear(LEGACY, record)
     }
 }
 
