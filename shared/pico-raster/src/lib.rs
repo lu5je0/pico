@@ -4,6 +4,7 @@ pub mod background;
 pub mod grid;
 mod lines;
 pub mod links;
+pub use lines::GRID_SYMBOL_RANGES;
 use freetype_sys as ft;
 use std::{collections::HashMap, ptr};
 
@@ -182,7 +183,7 @@ impl Rasterizer {
     }
 
     /// The grid supplies snapped physical dimensions and pixels per point.
-    /// Only box characters need the (potentially fractional) grid calculation.
+    /// Only grid symbols need the (potentially fractional) grid calculation.
     #[inline]
     pub fn cell_glyph(
         &mut self,
@@ -191,8 +192,8 @@ impl Rasterizer {
         style: usize,
         cell: impl FnOnce() -> (f32, f32, f32),
     ) -> Result<Option<&Mask>, String> {
-        if let Some(arms) = lines::arms(ch) {
-            return Ok(Some(self.lines.get(ch, arms, cell)));
+        if lines::is_grid_symbol(ch) {
+            return Ok(Some(self.lines.get(ch, cell)));
         }
         self.glyph(source, ch, style)
     }

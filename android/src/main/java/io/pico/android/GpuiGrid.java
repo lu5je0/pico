@@ -17,6 +17,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.IdentityHashMap;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
@@ -24,7 +25,13 @@ import static android.opengl.GLES30.*;
 
 /** Android hosts an embedded GPUI scene. Only the GL thread touches the atlas and GPU. */
 final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
-    static { System.loadLibrary("pico_gpui"); }
+    private static native int[] gridSymbolRanges();
+    private static final BitSet GRID_SYMBOLS=new BitSet();
+    static {
+        System.loadLibrary("pico_gpui");
+        int[] ranges=gridSymbolRanges();
+        for(int i=0;i<ranges.length;i+=2)GRID_SYMBOLS.set(ranges[i],ranges[i+1]);
+    }
     // Four input words per cell, replaced by up to two 28-byte instances per cell plus cursor.
     private static native long prepare(ByteBuffer buffer, int cols, int rows, float left, float top,
         float cw, float ch, int tileWidth, int tileHeight, int pad, int cx, int cy, int cursorFlags, int shape,
@@ -291,9 +298,9 @@ final class GpuiGrid extends GLSurfaceView implements GLSurfaceView.Renderer {
     private long glyph(int cp,int combining,int style,Frame f,int cell) {
         long key=cp|((long)combining<<21)|((long)style<<42);
         // Fractional grids alternate between two integer widths/heights.
-        // Only box glyphs need atlas variants for the snapped cell edges.
+        // Only grid symbols need atlas variants for the snapped cell edges.
         int w=0,h=0;
-        if(cp>=0x2500&&cp<=0x257f&&combining==0){
+        if(combining==0&&GRID_SYMBOLS.get(cp)){
             int col=cell%f.cols,row=cell/f.cols-firstRow;
             float top=f.top+firstRow*f.ch;
             w=Math.round(f.left+(col+1)*f.cw)-Math.round(f.left+col*f.cw);

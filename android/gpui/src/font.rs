@@ -1,6 +1,6 @@
 //! Font bytes belong to the APK once per process. FreeType faces and glyph
 //! caches belong to their GL thread and are destroyed with that thread.
-use jni_sys::{JNIEnv, jbyteArray, jclass, jobject};
+use jni_sys::{JNIEnv, jbyteArray, jclass, jintArray, jobject};
 use pico_raster::{
     Rasterizer, STYLES,
     grid::{decorations, glyph_width},
@@ -10,6 +10,27 @@ use std::{cell::RefCell, sync::OnceLock};
 static FONTS: [OnceLock<Box<[u8]>>; STYLES] = [const { OnceLock::new() }; STYLES];
 thread_local! {
     static RASTER: RefCell<Rasterizer> = RefCell::default();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_pico_android_GpuiGrid_gridSymbolRanges(
+    env: *mut JNIEnv,
+    _: jclass,
+) -> jintArray {
+    let ranges: Vec<_> = pico_raster::GRID_SYMBOL_RANGES
+        .iter()
+        .flat_map(|r| [*r.start() as i32, *r.end() as i32 + 1])
+        .collect();
+    let len = ranges.len() as i32;
+    // SAFETY: the new int[] has exactly enough space for the range pairs.
+    unsafe {
+        let jni = &(**env).v1_4;
+        let result = (jni.NewIntArray)(env, len);
+        if !result.is_null() {
+            (jni.SetIntArrayRegion)(env, result, 0, len, ranges.as_ptr());
+        }
+        result
+    }
 }
 
 #[unsafe(no_mangle)]
