@@ -1,5 +1,5 @@
 //! One LuaJIT state per window. Compile the key index once, and borrow the
-//! clipboard only for an actual key callback, never on terminal output.
+//! clipboard on demand for input events, never on terminal output.
 use super::{Target, View};
 use crate::{keys, terminal::Program};
 use anyhow::{Context, Result, bail};
@@ -7,14 +7,17 @@ use gpui::{App, ClipboardEntry, ClipboardItem, Keystroke};
 use mlua::{Function, Lua, Table, chunk::ChunkMode};
 use std::{collections::HashMap, path::Path};
 
-struct Binding {
-    app: Option<String>,
-    callback: Function,
+#[derive(Clone, Copy)]
+pub(super) enum Input<'a> {
+    Key(&'a Keystroke),
+    Paste,
 }
 
 pub(super) struct Extensions {
     lua: Lua,
-    bindings: HashMap<Keystroke, Vec<Binding>>,
+    bindings: HashMap<Keystroke, Table>,
+    fixed_speed: f32,
+    resolve_speed: Option<Function>,
     listeners: Vec<Function>,
     dispatch: Function,
 }
@@ -23,6 +26,7 @@ pub(super) struct Extensions {
 pub(super) enum Effect {
     Pass,
     Consume,
+    NativePaste(Option<ClipboardItem>),
     Paste(String),
     Send(Vec<u8>),
     Key(Keystroke),
@@ -69,31 +73,43 @@ impl Extensions {
             .context("Lua 模块路径无效")?;
         package.set("path", format!("{root}/?.lua;{root}/?/init.lua"))?;
         package.set("cpath", "")?;
-        let (module, registrations, events, dispatch): (Table, Table, Table, Function) = lua
+        let (module, finish) = lua
             .load(include_str!("extensions.lua"))
             .set_name("@pico.lua")
-            .eval()?;
+            .eval::<(Table, Function)>()?;
         lua.register_module("pico", module)?;
         lua.load(script)
             .set_mode(ChunkMode::Text)
             .set_name("@init.lua")
             .exec()?;
-        let mut bindings = HashMap::<Keystroke, Vec<Binding>>::new();
+        let (registrations, events, dispatch, wheel) =
+            finish.call::<(Table, Table, Function, Table)>(())?;
+        let mut bindings = HashMap::<Keystroke, Table>::new();
         for row in registrations.sequence_values::<Table>() {
             let row = row?;
-            let key = keys::parse_key(&row.get::<String>(1)?).map_err(anyhow::Error::msg)?;
-            bindings.entry(key).or_default().push(Binding {
-                app: row.get(2)?,
-                callback: row.get(3)?,
-            });
+            let key = keys::parse_key(&row.get::<String>("key")?).map_err(anyhow::Error::msg)?;
+            let rules = match bindings.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => e.insert(lua.create_table()?),
+            };
+            rules.raw_push(row)?;
         }
         let listeners = events.sequence_values().collect::<mlua::Result<_>>()?;
         Ok(Self {
             lua,
             bindings,
+            fixed_speed: wheel.get("fixed")?,
+            resolve_speed: wheel.get("resolve")?,
             listeners,
             dispatch,
         })
+    }
+
+    pub fn scroll_speed(&self, view: &View, cx: &App) -> Result<f32> {
+        let Some(resolve) = &self.resolve_speed else {
+            return Ok(self.fixed_speed);
+        };
+        Ok(resolve.call(self.pane(view, cx)?)?)
     }
 
     fn pane(&self, view: &View, cx: &App) -> mlua::Result<Table> {
@@ -104,6 +120,9 @@ impl Extensions {
         t.set("persistent", pane.session_id().is_some())?;
         t.set("ssh", !pane.is_local())?;
         t.set("paste_events", pane.paste_events())?;
+        t.set("mouse_tracking", pane.tracks_mouse())?;
+        t.set("alternate_screen", pane.alternate_screen())?;
+        t.set("bracketed_paste", pane.bracketed_paste())?;
         if let Target::Ssh { host, .. } = &pane.target {
             t.set("hostname", host.host.as_str())?;
         }
@@ -114,30 +133,26 @@ impl Extensions {
     pub fn changed(&self, view: &View, p: Option<&Program>, cx: &App) -> Result<()> {
         for f in &self.listeners {
             let pane = self.pane(view, cx)?;
-            let program = status(&self.lua, p)?;
-            pane.set("program", program.clone())?;
-            self.dispatch.call::<()>((f.clone(), pane, program))?;
+            pane.set("program", status(&self.lua, p)?)?;
+            f.call::<()>(pane)?;
         }
         Ok(())
     }
 
-    fn binding(&self, key: &Keystroke, program: Option<&Program>) -> Option<&Binding> {
-        self.bindings.get(key)?.iter().rev().find(|b| {
-            b.app
-                .as_ref()
-                .is_none_or(|app| program.is_some_and(|p| p.app == *app))
-        })
-    }
-
-    pub fn key(&self, key: &Keystroke, view: &View, cx: &App) -> Result<Effect> {
-        let pane = view.read(cx);
-        let Some(binding) = self.binding(key, pane.programs().root()) else {
-            return Ok(Effect::Pass);
+    // Unbound keystrokes never enter Lua.
+    pub fn input(&self, input: Input<'_>, view: &View, cx: &App) -> Result<Effect> {
+        let bindings = match input {
+            Input::Key(key) => match self.bindings.get(key) {
+                Some(rules) => Some(rules),
+                None => return Ok(Effect::Pass),
+            },
+            Input::Paste => None,
         };
+        let pane = view.read(cx);
         if pane.exit.is_some() {
             return Ok(Effect::Pass);
         }
-        let effect = self.invoke(binding, self.pane(view, cx)?, || cx.read_from_clipboard())?;
+        let effect = self.invoke(bindings, self.pane(view, cx)?, || cx.read_from_clipboard())?;
         if let Effect::Paste(text) = &effect
             && !pane.bracketed_paste()
             && text.contains(['\r', '\n'])
@@ -149,7 +164,7 @@ impl Extensions {
 
     fn invoke(
         &self,
-        binding: &Binding,
+        bindings: Option<&Table>,
         pane: Table,
         read: impl FnOnce() -> Option<ClipboardItem>,
     ) -> Result<Effect> {
@@ -183,11 +198,14 @@ impl Extensions {
                     None => (None, None),
                 })
             })?;
-            self.dispatch
-                .call((binding.callback.clone(), pane, mlua::Value::Nil, clipboard))
+            self.dispatch.call((bindings, pane, clipboard))
         })?;
         Ok(match action.as_str() {
             "pass" => Effect::Pass,
+            "native" => Effect::NativePaste(match read {
+                Some(read) => read(),
+                None => snapshot,
+            }),
             "consume" => Effect::Consume,
             "paste" => Effect::Paste(arg.context("paste 缺少文本")?),
             "send" => Effect::Send(arg.context("send_text 缺少文本")?.into_bytes()),
@@ -219,6 +237,136 @@ mod tests {
     use gpui::{Image, ImageFormat};
 
     #[test]
+    fn wheel_conditions_only_run_on_demand_and_last_match_wins() -> Result<()> {
+        let ext = Extensions::compile(
+            Path::new("."),
+            r#"
+            local pico = require("pico")
+            calls = 0
+            pico.scroll.set_speed(1.5)
+            pico.scroll.set_speed(2, { when = function(p)
+                calls = calls + 1
+                assert(not pcall(pico.clipboard.text))
+                assert(not pcall(pico.scroll.set_speed, 4))
+                assert(not pcall(p.send_text, p, "bad"))
+                return p:is_ssh() and p:mouse_tracking()
+            end })
+            pico.scroll.set_speed(3, { when = function(p)
+                calls = calls + 1
+                return p:alternate_screen() and p:bracketed_paste()
+            end })
+            for _, invalid in ipairs({0, -1, 81, 0/0, math.huge, "2"}) do
+                assert(not pcall(pico.scroll.set_speed, invalid))
+            end
+            assert(not pcall(pico.scroll.set_speed, 2, {when="bad"}))
+            assert(not pcall(pico.keymap.set, "a", print, {app="bad"}))
+            assert(not pcall(pico.paste.set_handler, print, {app="bad"}))
+            pico.on("program_changed", function(p) assert(p:app() == nil) end)
+        "#,
+        )?;
+        let data = ext.lua.create_table()?;
+        ext.listeners[0].call::<()>(data.clone())?;
+        let calls = || ext.lua.globals().get::<i32>("calls");
+        assert_eq!(calls()?, 0);
+        let resolve = ext.resolve_speed.as_ref().unwrap();
+        assert_eq!(resolve.call::<f32>(&data)?, 1.5);
+        data.set("ssh", true)?;
+        data.set("mouse_tracking", true)?;
+        assert_eq!(resolve.call::<f32>(&data)?, 2.);
+        data.set("alternate_screen", true)?;
+        data.set("bracketed_paste", true)?;
+        assert_eq!(resolve.call::<f32>(&data)?, 3.);
+        assert_eq!(calls()?, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_fixed_speed_and_reload_need_no_lua_callback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("init.lua");
+        std::fs::write(
+            &path,
+            r#"
+            local scroll = require("pico").scroll
+            scroll.set_speed(4, {when = error})
+            scroll.set_speed(0.5)
+        "#,
+        )?;
+        let ext = Extensions::load(dir.path())?.unwrap();
+        assert!(ext.resolve_speed.is_none());
+        assert_eq!(ext.fixed_speed, 0.5);
+        std::fs::write(path, "")?;
+        let ext = Extensions::load(dir.path())?.unwrap();
+        assert!(ext.resolve_speed.is_none());
+        assert_eq!(ext.fixed_speed, 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn paste_requests_share_the_snapshot_and_do_not_recurse() -> Result<()> {
+        let ext = Extensions::compile(
+            Path::new("."),
+            r#"
+            local pico = require("pico")
+            pico.keymap.set("ctrl+v", error)
+            pico.keymap.set("ctrl+v", function(p)
+                assert(pico.clipboard.text() == "hello")
+                p:paste_clipboard()
+            end, {when=function(p) return p:is_ssh() end})
+            pico.paste.set_handler(error)
+            pico.paste.set_handler(function(p, clipboard)
+                assert(not pcall(p.paste_clipboard, p))
+                assert(clipboard:has_text() and clipboard:text() == "hello")
+                if p:title() == "native" then return pico.pass end
+                p:paste(clipboard:text() .. "!")
+            end, {when=function(p)
+                assert(not pcall(pico.clipboard.text))
+                return p:is_ssh()
+            end})
+        "#,
+        )?;
+        let data = ext.lua.create_table()?;
+        data.set("ssh", true)?;
+        let key = keys::parse_key("ctrl+v").unwrap();
+        let clip = || Some(ClipboardItem::new_string("hello".into()));
+        for rules in [ext.bindings.get(&key), None] {
+            data.set("title", "custom")?;
+            assert_eq!(
+                ext.invoke(rules, data.clone(), clip)?,
+                Effect::Paste("hello!".into())
+            );
+            data.set("title", "native")?;
+            assert_eq!(
+                ext.invoke(rules, data.clone(), clip)?,
+                Effect::NativePaste(clip())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unmatched_paste_uses_native_and_condition_errors_are_not_ignored() -> Result<()> {
+        let ext = Extensions::compile(
+            Path::new("."),
+            r#"
+            local pico = require("pico")
+            pico.paste.set_handler(error, {when=function(p)
+                if p:is_ssh() then error("test condition failed") end
+                return false
+            end})
+        "#,
+        )?;
+        let data = ext.lua.create_table()?;
+        assert_eq!(
+            ext.invoke(None, data.clone(), || None)?,
+            Effect::NativePaste(None)
+        );
+        data.set("ssh", true)?;
+        assert!(ext.invoke(None, data, || panic!()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn luajit_module_matches_only_the_active_program() -> Result<()> {
         let dir = tempfile::tempdir()?;
         std::fs::create_dir(dir.path().join("lua"))?;
@@ -235,12 +383,17 @@ mod tests {
                 if pico.clipboard.has_image() then return pico.clipboard.paste_image() end
                 if pico.clipboard.has_text() then return pane:paste(pico.clipboard.text()) end
                 return pico.pass
-            end, {app="example"})
+            end, {when=function(p) return p:app() == "example" end})
         "#,
         )?;
         let ext = Extensions::load(dir.path())?.unwrap();
         let key = keys::parse_key("ctrl+v").unwrap();
-        assert!(ext.binding(&key, None).is_none());
+        let binding = ext.bindings.get(&key);
+        let data = ext.lua.create_table()?;
+        assert_eq!(
+            ext.invoke(binding, data.clone(), || panic!())?,
+            Effect::Pass
+        );
         let mut p = Program {
             id: String::new(),
             app: "other".into(),
@@ -250,10 +403,12 @@ mod tests {
             title: String::new(),
             message: String::new(),
         };
-        assert!(ext.binding(&key, Some(&p)).is_none());
+        data.set("program", status(&ext.lua, Some(&p))?)?;
+        assert_eq!(
+            ext.invoke(binding, data.clone(), || panic!())?,
+            Effect::Pass
+        );
         p.app = "example".into();
-        let binding = ext.binding(&key, Some(&p)).unwrap();
-        let data = ext.lua.create_table()?;
         data.set("program", status(&ext.lua, Some(&p))?)?;
         let url = "https://example.org/中文";
         assert_eq!(
@@ -288,7 +443,7 @@ mod tests {
         "#,
         )?;
         let key = keys::parse_key("ctrl+v").unwrap();
-        let binding = ext.binding(&key, None).unwrap();
+        let binding = ext.bindings.get(&key);
         let effect = ext.invoke(binding, ext.lua.create_table()?, || {
             Some(ClipboardItem::new_string_with_metadata(
                 "file:///tmp/native".into(),
@@ -324,7 +479,7 @@ mod tests {
         "#;
         let ext = Extensions::compile(Path::new("."), script)?;
         let key = keys::parse_key("ctrl+v").unwrap();
-        let binding = ext.binding(&key, None).unwrap();
+        let binding = ext.bindings.get(&key);
         for (clip, enabled) in [
             (
                 ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Tiff, vec![1])),
@@ -370,14 +525,8 @@ mod tests {
             pico.keymap.set('ctrl+t', function(pane) pane:send_key('ctrl+c') end)
         "#,
         )?;
-        ext.dispatch.call::<()>((
-            ext.listeners[0].clone(),
-            ext.lua.create_table()?,
-            mlua::Value::Nil,
-        ))?;
-        let binding = ext
-            .binding(&keys::parse_key("ctrl+t").unwrap(), None)
-            .unwrap();
+        ext.listeners[0].call::<()>(ext.lua.create_table()?)?;
+        let binding = ext.bindings.get(&keys::parse_key("ctrl+t").unwrap());
         assert_eq!(
             ext.invoke(binding, ext.lua.create_table()?, || panic!())?,
             Effect::Key(keys::parse_key("ctrl+c").unwrap())

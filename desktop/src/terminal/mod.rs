@@ -97,6 +97,8 @@ pub enum Notice {
     Closed,
     Found(Vec<RemoteSession>),
     Zoom(f32),
+    Wheel(ScrollWheelEvent),
+    Paste,
 }
 pub struct Pane {
     pub target: Target,
@@ -137,7 +139,7 @@ pub struct Pane {
     dragging: bool,
     link_hover: Option<std::ops::Range<usize>>,
     link_press: Option<(Point<Pixels>, links::WebLink)>,
-    wheel: f32,
+    wheel: mouse::Wheel,
     preedit: String,
     ime: Bounds<Pixels>,
     ime_focused: bool,
@@ -208,7 +210,7 @@ impl Pane {
             dragging: false,
             link_hover: None,
             link_press: None,
-            wheel: 0.,
+            wheel: mouse::Wheel::default(),
             preedit: String::new(),
             ime: Bounds::default(),
             ime_focused: false,

@@ -1,4 +1,5 @@
 //! Keyboard dispatch and configuration reload.
+use super::extensions::Input;
 use super::*;
 
 impl Desktop {
@@ -40,6 +41,58 @@ impl Desktop {
         self.zoom(self.settings.font_size, cx);
         Ok(())
     }
+    pub(super) fn lua_error(&mut self, e: anyhow::Error, w: &mut Window, cx: &mut Context<Self>) {
+        self.popup(Layer::Settings, w, cx);
+        self.message = format!("Lua · {e:#}");
+    }
+
+    pub(super) fn handle_input(
+        &mut self,
+        input: Input<'_>,
+        v: &View,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = match &self.extensions {
+            Some(ext) => ext.input(input, v, cx),
+            None if matches!(input, Input::Paste) => {
+                Ok(Effect::NativePaste(cx.read_from_clipboard()))
+            }
+            None => return false,
+        };
+        let result = result.and_then(|effect| {
+            if effect == Effect::Pass {
+                return Ok(false);
+            }
+            v.update(cx, |p, cx| -> Result<()> {
+                match effect {
+                    Effect::Pass | Effect::Consume | Effect::NativePaste(None) => {}
+                    Effect::NativePaste(Some(item)) => p.paste_item(item, cx),
+                    Effect::Paste(text) => p.paste_text(&text, cx),
+                    Effect::Send(data) => p.send(&data, cx),
+                    Effect::Key(k) => {
+                        p.send(&keys::encode(&k, p.app_cursor(), p.kitty_keyboard()), cx)
+                    }
+                    Effect::Prepare {
+                        item,
+                        complete,
+                        image_filter,
+                    } => p.prepare_paste(item, complete, image_filter, cx)?,
+                    Effect::Image(mime) => p.send_paste_event(mime, cx)?,
+                }
+                Ok(())
+            })?;
+            Ok(true)
+        });
+        match result {
+            Ok(handled) => handled,
+            Err(e) => {
+                self.lua_error(e, w, cx);
+                true
+            }
+        }
+    }
+
     pub(super) fn on_key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         if key.key == "escape" && self.drag.take().is_some() {
@@ -61,40 +114,9 @@ impl Desktop {
             v.update(cx, |p, cx| p.copy_key(&normalized, &self.keys, cx));
             return;
         }
-        if !had_prefix && let Some(ext) = &self.extensions {
-            match ext.key(&normalized, &v, cx).and_then(|effect| {
-                if effect == Effect::Pass {
-                    return Ok(false);
-                }
-                v.update(cx, |p, cx| -> Result<()> {
-                    match effect {
-                        Effect::Pass | Effect::Consume => {}
-                        Effect::Paste(text) => p.paste_text(&text, cx),
-                        Effect::Send(data) => p.send(&data, cx),
-                        Effect::Key(k) => {
-                            p.send(&keys::encode(&k, p.app_cursor(), p.kitty_keyboard()), cx)
-                        }
-                        Effect::Prepare {
-                            item,
-                            complete,
-                            image_filter,
-                        } => p.prepare_paste(item, complete, image_filter, cx)?,
-                        Effect::Image(mime) => p.send_paste_event(mime, cx)?,
-                    }
-                    Ok(())
-                })?;
-                Ok(true)
-            }) {
-                Ok(false) => {}
-                result => {
-                    cx.stop_propagation();
-                    if let Err(e) = result {
-                        self.popup(Layer::Settings, w, cx);
-                        self.message = format!("Lua · {e:#}");
-                    }
-                    return;
-                }
-            }
+        if !had_prefix && self.handle_input(Input::Key(&normalized), &v, w, cx) {
+            cx.stop_propagation();
+            return;
         }
         let command = self.keys.press_normalized(normalized);
         self.prefix = false;
@@ -186,7 +208,9 @@ impl Desktop {
                 }
             }
             Action::Copy => v.update(cx, |p, cx| p.copy(cx)),
-            Action::Paste => v.update(cx, |p, cx| p.paste(cx)),
+            Action::Paste => {
+                self.handle_input(Input::Paste, &v, w, cx);
+            }
             Action::FontIncrease => self.zoom(self.pt + 1., cx),
             Action::FontDecrease => self.zoom(self.pt - 1., cx),
             Action::FontReset => self.zoom(self.settings.font_size, cx),

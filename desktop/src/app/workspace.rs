@@ -1,4 +1,5 @@
 //! Pane lifetime, tab selection and split operations.
+use super::extensions::Input;
 use super::*;
 use crate::transport::ExitReason;
 
@@ -148,6 +149,21 @@ impl Desktop {
                         s.live.insert(id.clone(), rows.clone());
                         s.errors.remove(&id);
                     }
+                }
+                Notice::Wheel(event) => {
+                    let speed = s
+                        .extensions
+                        .as_ref()
+                        .map_or(Ok(1.), |ext| ext.scroll_speed(p, cx));
+                    match speed {
+                        Ok(speed) => p.update(cx, |pane, cx| pane.apply_scroll(event, speed, cx)),
+                        Err(e) => s.lua_error(e, w, cx),
+                    }
+                    return;
+                }
+                Notice::Paste => {
+                    s.handle_input(Input::Paste, p, w, cx);
+                    return;
                 }
                 Notice::Zoom(d) => s.zoom(s.pt + *d, cx),
             }

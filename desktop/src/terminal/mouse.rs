@@ -2,7 +2,48 @@
 use super::geometry::mouse_coord;
 use super::*;
 
+pub(super) struct Wheel {
+    speed: f32,
+    lines: f32,
+    pixels: f32,
+}
+
+impl Default for Wheel {
+    fn default() -> Self {
+        Self {
+            speed: 1.,
+            lines: 0.,
+            pixels: 0.,
+        }
+    }
+}
+
+impl Wheel {
+    fn steps(&mut self, delta: ScrollDelta, height: f32, reporting: bool) -> i32 {
+        let (pending, amount) = match delta {
+            ScrollDelta::Pixels(p) => (&mut self.pixels, f32::from(p.y) / height),
+            ScrollDelta::Lines(d) => {
+                if d.y == 0. {
+                    return 0;
+                }
+                // GPUI expands each wheel detent into several scrollback lines.
+                // Mouse-reporting apps receive one button press before scaling.
+                let ticks = if reporting { d.y.signum() } else { d.y };
+                (&mut self.lines, ticks * self.speed)
+            }
+        };
+        *pending += amount;
+        let steps = pending.trunc();
+        *pending -= steps;
+        steps as i32
+    }
+}
+
 impl Pane {
+    pub(crate) fn alternate_screen(&self) -> bool {
+        self.vt.mode(1049) || self.vt.mode(1047) || self.vt.mode(47)
+    }
+
     fn link_cell(&self, pt: Point<Pixels>) -> Option<usize> {
         if self.copying() || !self.bounds.contains(&pt) || self.tracks_mouse() {
             return None;
@@ -39,7 +80,7 @@ impl Pane {
             .clamp(0., self.canvas_size().1 as f32 - 1.) as usize;
         y * self.canvas_size().0 as usize + x
     }
-    pub(super) fn tracks_mouse(&self) -> bool {
+    pub(crate) fn tracks_mouse(&self) -> bool {
         !self.copying() && (self.vt.mode(1000) || self.vt.mode(1002) || self.vt.mode(1003))
     }
     fn report(&self, pt: Point<Pixels>, button: u8, up: bool, mods: Modifiers) -> bool {
@@ -99,7 +140,7 @@ impl Pane {
             return;
         }
         if code != 0 {
-            self.paste(cx);
+            cx.emit(Notice::Paste);
             return;
         }
         let idx = self.index(e.position);
@@ -195,33 +236,40 @@ impl Pane {
     }
     pub(super) fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.link_press = None;
-        let d = f32::from(e.delta.pixel_delta(px(self.cell.1)).y) / self.cell.1;
         if self.copying() {
-            self.scroll_copy(d, cx);
+            self.scroll_copy(
+                f32::from(e.delta.pixel_delta(px(self.cell.1)).y) / self.cell.1,
+                cx,
+            );
             return;
         }
-        if e.modifiers.control && !self.tracks_mouse() {
+        let reporting = self.tracks_mouse();
+        if e.modifiers.control && !reporting {
+            let d = f32::from(e.delta.pixel_delta(px(self.cell.1)).y);
             if d != 0. {
                 cx.emit(Notice::Zoom(d.signum()))
             }
             return;
         }
-        // A discrete wheel detent is one terminal mouse button event. GPUI
-        // already expands it to multiple text lines for the local scrollback.
-        let d = if self.tracks_mouse()
-            && !e.modifiers.shift
-            && matches!(e.delta, ScrollDelta::Lines(_))
-        {
-            if d == 0. {
-                return;
-            }
-            d.signum()
-        } else {
-            d
-        };
-        self.wheel += d;
-        let n = self.wheel.trunc() as i32;
-        self.wheel -= n as f32;
+        match e.delta {
+            ScrollDelta::Lines(d) if d.y != 0. => cx.emit(Notice::Wheel(e.clone())),
+            ScrollDelta::Lines(_) => {}
+            ScrollDelta::Pixels(_) => self.apply_scroll(e, self.wheel.speed, cx),
+        }
+    }
+
+    pub(crate) fn apply_scroll(
+        &mut self,
+        e: &ScrollWheelEvent,
+        speed: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.wheel.speed != speed {
+            self.wheel.speed = speed;
+            self.wheel.lines = 0.;
+        }
+        let reporting = self.tracks_mouse() && !e.modifiers.shift;
+        let n = self.wheel.steps(e.delta, self.cell.1, reporting);
         if n == 0 {
             return;
         }
@@ -235,7 +283,7 @@ impl Pane {
             for _ in 1..count {
                 self.report(e.position, btn, false, e.modifiers);
             }
-        } else if self.vt.mode(1049) || self.vt.mode(47) {
+        } else if self.alternate_screen() {
             for _ in 0..count {
                 self.raw(if n > 0 { b"\x1b[A" } else { b"\x1b[B" })
             }
@@ -250,4 +298,37 @@ impl Pane {
 
 fn moved_far(start: Point<Pixels>, end: Point<Pixels>) -> bool {
     (start.x - end.x).abs() > px(4.) || (start.y - end.y).abs() > px(4.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScrollDelta, Wheel, point, px};
+
+    #[test]
+    fn discrete_wheel_scales_after_mouse_reporting_normalization() {
+        let mut wheel = Wheel {
+            speed: 2.,
+            ..Wheel::default()
+        };
+        let lines = |y| ScrollDelta::Lines(point(0., y));
+        assert_eq!(wheel.steps(lines(3.), 20., true), 2);
+        assert_eq!(wheel.steps(lines(-3.), 20., true), -2);
+        assert_eq!(wheel.steps(lines(0.), 20., true), 0);
+        assert_eq!(wheel.steps(lines(3.), 20., false), 6);
+        assert_eq!(Wheel::default().steps(lines(3.), 20., true), 1);
+    }
+
+    #[test]
+    fn fractional_wheel_steps_do_not_mix_with_pixel_scrolling() {
+        let mut wheel = Wheel {
+            speed: 0.5,
+            ..Wheel::default()
+        };
+        let detent = ScrollDelta::Lines(point(0., 3.));
+        let pixels = ScrollDelta::Pixels(point(px(0.), px(10.)));
+        assert_eq!(wheel.steps(detent, 20., true), 0);
+        assert_eq!(wheel.steps(pixels, 20., true), 0);
+        assert_eq!(wheel.steps(detent, 20., true), 1);
+        assert_eq!(wheel.steps(pixels, 20., true), 1);
+    }
 }

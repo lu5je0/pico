@@ -27,10 +27,7 @@ impl Pane {
             cx.notify()
         }
     }
-    pub fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else {
-            return;
-        };
+    pub fn paste_item(&mut self, item: ClipboardItem, cx: &mut Context<Self>) {
         if self.vt.mode(5522) {
             if let Some(entry) = item.entries().first() {
                 if let Err(e) = self.send_paste_event(clipboard::mime(entry), cx) {
