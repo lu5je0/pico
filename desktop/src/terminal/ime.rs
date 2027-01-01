@@ -1,8 +1,8 @@
-//! Observe the two IME variables per pane without consuming libghostty's input.
+//! Observe OSC 57426 IME commands per pane without consuming libghostty's input.
 
 use super::OscChunk;
 
-const PREFIX: &[u8] = b"]1337;SetUserVar=ime_";
+const PREFIX: &[u8] = b"]57426;pico;ime;";
 
 #[derive(Default)]
 enum State {
@@ -18,7 +18,7 @@ enum State {
 #[derive(Default)]
 pub(super) struct Ime {
     state: State,
-    value: [u8; b"enabled=MQ==".len()],
+    value: [u8; b"enabled=1".len()],
     pub bypass: bool,
     english: bool,
 }
@@ -71,12 +71,12 @@ impl Ime {
                 (Value(n), 27) => St(*n),
                 (Value(n), 7) | (St(n), b'\\') => {
                     match &self.value[..*n] {
-                        b"enabled=MA==" => {
+                        b"enabled=0" => {
                             self.bypass = true;
                             self.english = false;
                         }
-                        b"enabled=MQ==" => self.bypass = false,
-                        b"mode=ZW4=" if !self.bypass => self.english = true,
+                        b"enabled=1" => self.bypass = false,
+                        b"mode=en" if !self.bypass => self.english = true,
                         _ => {}
                     }
                     Idle
@@ -96,13 +96,13 @@ impl Ime {
 mod tests {
     use super::*;
 
-    const OFF: &[u8] = b"\x1b]1337;SetUserVar=ime_enabled=MA==\x07";
-    const ON: &[u8] = b"\x1b]1337;SetUserVar=ime_enabled=MQ==\x1b\\";
-    const EN: &[u8] = b"\x1b]1337;SetUserVar=ime_mode=ZW4=\x07";
+    const OFF: &[u8] = b"\x1b]57426;pico;ime;enabled=0\x07";
+    const ON: &[u8] = b"\x1b]57426;pico;ime;enabled=1\x1b\\";
+    const EN: &[u8] = b"\x1b]57426;pico;ime;mode=en\x07";
 
     #[test]
     fn english_request_follows_enable_at_every_split() {
-        for end in [EN, b"\x1b]1337;SetUserVar=ime_mode=ZW4=\x1b\\"] {
+        for end in [EN, b"\x1b]57426;pico;ime;mode=en\x1b\\"] {
             let data = [OFF, ON, end].concat();
             for cut in 0..data.len() {
                 let mut ime = Ime::default();
@@ -129,8 +129,8 @@ mod tests {
             }
             assert!(!ime.take_english());
         }
-        for invalid in ["ZW4", "ZW4==", "ZW4=other", "MQ==", "ZW4=\x1bX"] {
-            let msg = format!("\x1b]1337;SetUserVar=ime_mode={invalid}\x07");
+        for invalid in ["", "EN", "enx", "en;", "zh", "restore", "ZW4=", "en\x1bX"] {
+            let msg = format!("\x1b]57426;pico;ime;mode={invalid}\x07");
             ime.feed(OscChunk::new(msg.as_bytes()));
             assert!(!ime.take_english());
         }
@@ -158,17 +158,17 @@ mod tests {
     fn invalid_messages_do_not_change_state_or_consume_next_escape() {
         let mut a = Ime::default();
         for invalid in [
-            b"\x1b]1337;SetUserVar=tui-bridge=eyJtb2R1bGUiOiJpbWUiLCJtZXRob2QiOiJub3JtYWwifQ==\x07"
-                .as_slice(),
-            b"\x1b]1337;SetUserVar=other=MA==\x07",
-            b"\x1b]1337;SetUserVar=IME_ENABLED=MA==\x07",
-            b"\x1b]1337;SetUserVar=ime_enabled=MA==extra\x07",
-            b"\x1b]1337;SetUserVar=ime_enabled=MA\x07",
-            b"\x1b]1337;SetUserVar=ime_enabled=Mg==\x07",
-            b"\x1b]1337;SetUserVar=ime_enabled=MA==",
+            b"\x1b]1337;SetUserVar=ime_enabled=MA==\x07".as_slice(),
+            b"\x1b]1337;SetUserVar=ime_mode=ZW4=\x07",
+            b"\x1b]57426;other;ime;enabled=0\x07",
+            b"\x1b]57426;pico;IME;enabled=0\x07",
+            b"\x1b]57426;pico;ime;enabled=0extra\x07",
+            b"\x1b]57426;pico;ime;enabled=MA==\x07",
+            b"\x1b]57426;pico;ime;enabled=2\x07",
+            b"\x1b]57426;pico;ime;enabled=0",
         ] {
             a.feed(OscChunk::new(invalid));
-            assert!(!a.bypass);
+            assert!(!a.bypass && !a.take_english());
             a.feed(OscChunk::new(OFF));
             assert!(a.bypass);
             a.feed(OscChunk::new(ON));

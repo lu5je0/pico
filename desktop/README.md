@@ -89,9 +89,9 @@ macOS 用 `⌘+`、`⌘-` 和 `⌘0`，Linux 用 `Ctrl++`、`Ctrl+-` 和 `Ctrl+0
 
 Neovim 启用 Kitty 键盘协议后，未绑定的 Command 字母和数字会以 Super 修饰键传入，例如 `<D-i>`。
 
-每个分屏独立处理 [OSC 1337 输入法控制](../docs/ime-protocol.md)。发送 `SetUserVar=ime_enabled=MA==` 暂停输入法，发送 `SetUserVar=ime_enabled=MQ==` 解除暂停。这两个操作保留系统当前输入源。退出编辑器时应解除暂停，也可以用 `Ctrl+B I` 手动恢复。
+每个分屏独立处理 [OSC 57426 输入法控制](../docs/ime-protocol.md)。发送 `57426;pico;ime;enabled=0` 暂停输入法，发送 `57426;pico;ime;enabled=1` 解除暂停。这两个操作保留系统当前输入源。退出编辑器时应解除暂停，也可以用 `Ctrl+B I` 手动恢复。
 
-如果退出时还希望在 Shell 里输入英文，解除暂停后再发送 `SetUserVar=ime_mode=ZW4=`。Pico 异步处理这个请求。Linux 切换当前 WeTypeX 或 Rime 的内部中英文状态，macOS 选择系统记录的 ASCII 键盘输入源。
+如果退出时还希望在 Shell 里输入英文，解除暂停后再发送 `57426;pico;ime;mode=en`。Pico 异步处理这个请求。Linux 切换当前 WeTypeX 或 Rime 的内部中英文状态，macOS 选择系统记录的 ASCII 键盘输入源。
 
 ## 桌面通知
 

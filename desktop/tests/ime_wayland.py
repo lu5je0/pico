@@ -15,9 +15,9 @@ time.sleep(.7)
 os.write(1, "\033[2J\033[5;1H一二三四五六\033[5;11H".encode())
 for column in (9, 7, 5, 3, 3):
     time.sleep(.15)
-    os.write(1, b"\033]1337;SetUserVar=ime_enabled=MA==\007\033[5;%dH" % column)
+    os.write(1, b"\033]57426;pico;ime;enabled=0\007\033[5;%dH" % column)
     time.sleep(.15)
-    os.write(1, b"\033]1337;SetUserVar=ime_enabled=MQ==\007")
+    os.write(1, b"\033]57426;pico;ime;enabled=1\007")
 time.sleep(.25)
 '''
 

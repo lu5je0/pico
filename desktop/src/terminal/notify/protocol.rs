@@ -240,7 +240,7 @@ mod tests {
         assert!(OscChunk::new(log).from_osc.is_empty());
         let input = [
             log,
-            b"\x1b]1337;SetUserVar=ime_enabled=MA==\x07",
+            b"\x1b]57426;pico;ime;enabled=0\x07",
             log,
             b"\x1b]99;;build [ok]\x1b\\",
             log,
