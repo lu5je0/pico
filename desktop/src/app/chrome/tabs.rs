@@ -726,25 +726,14 @@ impl Desktop {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .group("window-control")
-                    .relative()
+                    .rounded(px(5.))
+                    .hover(|d| d.bg(rgba(0xffffff15)))
                     .on_click(cx.listener(move |_, _, w, _| match i {
                         0 => w.minimize_window(),
                         1 => w.zoom_window(),
                         _ => w.remove_window(),
                     }))
-                    .child(icon(name, if i == 2 { 15.5 } else { 17. }, 0xf8f8f8))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .opacity(0.)
-                            .group_hover("window-control", |d| d.opacity(1.))
-                            .child(icon(name, if i == 2 { 16.5 } else { 18. }, 0xffffff)),
-                    ),
+                    .child(icon(name, if i == 2 { 15.5 } else { 17. }, 0xf8f8f8)),
             );
         }
         bar
