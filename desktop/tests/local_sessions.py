@@ -222,6 +222,21 @@ def test(runtime):
     check(not runtime.socket.exists(), "missing resume started a daemon")
     print("PASS read-only discovery and missing resume")
 
+    # Independent CLI processes race to launch one listener. No client
+    # should need to sleep and poll for the socket or start a second server.
+    keys = [secrets.token_hex(16) for _ in range(6)]
+    runtime.ids.update(keys)
+    clients = [runtime.client("attach", key) for key in keys]
+    for client in clients:
+        client.until(b"!")
+    rows = runtime.sessions()
+    check(rows.keys() == set(keys), "concurrent cold launches lost sessions")
+    check(len({row["pid"] for row in rows.values()}) == len(keys), "duplicate shell")
+    runtime.stop_all()
+    for client in clients:
+        check(client.proc.wait(timeout=TIMEOUT) == 0, "concurrent client did not exit")
+    print("PASS concurrent cold launches share one listener")
+
     key, initial, pid = runtime.spawn()
     os.write(initial.master, b"s")
     initial.until(CURSOR)

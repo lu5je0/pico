@@ -11,9 +11,9 @@ use std::{
     env,
     ffi::CString,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, IoSlice, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
             fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
@@ -23,9 +23,8 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const BLOCK: usize = 16_384;
@@ -33,7 +32,11 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 const SOCKET: &str = "server.sock";
 
 unsafe extern "C" {
-    fn pico_local_serve(path: *const libc::c_char, control: *const libc::c_char) -> libc::c_int;
+    fn pico_local_serve(
+        path: *const libc::c_char,
+        control: *const libc::c_char,
+        notify: bool,
+    ) -> libc::c_int;
 }
 
 pub(super) fn runtime() -> Result<PathBuf> {
@@ -74,13 +77,18 @@ pub(super) fn private(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn serve() -> Result<()> {
+fn private_runtime() -> Result<PathBuf> {
     let dir = runtime()?;
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
         _ => {}
     }
     private(&dir)?;
+    Ok(dir)
+}
+
+fn serve(notify: bool) -> Result<()> {
+    let dir = private_runtime()?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -100,7 +108,7 @@ fn serve() -> Result<()> {
     let path = CString::new(dir.join(SOCKET).as_os_str().as_bytes())?;
     let control = CString::new(super::control::directory().as_os_str().as_bytes())?;
     // SAFETY: the C event loop runs in a fresh process before GPUI or workers start.
-    let rc = unsafe { pico_local_serve(path.as_ptr(), control.as_ptr()) };
+    let rc = unsafe { pico_local_serve(path.as_ptr(), control.as_ptr(), notify) };
     ensure!(rc == 0, "本机持久化服务异常退出");
     Ok(())
 }
@@ -166,14 +174,21 @@ fn existing() -> Result<Option<UnixStream>> {
 }
 
 fn start() -> Result<UnixStream> {
-    static STARTING: Mutex<()> = Mutex::new(());
-    let _guard = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = existing()? {
+        return Ok(s);
+    }
+    // Serialize cold launches across windows and CLI processes. Only the
+    // launcher holds this lock, the daemon owns server.lock for its lifetime.
+    let launch = File::open(private_runtime()?)?;
+    launch.lock()?;
     if let Some(s) = existing()? {
         return Ok(s);
     }
     let mut cmd = Command::new(env::current_exe()?);
     super::control::local_env(&mut cmd)?;
-    cmd.args(["--local-server", "serve"])
+    let (mut ready, notify) = UnixStream::pair()?;
+    ready.set_read_timeout(Some(TIMEOUT))?;
+    cmd.args(["--local-server", "serve", "--notify"])
         .env("SHELL", super::linux::login_shell())
         .env("TERM", super::linux::local_term())
         .env("TERM_PROGRAM", "pico")
@@ -182,7 +197,7 @@ fn start() -> Result<UnixStream> {
         .env_remove("COLUMNS")
         .current_dir("/")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::from(OwnedFd::from(notify)))
         .stderr(Stdio::null());
     #[cfg(target_os = "macos")]
     if env::var_os("LANG").is_none() {
@@ -198,23 +213,18 @@ fn start() -> Result<UnixStream> {
         });
     }
     let mut child = cmd.spawn().context("无法启动本机持久化服务")?;
+    drop(cmd); // EOF on the readiness socket must reflect the child alone.
     thread::Builder::new()
         .name("pico-local-reap".into())
         .spawn(move || {
             let _ = child.wait();
         })?;
-    let deadline = Instant::now() + TIMEOUT;
-    // A warm executable can publish the socket in less than one frame.
-    // Back off only on a slow start, and never poll during normal use.
-    let mut delay_ms = 1;
-    loop {
-        if let Some(s) = existing()? {
-            return Ok(s);
-        }
-        ensure!(Instant::now() < deadline, "启动本机持久化服务超时");
-        thread::sleep(Duration::from_millis(delay_ms));
-        delay_ms = (delay_ms * 2).min(10);
-    }
+    let mut status = [0];
+    ready
+        .read_exact(&mut status)
+        .context("等待本机持久化服务就绪失败")?;
+    ensure!(status == [b'K'], "本机持久化服务启动失败");
+    existing()?.context("本机持久化服务未监听")
 }
 
 fn send(socket: &mut UnixStream, bytes: &[u8]) -> Result<()> {
@@ -222,8 +232,17 @@ fn send(socket: &mut UnixStream, bytes: &[u8]) -> Result<()> {
         !bytes.is_empty() && bytes.len() <= BLOCK + 1,
         "本机请求过长"
     );
-    socket.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    socket.write_all(bytes)?;
+    let header = (bytes.len() as u32).to_be_bytes();
+    let mut slices = [IoSlice::new(&header), IoSlice::new(bytes)];
+    let mut tail = &mut slices[..];
+    while !tail.is_empty() {
+        match socket.write_vectored(tail) {
+            Ok(0) => bail!("本机连接已关闭"),
+            Ok(n) => IoSlice::advance_slices(&mut tail, n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
     Ok(())
 }
 
@@ -280,18 +299,68 @@ fn encode(size: &libc::winsize) -> [u8; 8] {
     bytes
 }
 
-pub(super) fn queue_input(out: &mut VecDeque<u8>, pending: &mut VecDeque<u8>) {
-    while !pending.is_empty() {
-        let n = pending.len().min(BLOCK);
-        out.extend(((n + 1) as u32).to_be_bytes());
-        out.push_back(b'D');
-        out.extend(pending.drain(..n));
-    }
+// Keep the original paste allocation. A short write may stop anywhere in
+// the length, command or payload, so finish that exact frame before the next.
+enum Request {
+    Input(Vec<u8>),
+    Resize([u8; 8]),
 }
-pub(super) fn queue_resize(out: &mut VecDeque<u8>, size: &libc::winsize) {
-    out.extend(9u32.to_be_bytes());
-    out.push_back(b'W');
-    out.extend(encode(size));
+
+#[derive(Default)]
+pub(super) struct Frames {
+    queue: VecDeque<Request>,
+    offset: usize,
+    sent: usize,
+}
+
+impl Frames {
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn input(&mut self, pending: &mut VecDeque<u8>) {
+        if !pending.is_empty() {
+            self.queue
+                .push_back(Request::Input(std::mem::take(pending).into()));
+        }
+    }
+
+    pub fn resize(&mut self, size: &libc::winsize) {
+        // Only replace an untouched trailing resize. Input is an ordering barrier.
+        if (self.queue.len() > 1 || self.sent == 0)
+            && let Some(Request::Resize(last)) = self.queue.back_mut()
+        {
+            *last = encode(size);
+        } else {
+            self.queue.push_back(Request::Resize(encode(size)));
+        }
+    }
+
+    pub fn write(&mut self, socket: &mut impl Write) -> io::Result<usize> {
+        let (tag, bytes): (u8, &[u8]) = match self.queue.front().unwrap() {
+            Request::Input(data) => (b'D', &data[self.offset..]),
+            Request::Resize(size) => (b'W', size),
+        };
+        let n = bytes.len().min(BLOCK);
+        let mut header = [0; 5];
+        header[..4].copy_from_slice(&((n + 1) as u32).to_be_bytes());
+        header[4] = tag;
+        let mut slices = [IoSlice::new(&header), IoSlice::new(&bytes[..n])];
+        let mut tail = &mut slices[..];
+        IoSlice::advance_slices(&mut tail, self.sent);
+        let written = socket.write_vectored(tail)?;
+        self.sent += written;
+        if self.sent == header.len() + n {
+            self.sent = 0;
+            if n == bytes.len() {
+                self.queue.pop_front();
+                self.offset = 0;
+            } else {
+                self.offset += n;
+            }
+        }
+        Ok(written)
+    }
 }
 
 pub(super) struct Attachment {
@@ -384,4 +453,79 @@ fn ack(socket: &mut UnixStream) -> Result<Option<File>> {
         }
     }
     Ok(tty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wire(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = ((body.len() + 1) as u32).to_be_bytes().to_vec();
+        bytes.push(tag);
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    #[test]
+    fn large_paste_keeps_its_allocation_and_order_across_short_writes() {
+        let mut frames = Frames::default();
+        let paste: Vec<_> = (0..3 * BLOCK + 79).map(|i| i as u8).collect();
+        let ptr = paste.as_ptr();
+        let mut expected = Vec::new();
+        let mut size = libc::winsize {
+            ws_row: 30,
+            ws_col: 80,
+            ws_xpixel: 800,
+            ws_ypixel: 600,
+        };
+        frames.resize(&size);
+        size.ws_col = 90;
+        frames.resize(&size);
+        expected.extend(wire(b'W', &encode(&size)));
+        for chunk in paste.chunks(BLOCK) {
+            expected.extend(wire(b'D', chunk));
+        }
+        frames.input(&mut paste.into());
+        assert!(matches!(&frames.queue[1], Request::Input(data) if data.as_ptr() == ptr));
+        size.ws_col = 110;
+        frames.resize(&size);
+        expected.extend(wire(b'W', &encode(&size)));
+        frames.input(&mut VecDeque::from([3]));
+        expected.extend(wire(b'D', &[3]));
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 521];
+        while !frames.is_empty() {
+            let n = frames.write(&mut &mut buf[..]).unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn partially_sent_resize_cannot_be_replaced() {
+        for split in 1..13 {
+            let mut frames = Frames::default();
+            let mut size = libc::winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 800,
+                ws_ypixel: 480,
+            };
+            frames.resize(&size);
+            let mut expected = wire(b'W', &encode(&size));
+            let mut received = vec![0; split];
+            assert_eq!(frames.write(&mut &mut received[..]).unwrap(), split);
+            size.ws_col = 110;
+            frames.resize(&size);
+            size.ws_col = 120;
+            frames.resize(&size);
+            expected.extend(wire(b'W', &encode(&size)));
+            while !frames.is_empty() {
+                frames.write(&mut received).unwrap();
+            }
+            assert_eq!(received, expected);
+        }
+    }
 }

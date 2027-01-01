@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicI32, Ordering},
         mpsc,
     },
@@ -78,6 +78,7 @@ enum Action {
 #[derive(Default)]
 struct State {
     local_pid: AtomicI32,
+    local_master: OnceLock<Weak<File>>,
     closing: AtomicBool,
     end_session: AtomicBool,
     output_paused: AtomicBool,
@@ -190,11 +191,29 @@ impl Pty {
         }
     }
     pub fn cwd(&self) -> Option<PathBuf> {
-        let pid = self.state.local_pid.load(Ordering::Acquire);
+        let pid = match self.state.local_master.get() {
+            Some(master) => shell_pid(master.upgrade()?.as_ref()),
+            None => self.state.local_pid.load(Ordering::Acquire),
+        };
         if pid <= 0 {
             return None;
         }
         process_cwd(pid).filter(|p| p.is_absolute() && p.is_dir())
+    }
+}
+
+// forkpty makes the login shell the session leader. Resolve it on demand:
+// the attach ACK may arrive before the child has acquired the controlling
+// terminal. A foreground editor's working directory is not the shell's.
+fn shell_pid(master: &File) -> libc::pid_t {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::tcgetsid(master.as_raw_fd())
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let group = libc::tcgetpgrp(master.as_raw_fd());
+        if group > 0 { libc::getsid(group) } else { -1 }
     }
 }
 
@@ -290,14 +309,14 @@ fn file(fd: RawFd) -> io::Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-fn wake_pair() -> io::Result<(File, File)> {
+pub(super) fn wake_pair() -> io::Result<(File, File)> {
     let signal = file(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })?;
     let wake = signal.try_clone()?;
     Ok((signal, wake))
 }
 
 #[cfg(target_os = "macos")]
-fn wake_pair() -> io::Result<(File, File)> {
+pub(super) fn wake_pair() -> io::Result<(File, File)> {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     // The queue is authoritative. A full socket already wakes poll(2).
     let (signal, wake) = UnixStream::pair()?;
@@ -534,8 +553,17 @@ impl Worker {
                         // Install the close path before notifying the UI. A tab can be
                         // closed while its attach acknowledgement is still in flight.
                         let result = (|| {
+                            let master = link.tty.map(Arc::new);
+                            if let Some(tty) = &master {
+                                let _ = self.state.local_master.set(Arc::downgrade(tty));
+                            }
                             self.emit(Event::Persistent(id.clone(), None))?;
-                            if let Ok(rows) = local::discover_local() {
+                            // Pre-descriptor Darwin daemons identify the shell only
+                            // in their listing. Keep that protocol scoped to them.
+                            #[cfg(target_os = "macos")]
+                            if master.is_none()
+                                && let Ok(rows) = local::discover_local()
+                            {
                                 if let Some(row) = rows.iter().find(|r| &r.id == id) {
                                     self.state
                                         .local_pid
@@ -668,7 +696,7 @@ impl Worker {
         scope: Scope,
     ) -> Result<Option<ExitStatus>> {
         let persistent_local = process.is_none();
-        let mut frames = VecDeque::new();
+        let mut frames = local::Frames::default();
         let mut decoder = super::viewport::Decoder::default();
         let mut filter = Filter::new(scope);
         let mut deferred = VecDeque::new();
@@ -769,8 +797,8 @@ impl Worker {
                         Action::Resize(size) => {
                             self.size = size;
                             if persistent_local {
-                                local::queue_input(&mut frames, &mut pending);
-                                local::queue_resize(&mut frames, &size);
+                                frames.input(&mut pending);
+                                frames.resize(&size);
                             } else {
                                 resize(io_fd, &size)?;
                             }
@@ -780,18 +808,23 @@ impl Worker {
             }
             // A newly queued key can be written immediately: the master is
             // nonblocking. POLLOUT handles partial writes on subsequent turns.
-            let outgoing = if persistent_local {
-                local::queue_input(&mut frames, &mut pending);
-                &mut frames
-            } else {
-                &mut pending
-            };
-            if !outgoing.is_empty() && (fds[1].revents != 0 || fds[0].revents & libc::POLLOUT != 0)
+            if persistent_local {
+                frames.input(&mut pending);
+            }
+            if (!frames.is_empty() || !pending.is_empty())
+                && (fds[1].revents != 0 || fds[0].revents & libc::POLLOUT != 0)
             {
-                match io_fd.write(outgoing.as_slices().0) {
+                let result = if persistent_local {
+                    frames.write(io_fd)
+                } else {
+                    io_fd.write(pending.as_slices().0)
+                };
+                match result {
                     Ok(0) => anyhow::bail!("终端写入已关闭"),
                     Ok(n) => {
-                        outgoing.drain(..n);
+                        if !persistent_local {
+                            pending.drain(..n);
+                        }
                     }
                     Err(e)
                         if e.kind() == io::ErrorKind::WouldBlock
@@ -803,7 +836,7 @@ impl Worker {
             if paused {
                 if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
                     pending.clear();
-                    frames.clear();
+                    frames = local::Frames::default();
                 }
                 continue;
             }
@@ -834,7 +867,9 @@ impl Worker {
                 }
                 // Darwin can report EOF as a readable descriptor without POLLHUP.
                 fds[0].revents |= libc::POLLHUP;
-                thread::sleep(Duration::from_millis(3));
+                if !persistent_local {
+                    thread::sleep(Duration::from_millis(3));
+                }
             }
             if ready == 0 || fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
                 let status = if let Some(child) = &mut process {
@@ -1014,6 +1049,111 @@ mod tests {
         signal.write_all(&1u64.to_ne_bytes()).unwrap();
         wake.read_exact(&mut buf).unwrap();
         assert_eq!(u64::from_ne_bytes(buf), 1);
+    }
+
+    #[test]
+    fn persistent_poll_only_wakes_for_events_and_deadlines() {
+        assert_eq!(poll_timeout(true, false, false, false, None), -1);
+        assert_eq!(poll_timeout(true, false, false, true, None), 20);
+        assert_eq!(
+            poll_timeout(true, false, false, false, Some(Duration::from_secs(60))),
+            60_000
+        );
+        assert_eq!(
+            poll_timeout(true, false, true, false, Some(Duration::from_micros(1))),
+            1
+        );
+        assert_eq!(poll_timeout(false, false, false, false, None), 250);
+    }
+
+    #[test]
+    fn persistent_stream_orders_paste_resize_and_final_output() {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        let (mut server, client) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client.set_nonblocking(true).unwrap();
+        let mut stream = File::from(OwnedFd::from(client));
+        let (tx, actions) = mpsc::channel();
+        let (events, output) = async_channel::bounded(16);
+        let (mut signal, wake) = wake_pair().unwrap();
+        let mut worker = Worker {
+            actions,
+            wake,
+            state: Arc::default(),
+            events,
+            size: size(80, 24, 800, 480),
+            control: None,
+            parent: None,
+        };
+        let paste = vec![b'p'; 1024 * 1024 + 17];
+        for col in 81..=96 {
+            tx.send(Action::Resize(size(col, 24, col * 10, 480)))
+                .unwrap();
+        }
+        tx.send(Action::Input(paste.clone())).unwrap();
+        tx.send(Action::Resize(size(120, 24, 1200, 480))).unwrap();
+        signal.write_all(&1u64.to_ne_bytes()).unwrap();
+        let thread = thread::spawn(move || {
+            worker
+                .pump(&mut stream, None, None, Scope::Viewport)
+                .unwrap()
+        });
+
+        let mut frame = || {
+            let mut header = [0; 4];
+            server.read_exact(&mut header).unwrap();
+            let n = u32::from_be_bytes(header) as usize;
+            assert!((2..=16385).contains(&n));
+            let mut bytes = vec![0; n];
+            server.read_exact(&mut bytes).unwrap();
+            bytes
+        };
+        let first = frame();
+        assert_eq!(first[0], b'W');
+        assert_eq!(u16::from_ne_bytes(first[3..5].try_into().unwrap()), 96);
+        for part in paste.chunks(16384) {
+            let data = frame();
+            assert_eq!(data[0], b'D');
+            assert_eq!(&data[1..], part);
+        }
+        let last = frame();
+        assert_eq!(last[0], b'W');
+        assert_eq!(u16::from_ne_bytes(last[3..5].try_into().unwrap()), 120);
+        server.write_all(b"tail\x1b]").unwrap();
+        drop(server);
+        assert!(thread.join().unwrap().is_none());
+        let mut bytes = Vec::new();
+        while let Ok(Event::Data(part)) = output.try_recv() {
+            bytes.extend(part);
+        }
+        assert_eq!(bytes, b"tail\x1b]");
+    }
+
+    #[test]
+    fn master_identifies_shell_while_job_has_foreground() {
+        let (mut master, slave) = open_pair(&size(80, 25, 800, 500)).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "set -m; sh -c 'echo ready; read key'; exit 0"])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        let mut shell = Process::start(&mut cmd, true).unwrap();
+        let pid = shell.0.id() as i32;
+        let mut fd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
+        let mut bytes = [0; 5];
+        master.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ready");
+        assert_ne!(unsafe { libc::tcgetpgrp(master.as_raw_fd()) }, pid);
+        assert_eq!(shell_pid(&master), pid);
+        master.write_all(b"done\n").unwrap();
+        assert!(shell.0.wait().unwrap().success());
     }
 
     #[test]

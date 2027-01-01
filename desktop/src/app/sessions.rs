@@ -93,8 +93,8 @@ impl SessionSource {
     }
 }
 
-// A list obtained during attach or an explicit close supersedes an older
-// background query. Local IDs never go into the SSH handle file.
+// An explicit close supersedes an older background query. Detached local
+// panes become visible together, even if a previous query is in flight.
 #[derive(Default)]
 pub(super) struct LocalSessions {
     pub rows: Vec<RemoteSession>,
@@ -102,6 +102,7 @@ pub(super) struct LocalSessions {
     pub failed: bool,
     pub stopping: Option<String>,
     revision: u64,
+    local_detaches: u64,
 }
 
 impl LocalSessions {
@@ -133,6 +134,11 @@ pub(super) fn first_hop(p: &Profile) -> String {
 impl Desktop {
     pub(super) fn sessions_changed(&mut self, cx: &mut Context<Self>) {
         self.load_recovery_handles();
+        if self.local_sessions.local_detaches
+            != cx.global::<terminal::OpenSessions>().local_detaches
+        {
+            self.refresh_local(cx);
+        }
         for (server, token) in &cx.global::<terminal::OpenSessions>().closed {
             let Some(server) = server else {
                 self.local_sessions.remove(token);
@@ -258,6 +264,7 @@ impl Desktop {
             return;
         }
         self.local_sessions.querying = true;
+        self.local_sessions.local_detaches = cx.global::<terminal::OpenSessions>().local_detaches;
         let revision = self.local_sessions.revision;
         cx.spawn(async move |s, cx| {
             let result = cx
@@ -267,7 +274,9 @@ impl Desktop {
             let _ = s.update(cx, |s, cx| {
                 let local = &mut s.local_sessions;
                 local.querying = false;
-                if revision == local.revision {
+                if local.local_detaches != cx.global::<terminal::OpenSessions>().local_detaches {
+                    s.refresh_local(cx);
+                } else if revision == local.revision {
                     match result {
                         Ok(rows) => local.replace(rows),
                         Err(_) => local.failed = true,

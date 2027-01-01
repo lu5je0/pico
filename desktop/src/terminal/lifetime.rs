@@ -9,6 +9,7 @@ pub(crate) struct OpenSessions {
     panes: HashMap<EntityId, (Option<SshHost>, String)>,
     jobs: Rc<RefCell<Vec<JoinHandle<()>>>>,
     pub closed: Vec<(Option<SshHost>, String)>,
+    pub local_detaches: u64,
 }
 impl Global for OpenSessions {}
 
@@ -16,7 +17,9 @@ impl OpenSessions {
     /// Relinquish only this pane's stop-on-release ownership. Dropping
     /// the transport will disconnect it without forgetting the bookmark.
     pub(crate) fn detach(&mut self, entity: EntityId) {
-        self.panes.remove(&entity);
+        if let Some((None, _)) = self.panes.remove(&entity) {
+            self.local_detaches += 1;
+        }
     }
 
     /// The whole app is leaving. Release the PTY transports normally without

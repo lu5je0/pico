@@ -26,7 +26,7 @@ static bool vacant(void) {
     return stale && remove_socket(&st);
 }
 
-int pico_local_serve(const char *socket_path, const char *control_path) {
+int pico_local_serve(const char *socket_path, const char *control_path, bool notify) {
     control_directory=control_path;
     if (!socket_path || socket_path[0]!='/' || strlen(socket_path)>=sizeof(addr.sun_path)) return 1;
     strcpy(addr.sun_path,socket_path);
@@ -41,7 +41,15 @@ int pico_local_serve(const char *socket_path, const char *control_path) {
     umask(previous);
     struct stat bound;
     if (rc || !owned_socket(&bound)) { close(fd); return 1; }
-    rc=chmod(addr.sun_path,0600) || listen(fd,PEERS) ? 1 : serve_loop(fd);
+    rc=chmod(addr.sun_path,0600) || listen(fd,PEERS);
+    if (!rc && notify) {
+        // The launcher supplied a private socket as stdout. Release it
+        // before forking any PTY, even if the launcher has already left.
+        ssize_t n;
+        do { n=write(STDOUT_FILENO,"K",1); } while (n<0 && errno==EINTR);
+        rc=n!=1 || dup2(STDERR_FILENO,STDOUT_FILENO)<0;
+    }
+    if (!rc) rc=serve_loop(fd);
     close(fd);
     remove_socket(&bound);
     return rc;
