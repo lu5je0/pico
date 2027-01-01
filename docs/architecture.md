@@ -25,7 +25,11 @@
 
 三端共用终端渲染逻辑，具体约定见 [AGENTS.md](../AGENTS.md)。以 Kitty 图片为例，libghostty 解析协议，`pico_next_image` 计算可见位置，`pico_read_image` 校验源数据，`pico_copy_pixels` 按目标格式和行跨度转换像素。桌面端向 GPUI 提交 BGRA，Android 为 OpenGL ES 上传预乘透明度的 RGBA。两种输出格式都由同一模块生成，ARM64 使用 NEON，支持 AVX2 的 x86-64 处理器使用 AVX2。新增指令集实现时，运行同一组裁剪、透明度和行跨度测试。
 
-文字网格由三端共用的 [terminal_cells.h](../shared/terminal_cells.h) 从 libghostty 的脏行读取。每个终端只缓存原始单元格自身能确定的字段。样式编号只在当前行内复用，换行后重新解析颜色。组合字符的附加码点也必须从当前单元格读取。桌面端以解析后的内容逐行比对滚动，只有文字、颜色、宽度和修饰完全相同时才搬移旧行。未绘制的中间快照不能充当上一帧的 GPU 缓存。
+三端通过 [terminal_cells.h](../shared/terminal_cells.h) 读取 libghostty 的脏行。样式编号只在当前行内复用，换行后重新解析颜色。组合字符的附加码点也必须从当前单元格读取。
+
+滚屏时，libghostty 会把整个视口标为需要更新。桌面端按从上到下的顺序，将当前行与上一帧的下一行比较。原始单元格和软换行标记一致、逐段核对当前配色和修饰也一致时，直接复用那一行的解码结果。每行最多记录八段样式，超出上限、带组合字符或带独立擦除背景的行按解析后的内容比较。局部修改使对应行的缓存失效，调整网格尺寸时清空整份缓存。
+
+如果仅无修饰的空白格有变化，可以平移字形，但要更新单元格和背景。带下划线或删除线的空格、宽字符占位格不能按这种空白处理。只有已经绘制过的快照才能提供上一帧的字形，不能使用两次绘制之间读取的中间快照。
 
 桌面端用独立的通知标记终端画面变化。如果一帧只有画面变化，GPUI 重放窗口静态部分的绘制指令，在原有裁剪范围内重绘终端，保留命中区域、焦点和输入法处理器。需要变更元素树、命中区域或事件监听器时必须通知视图本身。例如标题、鼠标上报模式和退出状态发生变化时需要完整布局。颜色表尽量保持相同的槽位，避免滚屏时仅因颜色出现的顺序改变就要重新上传整行字形。
 
@@ -44,7 +48,11 @@ Android 是独立的 Gradle `:android` 模块。运行代码位于 `src/main`，
 
 ## 共享资源和发布
 
-[third_party/ghostty](../third_party/ghostty/) 保存同一版本的头文件、许可、重建脚本和静态库。Android 用 ABI 命名的归档，Linux 服务端用 musl 归档，Linux 桌面用 GNU 归档。macOS 从校验过的官方 XCFramework 提取静态库。切换依赖时请分别检查各目标的 ABI。
+[third_party/ghostty](../third_party/ghostty/) 保存同一版本的头文件、许可、重建脚本和静态库。Android 用 ABI 命名的归档，Linux 服务端用 musl 归档。Linux 和 macOS 桌面端按架构使用 `*-linux-gnu` 和 `*-macos` 归档。切换依赖时请分别检查各目标的 ABI。
+
+桌面上的本地和 SSH 会话把 Kitty 图片指令原样交给 libghostty。文件访问发生在运行桌面客户端的电脑上。持久化服务只转发指令，服务端的屏幕镜像没有图片文件权限。桌面静态库由 [rebuild-desktop.sh](../third_party/ghostty/rebuild-desktop.sh) 统一构建。更新 libghostty 时，检查[图片读取补丁](../shared/kitty-image-io.patch)和 [POSIX 文件检查](../shared/kitty_file.c)，再运行 `desktop/src/terminal/vt.rs` 中的 Kitty 协议测试。
+
+Android 和桌面端在构建 libghostty 时应用同一份[图片分块补丁](../shared/kitty-direct.patch)和 [Base64 解码器](../shared/kitty_base64.c)。每个解析器内置 4096 字节的输入缓冲区，较长的指令按需扩容。AVX2 和 NEON 处理完整的四字符组，剩余字符和填充交给协议解析器。修改后用 `desktop/tests/image_pixels.c` 在两种架构上验证字母表和读写边界，再运行桌面的 Kitty 协议测试。服务端的被动屏幕镜像不解码图片。
 
 Android Gradle 将 `android/src/main/assets`、`shared/assets` 和 `server/assets` 合并为一个 assets 根。桌面编译时直接嵌入同一份字体、服务端程序、探测模板及安装单元。修改服务端后先重建并检查两个架构，再编译两端。
 
@@ -69,6 +77,16 @@ python3 -B tools/check-artifacts.py
 最后一步读取本地 `dist`，检查 APK、清单、JNI 和两端嵌入资源。单端开发时可以只传 `--desktop dist/pico` 或 `--apk dist/pico-<版本>.apk`。这些检查不会部署服务或上传文件。
 
 ## 桌面性能回归
+
+对照[桌面终端性能基线](performance/README.md)检查文本吞吐、按键回显、整屏刷新、滚屏和 Kitty 图片更新。复测时使用相同的网格、负载和计时方式，并核对采到的帧数。
+
+桌面端通过 `pico_kitty_receiving` 查询解析器是否正在接收图片，包括两个分块之间的间隙。这个状态只用于决定是否比较画面。若现有快照与当前画面相同，跳过这次重绘，把即时显示机会留给下一次可见变化。图片传输期间的正文、光标和已完成的图片仍须及时显示，标题、目录和终端应答也要照常处理。
+
+桌面端用 [RenderImage::updated_frame](../third_party/gpui/src/assets.rs) 从首尾逐行比较同尺寸图片的 BGRA 字节。完全相同就沿用原图，发生变化就记录旧图的 GPUI ID 和首个到末个变化行的范围。每张新图都保留完整像素，不持有旧图。
+
+Linux 的 [Blade 图集](../third_party/gpui/src/platform/blade/blade_atlas.rs) 在一帧内最多保留一个已移除的图片位置。只有原纹理没有待提交的上传、纹理类型和尺寸都匹配时才复用。该位置仍存放比较时的旧图才只上传变化范围。新位置、跳过中间帧或同尺寸图片交替占用时，按实际驻留的 GPUI ID 判断是否需要上传整图。不能用可重复指定的 Kitty 图片编号判断。回归测试要覆盖首尾行、透明度、尺寸变化和相邻图片。
+
+验证分块传图时，分别在指令中间和 `m=1` 指令结束后暂停，再测试同一次读取中完成一张图片并开始下一张。连续替换同一张图时，给每帧写入不同色块，核对合成器采到的帧号。另开一轮跟踪窗口提交次数，避免跟踪日志影响性能测量。
 
 打开一个新的本地标签，在项目根目录运行 `python3 -B tools/bench-terminal.py`。脚本会清屏、产生约 24 MiB 回滚内容并读取终端响应。窗口至少保留 100 列、35 行，运行中请勿打字或改变大小。对比版本时使用相同的字体、缩放、行列和物理像素尺寸，交替运行。输出中的网格依次为行数、列数、总像素宽度与高度。
 
