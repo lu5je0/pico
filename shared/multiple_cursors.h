@@ -205,6 +205,24 @@ static void mc_command(PicoMulti *m, GhosttyTerminal t, GhosttySizeReportSize si
     }
 }
 
+// With no extra cursors or custom colors, only ESC [ > can change our
+// state. Search for the rare '>' rather than parsing every SGR. Leave
+// a trailing ESC or ESC [ for the same partial-sequence handling below.
+static const uint8_t *mc_next(const PicoMulti *m, const uint8_t *p, const uint8_t *end) {
+    if (m->count || m->ink.space || m->fill.space)
+        return memchr(p, 27, (size_t)(end-p));
+
+    while (end-p >= 3) {
+        const uint8_t *gt = memchr(p+2, '>', (size_t)(end-p-2));
+        if (!gt) break;
+        if (gt[-2] == 27 && gt[-1] == '[') return gt-2;
+        p = gt+1;
+    }
+    if (end-p >= 2 && end[-2] == 27 && end[-1] == '[') return end-2;
+    if (end > p && end[-1] == 27) return end-1;
+    return NULL;
+}
+
 // Copy only an unfinished candidate across reads. Pass ordinary VT data to
 // libghostty in batches. Flush preceding bytes before queries, so cursor
 // coordinates, palette changes and replies (especially DA1) stay in order.
@@ -215,7 +233,7 @@ static void mc_write(PicoMulti *m, GhosttyTerminal t, GhosttySizeReportSize size
         size_t prefix = m->len;
         const uint8_t *start = p;
         if (!prefix) {
-            start = memchr(p, 27, (size_t)(end-p));
+            start = mc_next(m, p, end);
             if (!start) break;
             p = start + 1;
             m->pending[m->len++] = 27;

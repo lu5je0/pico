@@ -1,0 +1,173 @@
+--- a/src/build/GhosttyZig.zig
++++ b/src/build/GhosttyZig.zig
+@@ -200,4 +200,8 @@
+     // graphics is actually enabled.
+     if (vt_options.kittyGraphics(cfg.target.result)) {
++        vt.addCSourceFile(.{
++            .file = b.path("pico_kitty_base64.c"),
++            .flags = &.{ "-ffreestanding", "-O3" },
++        });
+         if (b.lazyDependency("wuffs", .{
+             .target = cfg.target,
+--- a/src/terminal/kitty/graphics_command.zig
++++ b/src/terminal/kitty/graphics_command.zig
+@@ -68,9 +68,8 @@
+     kv_current: u8, // Current kv key
+
+-    /// This is the list we use to collect the bytes from the data payload.
+-    /// The Kitty Graphics protocol specification seems to imply that the
+-    /// payload content of a single command should never exceed 4096 bytes,
+-    /// but Kitty itself supports larger payloads, so we use an ArrayList
+-    /// here instead of a fixed buffer so that we can too.
++    // A protocol-sized chunk stays inline even when split over PTY reads.
++    // Larger commands use the same payload limit and expand on demand.
++    chunk: [4096]u8 = undefined,
++    payload_len: usize = 0,
+     data: std.ArrayList(u8),
+
+@@ -175,8 +174,5 @@
+             },
+
+-            .data => {
+-                if (self.data.items.len >= self.max_bytes) return error.OutOfMemory;
+-                try self.data.append(self.alloc, c);
+-            },
++            .data => try self.appendData(&.{c}),
+         }
+     }
+@@ -190,8 +186,5 @@
+         while (rem.len > 0) {
+             if (self.state == .data) {
+-                if (self.data.items.len + rem.len > self.max_bytes) {
+-                    return error.OutOfMemory;
+-                }
+-                try self.data.appendSlice(self.alloc, rem);
++                try self.appendData(rem);
+                 return;
+             }
+@@ -260,32 +253,41 @@
+     }
+
+-    /// Decodes the payload data from base64 and returns it as a slice.
+-    /// This function will destroy the contents of self.data, it should
+-    /// only be used once we are done collecting payload bytes.
++    fn appendData(self: *Parser, bytes: []const u8) !void {
++        const len = self.payload_len + bytes.len;
++        if (len > self.max_bytes) return error.OutOfMemory;
++        if (len <= self.chunk.len) {
++            @memcpy(self.chunk[self.payload_len..len], bytes);
++        } else {
++            try self.data.ensureTotalCapacity(self.alloc, len);
++            if (self.data.items.len == 0)
++                self.data.appendSliceAssumeCapacity(self.chunk[0..self.payload_len]);
++            self.data.appendSliceAssumeCapacity(bytes);
++        }
++        self.payload_len = len;
++    }
++
++    extern fn pico_kitty_base64(src: [*]const u8, dst: [*]u8, len: usize) usize;
++
+     fn decodeData(self: *Parser, alloc: Allocator) ![]const u8 {
+-        if (self.data.items.len == 0) {
+-            return "";
+-        }
+-
+-        const max_len = simd.base64.maxLen(self.data.items);
+-        assert(max_len <= self.data.items.len);
+-
+-        // This is kinda cursed, but we can decode the base64 on top of
+-        // itself, since it's guaranteed that the encoded size is larger,
+-        // and any bytes in areas that are written to will have already
+-        // been used (assuming scalar decoding).
+-        const decoded = simd.base64.decode(
+-            self.data.items,
+-            self.data.items[0..max_len],
+-        ) catch |err| {
+-            log.warn("failed to decode base64 payload data: {}", .{err});
+-            return error.InvalidData;
+-        };
+-        assert(decoded.len <= max_len);
+-
+-        // Remove the extra bytes.
+-        self.data.items.len = decoded.len;
+-
+-        return try self.data.toOwnedSlice(alloc);
++        const src = if (self.payload_len <= self.chunk.len)
++            self.chunk[0..self.payload_len]
++        else
++            self.data.items;
++        // All Pico builds use maxLenScalar, including for unpadded tails.
++        const size = simd.base64.maxLen(src);
++        if (size == 0) return "";
++        const dst = try alloc.alloc(u8, size);
++        errdefer alloc.free(dst);
++        // maxLen excludes padding. Only pass complete, non-padding groups
++        // to the vector decoder. Preserve the protocol's tail semantics.
++        const read = if (size >= 48)
++            pico_kitty_base64(src.ptr, dst.ptr, size / 3 * 4)
++        else
++            0;
++        if (read == std.math.maxInt(usize)) return error.InvalidData;
++        const written = read / 4 * 3;
++        const tail = simd.base64.decode(src[read..], dst[written..]) catch return error.InvalidData;
++        if (written + tail.len != size) return error.InvalidData;
++        return dst;
+     }
+
+--- a/src/terminal/kitty/graphics_image.zig
++++ b/src/terminal/kitty/graphics_image.zig
+@@ -551,7 +551,20 @@
+         }
+
+-        // Ensure we have enough room to add the data
+-        // to the end of the ArrayList before doing so.
+-        try self.data.ensureUnusedCapacity(alloc, data.len);
++        // Grow raw frames towards their exact size. Bound speculative
++        // capacity by received data, never just the advertised dimensions.
++        const needed = self.data.items.len + data.len;
++        if (needed > self.data.capacity) {
++            const img = &self.image;
++            const raw_size = if (img.compression == .none and img.format != .png and
++                img.width <= max_dimension and img.height <= max_dimension)
++                @as(usize, img.width) * img.height * command.Transmission.formatBpp(img.format)
++            else
++                0;
++            if (needed <= raw_size) {
++                try self.data.ensureTotalCapacityPrecise(alloc, @min(raw_size, needed * 4));
++            } else {
++                try self.data.ensureUnusedCapacity(alloc, data.len);
++            }
++        }
+
+         const start_i = self.data.items.len;
+@@ -598,7 +611,13 @@
+         }
+
+-        // Everything looks good, copy the image data over.
++        // Transfer exact-sized buffers directly, including with allocators
++        // that have no remap callback.
+         var result = self.image;
+-        result.data = .{ .complete = try self.data.toOwnedSlice(alloc) };
++        if (self.data.capacity == self.data.items.len) {
++            result.data = .{ .complete = self.data.items };
++            self.data = .empty;
++        } else {
++            result.data = .{ .complete = try self.data.toOwnedSlice(alloc) };
++        }
+         errdefer result.deinit(alloc);
+         self.image = .{};
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -1075,4 +1075,12 @@
+ }
+
++// This is a scheduling hint, never a render hold. A sender may print
++// unrelated text or abandon an upload between two graphics commands.
++export fn pico_kitty_receiving(terminal: Terminal) bool {
++    const wrapper = terminal orelse return false;
++    return wrapper.stream.handler.apc_handler.state == .kitty or
++        wrapper.terminal.screens.active.kitty_images.loading != null;
++}
++
+ /// A boundary as a C bit flag. The C API takes and reports boundaries as a
+ /// bitmask, so each value is the bit for the stream boundary of the same

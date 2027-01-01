@@ -15,7 +15,7 @@ pico new-tab [--cwd 目录] [--wait] [-- 程序 参数...]
 
 不指定程序时打开本地登录 Shell。指定程序时直接在临时 PTY 中运行，退出即关闭。
 仅限本机 pico 终端，指定窗格的命令仅作用于调用方所在标签。
-例  pico split right --keep-focus -- terminal-browser open https://example.org";
+例  pico split right --keep-focus -- tail -f app.log";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

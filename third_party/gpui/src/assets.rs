@@ -6,7 +6,11 @@ use std::{
     borrow::Cow,
     fmt,
     hash::Hash,
-    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
 };
 
 /// A source of assets for this app to use.
@@ -36,6 +40,15 @@ pub struct ImageId(pub usize);
 pub(crate) struct RenderImageParams {
     pub(crate) image_id: ImageId,
     pub(crate) frame_index: usize,
+    update: Option<(ImageId, Range<usize>)>,
+}
+
+impl RenderImageParams {
+    // A frame can be skipped or its tile reused by another image of the same size.
+    pub(crate) fn upload_rows(&self, resident: Option<ImageId>) -> Option<Range<usize>> {
+        let (base, rows) = self.update.as_ref()?;
+        (resident == Some(*base)).then(|| rows.clone())
+    }
 }
 
 /// A cached and processed image, in BGRA format
@@ -45,6 +58,8 @@ pub struct RenderImage {
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
     data: SmallVec<[Frame; 1]>,
+    // Only a hint for uploading this immutable image over a specific atlas tile.
+    update: Option<(ImageId, Range<usize>)>,
 }
 
 impl PartialEq for RenderImage {
@@ -64,6 +79,41 @@ impl RenderImage {
             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
             data: data.into(),
+            update: None,
+        }
+    }
+
+    /// Replace a single-frame image, retaining identical frames and recording
+    /// which rows need uploading if the atlas still contains the previous frame.
+    pub fn updated_frame(previous: Option<&Arc<Self>>, frame: Frame) -> Arc<Self> {
+        let mut image = Self::new([frame]);
+        if let Some(old) = previous
+            && old.frame_count() == 1
+            && old.size(0) == image.size(0)
+        {
+            let before = old.data[0].buffer().as_raw();
+            let after = image.data[0].buffer().as_raw();
+            let size = image.size(0);
+            let stride = usize::from(size.width) * 4;
+            // Scan inwards only as far as the first and last changed rows.
+            let mut changed = (0..usize::from(size.height)).filter(|&y| {
+                let row = y * stride..(y + 1) * stride;
+                before[row.clone()] != after[row]
+            });
+            let Some(first) = changed.next() else {
+                return old.clone();
+            };
+            let end = changed.next_back().unwrap_or(first) + 1;
+            image.update = Some((old.id, first..end));
+        }
+        Arc::new(image)
+    }
+
+    pub(crate) fn params(&self, frame_index: usize) -> RenderImageParams {
+        RenderImageParams {
+            image_id: self.id,
+            frame_index,
+            update: self.update.clone(),
         }
     }
 
@@ -103,5 +153,29 @@ impl fmt::Debug for RenderImage {
             .field("id", &self.id)
             .field("size", &self.size(0))
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_updates_only_apply_to_the_resident_frame() {
+        let frame = |rows: &[u8]| {
+            let bytes = rows.iter().flat_map(|&a| [1, 2, 3, a]).collect();
+            Frame::new(image::RgbaImage::from_raw(1, rows.len() as u32, bytes).unwrap())
+        };
+        let a = RenderImage::updated_frame(None, frame(&[1, 2, 3, 4]));
+        let same = RenderImage::updated_frame(Some(&a), frame(&[1, 2, 3, 4]));
+        assert!(Arc::ptr_eq(&a, &same));
+        let b = RenderImage::updated_frame(Some(&a), frame(&[1, 2, 0, 4]));
+        assert_eq!(b.params(0).upload_rows(Some(a.id)), Some(2..3));
+        let c = RenderImage::updated_frame(Some(&b), frame(&[0, 2, 0, 5]));
+        assert_eq!(c.params(0).upload_rows(Some(b.id)), Some(0..4));
+        assert_eq!(c.params(0).upload_rows(Some(a.id)), None);
+        assert_eq!(c.params(0).upload_rows(None), None);
+        let resized = RenderImage::updated_frame(Some(&c), frame(&[0, 2]));
+        assert_eq!(resized.params(0).upload_rows(Some(c.id)), None);
     }
 }

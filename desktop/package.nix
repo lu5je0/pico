@@ -6,8 +6,6 @@
   rustc,
   pkg-config,
   writeTextDir,
-  fetchurl,
-  unzip,
   libxcb,
   libxkbcommon,
   freetype,
@@ -51,10 +49,6 @@ let
       unlink "$crate/luajit2/.relver"
     '';
   });
-  ghostty = fetchurl {
-    url = "https://release.files.ghostty.org/libghostty-vt/1.1.0/ghostty-vt-1.1.0.xcframework.zip";
-    sha256 = "b5f38b438b152a9814ecb17b97b8303e61a56533613034f4486af4395def236a";
-  };
   common = {
     strictDeps = true;
     nativeBuildInputs = [
@@ -155,28 +149,20 @@ stdenv.mkDerivation (
           ../branding/pico-256.png
         ]
         ++ lib.optional linux ../third_party/ghostty/x86_64-linux-gnu
+        ++ lib.optional mac ../third_party/ghostty/aarch64-macos
       );
     };
     nativeBuildInputs =
       common.nativeBuildInputs
-      ++ lib.optionals mac [
-        unzip
-        python3
-      ]
+      ++ lib.optional mac python3
       ++ lib.optionals linux [ makeWrapper ];
     buildPhase = ''
       ${setup}
       cp ${writeTextDir "Cargo.toml" manifest}/Cargo.toml desktop/Cargo.toml
-      # Preserve Nix timestamps so Cargo fingerprints stay valid.
-      cp -a ${cargoArtifacts} target
+      # Keep timestamps for Cargo fingerprints, but give its empty lock
+      # files separate inodes even after Nix store deduplication.
+      cp -a --no-preserve=links ${cargoArtifacts} target
       chmod -R u+w target
-    ''
-    + lib.optionalString mac ''
-      mkdir -p third_party/ghostty/macos-universal
-      unzip -p ${ghostty} ghostty-vt.xcframework/macos-arm64_x86_64/libghostty-vt.a \
-        > third_party/ghostty/macos-universal/libghostty-vt.a
-    ''
-    + ''
       cargo build --release --frozen --manifest-path desktop/Cargo.toml
       test "$(target/release/pico --version)" = "pico ${version}"
     '';

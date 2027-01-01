@@ -1,10 +1,27 @@
 // Bulk libghostty row reader shared by the desktop and Android renderers.
-// Cache only fields derived from the raw value. Palette entries, style IDs'
-// meanings and combining characters can change even when the value is equal.
+// Raw cell values do not include resolved colors or combining characters.
 #pragma once
 #include <ghostty/vt.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Narrow the half-open span of a resolved row. Only skip complete groups
+// with exactly equal bytes. Callers must exclude cells with external text.
+static inline void pico_row_span(const void *before, const void *after,
+        size_t stride, uint16_t cols, uint16_t span[2]) {
+    const uint8_t *a = before, *b = after;
+    enum { STEP = 8 };
+    uint16_t lo = 0, hi = cols;
+    while (hi - lo >= STEP &&
+           !memcmp(a + lo * stride, b + lo * stride, STEP * stride)) lo += STEP;
+    while (hi - lo >= STEP &&
+           !memcmp(a + (hi - STEP) * stride, b + (hi - STEP) * stride, STEP * stride)) hi -= STEP;
+    if (hi - lo < STEP && !memcmp(a + lo * stride, b + lo * stride, (hi - lo) * stride)) lo = hi;
+    span[0] = lo;
+    span[1] = hi;
+}
 
 enum { BOLD=1, ITALIC=2, UNDERLINE=4, STRIKE=8, SPACER=16, WIDE=32, WRAP=64 };
 
@@ -48,6 +65,51 @@ typedef struct {
     bool hidden;
 } PicoPaint;
 
+// A moved row needs an exact match of its raw cells and the current paint
+// of each style run. Keep the index small for ordinary text. Rows with
+// graphemes, inline backgrounds or more runs use the resolved comparison.
+enum { PICO_ROW_RUNS = 8 };
+typedef struct {
+    uint16_t count, start[PICO_ROW_RUNS];
+    bool wrapped;
+    PicoPaint paint[PICO_ROW_RUNS];
+} PicoRowKey;
+
+typedef struct {
+    GhosttyCell *raw;
+    PicoRowKey *keys;
+    bool track;
+} PicoScroll;
+
+static inline void pico_scroll_clear(PicoScroll *s) {
+    free(s->raw);
+    free(s->keys);
+    *s = (PicoScroll){0};
+}
+
+// libghostty marks the whole viewport dirty when it advances. Only retain
+// raw cells for such frames. Partial updates invalidate just the rows edited.
+static inline bool pico_scroll_begin(PicoScroll *s, GhosttyRenderState render,
+        uint16_t cols, uint16_t rows, bool redraw) {
+    s->track = false;
+    if (redraw) pico_scroll_clear(s);
+    if (redraw || rows < 2 || cols < 24) return true;
+    GhosttyRenderStateDirty dirty;
+    if (ghostty_render_state_get(render, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty)
+            != GHOSTTY_SUCCESS) return false;
+    if (dirty != GHOSTTY_RENDER_STATE_DIRTY_FULL) return true;
+    if (!s->keys) {
+        s->raw = malloc((size_t)cols * rows * sizeof(*s->raw));
+        s->keys = calloc(rows, sizeof(*s->keys));
+        if (!s->raw || !s->keys) {
+            pico_scroll_clear(s);
+            return false;
+        }
+    }
+    s->track = true;
+    return true;
+}
+
 typedef struct {
     GhosttyCellsView raw;
     GhosttyRenderStateRowCells cells;
@@ -56,6 +118,8 @@ typedef struct {
     // Adjacent text cells in one row share the page's style table.
     int style;
     PicoPaint paint;
+    PicoRowKey *capture;
+    bool moved;
 } PicoRow;
 
 static inline bool pico_row_begin(PicoRow *row, PicoCells *cache,
@@ -101,6 +165,44 @@ static inline bool pico_load_paint(PicoRow *row, uint16_t x) {
     return true;
 }
 
+// Iterate top to bottom, before the next row has been overwritten. Nonzero
+// counts on both rows also prove neither owns an out-of-line grapheme.
+static inline bool pico_scroll_row(PicoScroll *s, PicoRow *row, uint16_t y,
+        bool can_move, bool wrapped) {
+    if (!s->keys) return true;
+    PicoRowKey *key = &s->keys[y];
+    if (!s->track) {
+        key->count = 0;
+        return true;
+    }
+    size_t cols = row->raw.len;
+    size_t bytes = cols * sizeof(GhosttyCell);
+    GhosttyCell *raw = s->raw + y * cols;
+    memcpy(raw, row->raw.ptr, bytes);
+    const PicoRowKey *below = key + 1;
+    if (can_move && key->count && below->count && below->wrapped == wrapped &&
+        !memcmp(raw, raw + cols, bytes)) {
+        row->moved = true;
+        for (uint16_t i = 0; i < below->count; i++) {
+            if (!pico_load_paint(row, below->start[i])) return false;
+            PicoPaint old = below->paint[i];
+            if (old.fg != row->paint.fg || old.bg != row->paint.bg ||
+                old.flags != row->paint.flags || old.hidden != row->paint.hidden) {
+                row->moved = false;
+                break;
+            }
+        }
+    }
+    if (row->moved) {
+        *key = *below;
+    } else {
+        key->count = 0;
+        key->wrapped = wrapped;
+        row->capture = key;
+    }
+    return true;
+}
+
 // The caller must consume the result before advancing. For a grapheme cluster
 // leave the libghostty iterator on this cell to read the entire current cluster.
 static inline const PicoCell *pico_row_cell(PicoRow *row, uint16_t x) {
@@ -124,9 +226,23 @@ static inline const PicoCell *pico_row_cell(PicoRow *row, uint16_t x) {
     // Erased runs can encode their background directly in the raw cell.
     bool text = cell->tag_plus_one == 1 + GHOSTTY_CELL_CONTENT_CODEPOINT ||
                 cell->tag_plus_one == 1 + GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME;
+    if (cell->tag_plus_one != 1 + GHOSTTY_CELL_CONTENT_CODEPOINT && row->capture) {
+        row->capture->count = 0;
+        row->capture = NULL;
+    }
     if (!text && x && row->raw.ptr[x - 1] == raw) return cell;
     if (!text || cell->style != row->style) {
         if (!pico_load_paint(row, x)) return NULL;
+        PicoRowKey *key = row->capture;
+        if (key) {
+            if (key->count == PICO_ROW_RUNS) {
+                key->count = 0;
+                row->capture = NULL;
+            } else {
+                key->start[key->count] = x;
+                key->paint[key->count++] = row->paint;
+            }
+        }
         row->style = text ? (int)cell->style : -1;
     } else if (cell->tag_plus_one == 1 + GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME &&
                ghostty_render_state_row_cells_select(row->cells, x) != GHOSTTY_SUCCESS) return NULL;
@@ -135,4 +251,34 @@ static inline const PicoCell *pico_row_cell(PicoRow *row, uint16_t x) {
 
 static inline bool pico_cluster(const PicoCell *cell) {
     return cell->tag_plus_one == 1 + GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME;
+}
+
+// Shared layout with desktop/src/terminal/vt.rs. With len == 0, text holds a native
+// uint32_t codepoint (zero for blank). Only clusters carry UTF-8 bytes.
+// The cell owns extra when a cluster does not fit inline.
+typedef struct {
+    uint32_t fg, bg;
+    uint16_t len;
+    uint8_t flags, text[5];
+    uint8_t *extra;
+} RenderCell;
+
+// Backgrounds are painted separately. A change confined to undecorated
+// blanks can move the foreground, but never the underlying grid cells.
+// Spacers can supply the second color of a decorated wide glyph.
+static inline bool pico_blank(const RenderCell *c) {
+    if (c->len || (c->flags & (SPACER | WIDE | UNDERLINE | STRIKE))) return false;
+    uint32_t cp;
+    memcpy(&cp, c->text, sizeof(cp));
+    return !cp || cp == ' ';
+}
+
+static inline bool pico_same_ink(const RenderCell *a, const RenderCell *b, uint16_t cols) {
+    uint16_t span[2];
+    pico_row_span(a, b, sizeof(*a), cols, span);
+    for (uint16_t x = span[0]; x < span[1]; x++) {
+        if (memcmp(a + x, b + x, sizeof(*a)) &&
+            !(pico_blank(a + x) && pico_blank(b + x))) return false;
+    }
+    return true;
 }

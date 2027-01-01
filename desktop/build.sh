@@ -13,7 +13,6 @@ if [[ $(uname -s) == Darwin ]]; then
     # Build the FreeType sources in freetype-sys into the app. A Homebrew
     # dylib would bind the distributable to the build machine's prefix.
     export FREETYPE2_NO_PKG_CONFIG=1
-    bash native/ghostty-macos.sh
 fi
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 cargo build --release --locked "$@"

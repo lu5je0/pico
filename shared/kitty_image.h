@@ -7,6 +7,9 @@
 // dimensions, crop checks and pixel conversion use the same limit.
 enum { MAX_IMAGE_BYTES=PICO_IMAGE_BUDGET, MAX_IMAGE_SIDE=8192, MAX_PLACEMENTS=2048 };
 
+// Read-only hint from kitty-direct.patch, including gaps between m=1 chunks.
+bool pico_kitty_receiving(GhosttyTerminal terminal);
+
 // Also the desktop FFI layout. x and y are signed viewport pixel offsets.
 typedef struct {
     uint64_t generation;

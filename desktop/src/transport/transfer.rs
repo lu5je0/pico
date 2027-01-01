@@ -11,6 +11,24 @@ use std::{
 
 use pico_core::zmodem::{MARK, MAX_MARK, REMOTE_END, marker};
 
+// The third byte of ** CAN B is much rarer in text than '*'. Searching
+// from byte two gives the candidate's offset directly. A trailing '*' or
+// '**' can still be the start of a marker split across reads.
+fn marker_candidate(bytes: &[u8]) -> Option<usize> {
+    if let Some(tail) = bytes.get(2..)
+        && let Some(pos) = memchr::memchr(MARK[2], tail)
+    {
+        return Some(pos);
+    }
+    if bytes.ends_with(b"**") {
+        Some(bytes.len() - 2)
+    } else if bytes.ends_with(b"*") {
+        Some(bytes.len() - 1)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Scope {
     Raw,
@@ -97,7 +115,11 @@ impl Filter {
         if self.scope == Scope::Shared && data.iter().any(|c| matches!(c, b'\n' | b'\r')) {
             self.armed = Some(Instant::now());
         }
-        out.extend(data);
+        if out.is_empty() {
+            *out = data.into();
+        } else {
+            out.extend(data);
+        }
     }
     fn close_verified_download(&mut self, eof: bool, out: &mut VecDeque<u8>) {
         if let Some(session) = self.active.take_if(|s| s.ready_to_close(eof)) {
@@ -106,6 +128,9 @@ impl Filter {
                 events: &mut self.events,
             });
         }
+    }
+    pub fn remaining(&self) -> Option<Duration> {
+        self.active.as_ref().map(Session::remaining)
     }
     pub fn tick(&mut self, out: &mut VecDeque<u8>) {
         self.close_verified_download(false, out);
@@ -147,13 +172,7 @@ impl Filter {
                             .armed
                             .is_some_and(|t| t.elapsed() <= Duration::from_secs(10))) =>
             {
-                // No extra allocation or copy on ordinary terminal output or
-                // the large base64 Kitty graphics packets.
-                if self.probe.is_empty() && self.active.is_none() && !bytes.contains(&b'*') {
-                    self.events.push(Event::Data(bytes));
-                } else {
-                    self.feed(bytes, out);
-                }
+                self.feed(bytes, out);
             }
             other => self.events.push(other),
         }
@@ -167,7 +186,7 @@ impl Filter {
         let shown = std::mem::take(&mut self.shown);
         if self.active.is_none() {
             let mut offset = 0;
-            while let Some(i) = bytes[offset..].iter().position(|b| *b == b'*') {
+            while let Some(i) = marker_candidate(&bytes[offset..]) {
                 let pos = offset + i;
                 let tail = &bytes[pos..];
                 offset = pos + 1;
@@ -207,7 +226,9 @@ impl Filter {
         }
         let Some(s) = self.active.as_mut() else {
             if bytes.len() > shown {
-                bytes.drain(..shown);
+                if shown != 0 {
+                    bytes.drain(..shown);
+                }
                 self.events.push(Event::Data(bytes));
             }
             return;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build desktop-only archives for glibc on an x86_64 Linux host with
-# GNU binutils and llvm-objcopy (override its path with LLVM_OBJCOPY).
+# Build Linux and macOS archives on an x86_64 Linux host with GNU binutils,
+# patch, llvm-objcopy and llvm-nm (override with LLVM_OBJCOPY and LLVM_NM).
 # Reuse the same release archives as third_party/ghostty/rebuild.sh.
 set -euo pipefail
 dest="$(cd "$(dirname "$0")" && pwd)"
@@ -24,7 +24,10 @@ fetch "$base/libghostty-vt-1.1.0.tar.gz" libghostty-vt-1.1.0.tar.gz e6bc7f1299b5
 fetch "$base/libghostty-vt-1.1.0-deps.tar.gz" libghostty-vt-1.1.0-deps.tar.gz a4165a3ad16193a0740eb77d1b1379d43cfd90f42d42a89bf74ce21794eb5ac8
 fetch https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz zig.tar.xz 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 export ZIG_GLOBAL_CACHE_DIR="$cache/global"
-pack_archive() (
+zig="$work/zig-x86_64-linux-0.17.1/zig"
+objcopy="$(command -v "${LLVM_OBJCOPY:-llvm-objcopy}")"
+llvm_nm="${LLVM_NM:-$(dirname "$objcopy")/llvm-nm}"
+pack_linux() (
     local input=$1 out=$2 member
     mkdir -p "$out"
     cd "$out"
@@ -36,28 +39,47 @@ pack_archive() (
         ar pP "$input" "$member" > "${member##*/}"
     done < <(ar t "$input")
     nm -u ghostty-vt-static_zcu.o | awk '$2 ~ /^__/ { print $2 }' > intrinsics
-    "${LLVM_OBJCOPY:-llvm-objcopy}" --keep-global-symbols=intrinsics compiler_rt.o
+    "$objcopy" --keep-global-symbols=intrinsics compiler_rt.o
     # AArch64's Zig object can also contain a private memset implementation.
     if nm --defined-only ghostty-vt-static_zcu.o | grep -E ' W memset$'; then
-        "${LLVM_OBJCOPY:-llvm-objcopy}" --localize-symbol=memset ghostty-vt-static_zcu.o
+        "$objcopy" --localize-symbol=memset ghostty-vt-static_zcu.o
     fi
-    "$work/zig-x86_64-linux-0.17.1/zig" ar rcs libghostty-vt.a *.o
+    "$zig" ar rcs libghostty-vt.a *.o
+    nm --defined-only libghostty-vt.a > symbols
+)
+pack_macos() (
+    mkdir -p "$2"
+    cd "$2"
+    "$zig" ar x "$1"
+    chmod u+rw *.o
+    # Mach-O does not support --keep-global-symbols. Give compiler_rt's
+    # private libc/libm definitions distinct names so callers use libSystem.
+    "$llvm_nm" --defined-only -j compiler_rt.o | awk '/^_[^_]/ { print $1, "_zig" $1 }' > renames
+    "$objcopy" --redefine-syms=renames compiler_rt.o
+    "$zig" ar rcs libghostty-vt.a *.o
+    "$llvm_nm" --defined-only libghostty-vt.a > symbols
 )
 cd "$work/libghostty-vt-1.1.0"
-# Without libc Wuffs exports weak hidden calloc/free stubs. A normal Linux
-# desktop executable can resolve its allocator to those stubs instead of glibc.
-sed -i 's/\.link_libc = if (cfg.simd) true else null,/\.link_libc = true,/' src/build/GhosttyZig.zig
-grep -q '\.link_libc = true,' src/build/GhosttyZig.zig
-for arch in x86_64 aarch64; do
-    export ZIG_LOCAL_CACHE_DIR="$cache/cache-desktop-$arch"
-    "$work/zig-x86_64-linux-0.17.1/zig" build --system ../libghostty-vt-1.1.0-deps \
-        --prefix "../out-$arch" -Dtarget="$arch-linux-gnu" -Dcpu=baseline \
-        -Doptimize=ReleaseSmall -Dsimd=false -Dstrip=true -j4
-    pack_archive "$work/out-$arch/lib/libghostty-vt.a" "$work/packed-$arch"
-    lib="$work/packed-$arch/libghostty-vt.a"
-    if nm --defined-only "$lib" | grep -E ' [TW] (free|calloc|malloc|realloc|memcpy|memset)$'; then
-        echo "Unexpected libc symbols in $lib" >&2
+# Use the same file policy and exact-sized reads in both desktop builds.
+# Linking libc also prevents Wuffs allocator stubs from overriding glibc.
+cp "$dest/../../shared/kitty_file.c" pico_kitty_file.c
+patch --batch --fuzz=0 -p1 < "$dest/../../shared/kitty-image-io.patch"
+cp "$dest/../../shared/kitty_base64.c" pico_kitty_base64.c
+patch --batch --fuzz=0 -p1 < "$dest/../../shared/kitty-direct.patch"
+for target in x86_64-linux-gnu aarch64-linux-gnu aarch64-macos x86_64-macos; do
+    export ZIG_LOCAL_CACHE_DIR="$cache/cache-desktop-$target"
+    "$zig" build --system ../libghostty-vt-1.1.0-deps \
+        --prefix "../out-$target" -Dtarget="$target" -Dcpu=baseline \
+        -Doptimize=ReleaseFast -Dsimd=false -Dstrip=true -j4
+    input="$work/out-$target/lib/libghostty-vt.a"
+    out="$work/packed-$target"
+    case $target in
+        *-linux-gnu) pack_linux "$input" "$out" ;;
+        *-macos) pack_macos "$input" "$out" ;;
+    esac
+    if grep -E ' [TW] _?(free|calloc|malloc|realloc|memcpy|memset)$' "$out/symbols"; then
+        echo "Unexpected libc symbols in $target" >&2
         exit 1
     fi
-    install -Dm644 "$lib" "$dest/$arch-linux-gnu/libghostty-vt.a"
+    install -Dm644 "$out/libghostty-vt.a" "$dest/$target/libghostty-vt.a"
 done

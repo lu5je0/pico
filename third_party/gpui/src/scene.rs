@@ -81,16 +81,23 @@ impl Scene {
 
     // Keep one sprite per glyph in paint order. Replaying a cached view
     // needs its original order even if batches were sorted for the GPU.
+    #[inline]
     pub fn insert_glyph(&mut self, mut sprite: MonochromeSprite) {
-        let clipped = sprite.bounds.intersect(&sprite.content_mask.bounds);
-        if clipped.is_empty() {
-            return;
-        }
-        sprite.order = self
-            .layer_stack
-            .last()
-            .copied()
-            .unwrap_or_else(|| self.primitive_bounds.insert(clipped));
+        let mask = &sprite.content_mask.bounds;
+        sprite.order = if let Some(&order) = self.layer_stack.last() {
+            // A whole layer already has a draw order. Only the bounds tree
+            // needs the actual clipped rectangle.
+            if sprite.bounds.is_empty() || mask.is_empty() || !sprite.bounds.intersects(mask) {
+                return;
+            }
+            order
+        } else {
+            let clipped = sprite.bounds.intersect(mask);
+            if clipped.is_empty() {
+                return;
+            }
+            self.primitive_bounds.insert(clipped)
+        };
         if self.capturing_row {
             if self
                 .row_glyphs

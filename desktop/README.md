@@ -55,7 +55,7 @@ pico ssh -t dev tmux attach
 在 pico 的本地 Shell 里直接运行子命令。分屏以发出命令的窗格为基准，即使焦点随后移走，也能开在编辑器旁边。macOS 只安装了应用、没有把 `pico` 加到 PATH 时，可以用 `"$PICO_BIN"` 调用同一个可执行文件。
 
 ```sh
-pico split right --size 40% --keep-focus -- terminal-browser open --no-merge https://example.org
+pico split right --size 40% --keep-focus -- tail -f app.log
 pico split down
 pico new-tab --cwd ~/Projects
 pico ls
@@ -71,10 +71,10 @@ pico ls
 
 `split` 和 `new-tab` 默认使用调用方当前目录，也可以传 `--cwd 路径`。省略程序时打开本地登录 Shell，遵循本地持久化设置。用 `-- 程序 参数...` 直接在临时 PTY 中执行程序，参数不经过 Shell 解释。程序继承桌面进程的环境。脚本如果修改过 PATH，请将程序解析成绝对路径。
 
-默认在标准输出打印新窗格 ID。指定程序时可加 `--wait`，此时 CLI 等待程序结束并返回其退出码。取消等待会一并关闭对应的临时窗格。比如编辑器可以异步启动以下进程，停止预览时只需结束这个 CLI 进程。
+默认在标准输出打印新窗格 ID。指定程序时可加 `--wait`，此时 CLI 等待程序结束并返回其退出码。取消等待会一并关闭对应的临时窗格。例如，编辑器可以异步启动日志窗格，停止查看时只需结束这个 CLI 进程。
 
 ```sh
-"$PICO_BIN" split right --keep-focus --wait -- "$(command -v terminal-browser)" open --no-merge "$url"
+"$PICO_BIN" split right --keep-focus --wait -- "$(command -v tail)" -f "$log_file"
 ```
 
 控制接口只接受同一用户的本机 Unix 套接字连接，地址由 `PICO_LISTEN_ON` 指定。不需要网络端口，也不解析终端输出作为控制命令。请勿向 SSH 远端转发这些变量或套接字。请在 pico 启动的本地会话中使用。
@@ -309,10 +309,9 @@ vsync = true
 - 在本地 Shell、普通 SSH 或持久化 SSH 中使用 lrzsz。运行 `rz` 选择文件上传，运行 `sz 文件名` 选择保存位置。操作端显示进度并可取消，预览端不应答。
 - `sz` 下载成功后，点击右上角的「打开目录」可在文件管理器中选中实际保存的文件。提示显示 6 秒，鼠标悬停时暂停倒计时。
 - 每次传输一个小于 4 GiB 的普通文件，文件名使用 UTF-8。桌面接收时请选择尚不存在的文件名。
-- 两个平台都支持系统输入法和 Kitty 图片直传。本地 `terminal-browser` 可通过 Kitty 文件传输模式（`t=f`）复用 RGBA 帧，省去整帧压缩和 Base64 传输。支持 0.11.1 省略默认图层和 0.13.4 显式指定 `z=0` 的两种写法。普通和持久化本地终端共用此功能，无需修改配置。
-- 本机帧文件只对经过校验的浏览器进程开放。pico 核对前台进程、后台进程持有的终端、临时目录、文件所有权及内存映射。SSH 会话不能使用本机文件。旧版 Mac 本地持久化服务没有传递终端描述符，需要在会话结束并更新该服务后才能使用文件传输模式。
-- 浏览器可以直接发送第一帧。即使跳过 Kitty 能力查询，pico 也会在首次接收时执行完整校验。macOS 上通过脚本启动时，会在前台进程组内核对实际持有终端的浏览器进程。桌面端按物理像素计算，单边最多 8192 像素，解码后每帧最多 64 MiB，可容纳 5120 × 2880 的 RGBA 画面。
-- 排查空白画面时，可在本地用 `TERMINAL_BROWSER_FRAMES=file terminal-browser` 和 `TERMINAL_BROWSER_FRAMES=inline terminal-browser` 打开同一静态页面，对照文件传图与直传。两种方式都应显示地址栏和网页。连续滚动及调整窗口尺寸后，画面也应持续更新。
+- Linux 和 macOS 支持系统输入法和 Kitty 图片协议。普通与持久化会话、本地与 SSH 使用相同规则。图片按物理像素显示，单边最多 8192 像素，解码后每帧最多 64 MiB。
+- 直传（`t=d`）随终端输出发送图片。文件（`t=f`）、临时文件（`t=t`）和共享内存（`t=s`）都在**运行 Pico 的电脑**上解析。SSH 输出也能触发本机读取。显示远端文件时请用直传。
+- 普通文件读完保留。对于 `t=t`，仅当文件在受支持的临时目录（如 `/tmp`、`$TMPDIR` 或 Linux 的 `/dev/shm`）内，且解析后的路径包含 `tty-graphics-protocol`，Pico 才会在处理后删除它。对于 `t=s`，Pico 打开共享内存后会移除其名称。
 
 ## 构建
 
@@ -334,7 +333,7 @@ Linux 包含桌面入口和图标，Mac 还可直接打开 `result/Applications/
 
 ### 独立安装包
 
-macOS 需要 Rust 和 Xcode Command Line Tools。`bash desktop/build.sh` 会下载并校验与仓库版本一致的 libghostty-vt XCFramework。在 Apple Silicon Mac 上运行 `bash desktop/package.sh`，解开 `dist/pico-macos-aarch64.zip` 即得到独立的 `pico.app`，可拖进「应用程序」。该应用使用本地签名，未经 Apple 公证。
+macOS 需要 Rust 和 Xcode Command Line Tools。`bash desktop/build.sh` 使用仓库内对应架构的 libghostty-vt 静态库。在 Apple Silicon Mac 上运行 `bash desktop/package.sh`，解开 `dist/pico-macos-aarch64.zip` 即得到独立的 `pico.app`，可拖进「应用程序」。该应用使用本地签名，未经 Apple 公证。
 
 [Desktop packages](../.github/workflows/desktop.yml) 仅在手动触发时生成上述 macOS 应用与 `pico-linux-x86_64.tar.gz`，各含一份 SHA-256 校验文件，保留 30 天。Linux 用户解压后可在目录内运行 `./install.sh`。工作流不发布公开 Release。
 

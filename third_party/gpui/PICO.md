@@ -28,7 +28,7 @@ archive when updating.
   on X11 and Wayland. This lets other applications consume images written by
   terminal programs. OSC 5522 parsing remains in libghostty.
 - `src/window.rs` exposes `present_interactive` to draw and submit a pending
-  frame between scheduled callbacks. Input echoes and local browser frames
+  frame between scheduled callbacks. Input echoes and image updates
   request this on the foreground executor after releasing the entity borrow. See
   `desktop/src/terminal/echo.rs` for rate limiting.
 - The window keeps a bounded cache of glyph atlas tiles. Only permanent
@@ -43,6 +43,10 @@ archive when updating.
 - `src/platform/blade/shaders.wgsl` clips quads and shadows to the enclosing
   pixel bounds of the content mask before rasterization. This keeps the
   cost of the desktop's masked window decorations proportional to their area.
+- `RenderImage::updated_frame` records the changed rows of a single-frame
+  replacement. Blade reuses one retired tile until the next submission and
+  uploads just those rows when the resident image ID matches. Test skipped
+  frames, alpha changes and adjacent images sharing an atlas.
 - `src/platform/linux/wayland/client.rs` waits for a keyboard map before
   handling modifiers and key codes on a newly attached seat.
 - `src/window.rs` and `src/platform.rs` expose an optional constraint for

@@ -2,9 +2,7 @@
 # Linux x86-64 host. Only the Android targets need NDK r28c.
 set -euo pipefail
 case "${1:-}" in
-  "") targets=(arm64-v8a x86_64 linux-x86_64 linux-aarch64) ;;
-  --linux-only) targets=(linux-x86_64 linux-aarch64) ;;
-  --android-only) targets=(arm64-v8a x86_64) ;;
+  ""|--linux-only|--android-only) ;;
   *) echo "Usage: $0 [--linux-only|--android-only]" >&2; exit 2 ;;
 esac
 if [[ ${1:-} != --linux-only ]]; then
@@ -31,7 +29,8 @@ tar -xJf zig.tar.xz
 root=$PWD
 export ZIG_GLOBAL_CACHE_DIR="$root/global"
 cd libghostty-vt-1.1.0
-for abi in "${targets[@]}"; do
+build_vt() {
+  local abi=$1 target
   case "$abi" in
     arm64-v8a) target=aarch64-linux-android.26 ;;
     x86_64) target=x86_64-linux-android.26 ;;
@@ -42,5 +41,17 @@ for abi in "${targets[@]}"; do
       --prefix "../out-$abi" -Dtarget="$target" -Dcpu=baseline \
       -Doptimize=ReleaseSmall -Dsimd=false -Dstrip=true -j8
   install -Dm644 "$root/out-$abi/lib/libghostty-vt.a" "$dest/$abi/libghostty-vt.a"
-done
+}
+# The server's passive screen mirror disables graphics. Build it from the
+# original library, then apply the shared graphics changes for Android.
+if [[ ${1:-} != --android-only ]]; then
+  build_vt linux-x86_64
+  build_vt linux-aarch64
+fi
+if [[ ${1:-} != --linux-only ]]; then
+  cp "$dest/../../shared/kitty_base64.c" pico_kitty_base64.c
+  patch --batch --fuzz=0 -p1 < "$dest/../../shared/kitty-direct.patch"
+  build_vt arm64-v8a
+  build_vt x86_64
+fi
 cp -R include LICENSE "$dest/"

@@ -1,5 +1,4 @@
-//! Translate the shared wire decoder's borrowed ranges into owned events for
-//! the desktop worker. The only persistent state is a possible record prefix.
+//! Only a possible viewport prefix needs storage between reads.
 use super::Event;
 use anyhow::Result;
 use pico_core::viewport::{self, Step};
@@ -33,12 +32,11 @@ impl Decoder {
                     break;
                 }
                 Step::Data(n) => {
-                    let mut out = Vec::with_capacity(self.pending.len() + n);
-                    out.extend_from_slice(&self.pending);
-                    self.pending.clear();
-                    out.extend_from_slice(&bytes[..n]);
-                    bytes = &bytes[n..];
-                    emit(Event::Data(out))?;
+                    self.flush(&mut emit)?;
+                    if n > 0 {
+                        emit(Event::Data(bytes[..n].to_vec()))?;
+                        bytes = &bytes[n..];
+                    }
                 }
                 Step::Resize {
                     consumed,
@@ -86,6 +84,20 @@ mod tests {
         }
         decoder.flush(capture).unwrap();
         (data, events)
+    }
+
+    #[test]
+    fn graphics_pass_through_fragmented_viewport_streams() {
+        let graphics = b"\x1b_Ga=q,t=f,i=12;L3RtcC9p\x1b\\";
+        let notice = b"\x1b]777;PawSSH;size;80;24;1\x07";
+        let bytes = [graphics.as_slice(), notice, b"text"].concat();
+        let expected = (
+            [graphics.as_slice(), b"text"].concat(),
+            vec![(graphics.len(), 80, 24, true)],
+        );
+        for at in 0..=bytes.len() {
+            assert_eq!(decode(&[&bytes[..at], &bytes[at..]]), expected);
+        }
     }
 
     #[test]

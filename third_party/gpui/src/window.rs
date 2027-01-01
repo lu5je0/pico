@@ -10,7 +10,7 @@ use crate::{
     LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
     MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, PromptButton, PromptLevel, Quad,
-    Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
+    Render, RenderGlyphParams, RenderImage, RenderSvgParams, Replay, ResizeEdge,
     SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
     SharedString, Size, StrikethroughStyle, Style, SubscriberSet, Subscription, SystemWindowTab,
     SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextStyle, TextStyleRefinement,
@@ -849,6 +849,7 @@ pub struct Window {
     canvases: Vec<DynamicCanvas>,
     repainted: bool,
     mask_tiles: Vec<Option<(u64, crate::AtlasTile)>>,
+    last_terminal_ink: Option<(u32, Hsla)>,
     glyph_tiles: Vec<Option<(RenderGlyphParams, Point<ScaledPixels>, crate::AtlasTile)>>,
     text_system: Arc<WindowTextSystem>,
     rem_size: Pixels,
@@ -1245,6 +1246,7 @@ impl Window {
             canvases: Vec::new(),
             repainted: false,
             mask_tiles: vec![None; 1024],
+            last_terminal_ink: None,
             glyph_tiles: vec![None; 1024],
             text_system,
             rem_size: px(16.),
@@ -3277,6 +3279,19 @@ impl Window {
         });
     }
 
+    /// Consecutive terminal glyphs often share ink even across font changes.
+    /// Cache only the RGB conversion. Opacity belongs to the current element.
+    pub fn terminal_ink(&mut self, foreground: u32) -> Hsla {
+        if let Some((key, color)) = self.last_terminal_ink
+            && key == foreground
+        {
+            return color;
+        }
+        let color = Hsla::from(crate::rgb(foreground));
+        self.last_terminal_ink = Some((foreground, color));
+        color
+    }
+
     /// Paint an application-rasterized A8 glyph at integer device coordinates.
     /// The caller supplies a stable atlas key identifying the complete mask,
     /// independent of its placement or tint.
@@ -3318,13 +3333,14 @@ impl Window {
             size: extent.map(ScaledPixels::from),
         };
         let slot = self.next_frame.scene.ramps.slot(foreground, background);
+        let color = self.terminal_ink(foreground).opacity(self.element_opacity());
         self.next_frame.scene.insert_glyph(MonochromeSprite {
             order: 0,
             text_background: slot,
             bounds,
             content_mask: self.content_mask().scale(scale),
             // Keep the ink for replays whose palette differs from ours.
-            color: Hsla::from(crate::rgb(foreground)).opacity(self.element_opacity()),
+            color,
             tile,
             transformation: TransformationMatrix::unit(),
         });
@@ -3470,10 +3486,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let bounds = bounds.scale(scale_factor);
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
+        let params = data.params(frame_index);
 
         let tile = self
             .sprite_atlas
@@ -3537,12 +3550,7 @@ impl Window {
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {
-            let params = RenderImageParams {
-                image_id: data.id,
-                frame_index,
-            };
-
-            self.sprite_atlas.remove(&params.clone().into());
+            self.sprite_atlas.remove(&data.params(frame_index).into());
         }
 
         Ok(())

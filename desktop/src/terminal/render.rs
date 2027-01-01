@@ -1,7 +1,10 @@
 //! Reconcile physical size and remote viewport before painting each frame.
 use super::geometry::{cursor_stroke, preview_scale};
 use super::*;
-use pico_raster::{background::MarginColors, grid::decorations};
+use pico_raster::{
+    background::MarginColors,
+    grid::{RowDamage, decorations},
+};
 use std::sync::Weak;
 
 // Cache only fully shaped, single-glyph cells. A terminal uses fixed cell
@@ -14,13 +17,18 @@ struct Glyph {
     advance: Pixels,
 }
 #[derive(Default)]
+struct CachedRow {
+    runs: Vec<Option<gpui::CachedGlyphs>>,
+}
+
+#[derive(Default)]
 pub(super) struct GlyphCache {
     metrics: (f32, f32, f32, f32, f32),
     layout: Option<(Bounds<Pixels>, f32, usize)>,
-    rows: Vec<Option<gpui::CachedGlyphs>>,
+    rows: Vec<CachedRow>,
     fallback: Option<SharedString>,
     primary: pico_raster::Rasterizer,
-    other: HashMap<(u8, char), Glyph>,
+    other: rustc_hash::FxHashMap<(u8, char), Glyph>,
 }
 impl GlyphCache {
     fn prepare(&mut self, fs: f32, cw: f32, ch: f32, scale: f32, fit: f32, fallback: Option<&str>) {
@@ -49,9 +57,14 @@ impl GlyphCache {
         let inset =
             |cell, advance: Pixels| px(super::geometry::wide_inset(cell, advance.into(), scale));
         let single = text.chars().next().filter(|c| c.len_utf8() == text.len());
-        // Resolve bundled glyphs before asking the system to shape fonts
-        // outside the family. Never split a combining or emoji cluster.
-        if let Some(c) = single {
+        // Only a miss in the bundled face can populate 'other'. A cached
+        // system glyph already establishes coverage for these font metrics.
+        let cached = single
+            .filter(|c| !c.is_ascii())
+            .and_then(|c| self.other.get(&(style, c)).copied());
+        if let Some(c) = single
+            && cached.is_none()
+        {
             match self
                 .primary
                 .cell_glyph(pico_raster::bundled, c, style as usize, || {
@@ -93,8 +106,7 @@ impl GlyphCache {
                 }
             }
         }
-        let color: Hsla = rgb(fg).into();
-        let cached = single.and_then(|c| self.other.get(&(style, c)).copied());
+        let color = w.terminal_ink(fg);
         let glyph = if let Some(glyph) = cached {
             glyph
         } else {
@@ -140,7 +152,7 @@ impl GlyphCache {
                 advance: line.width,
                 baseline: (px(ch) + line.ascent - line.descent) * 0.5,
             };
-            if let Some(c) = single {
+            if let Some(c) = single.filter(|c| !c.is_ascii()) {
                 if self.other.len() >= 2048 {
                     self.other.clear();
                 }
@@ -259,7 +271,6 @@ impl Pane {
         self.link_hover = None;
         self.repaint.begin_paint();
         let zoom = w.scale_factor().max(1.);
-        let snap = |n: f32| (n * zoom).round() / zoom;
         let (fs, cw, ch) = super::geometry::cell_metrics(self.pt, zoom);
         let cols = super::geometry::whole_cells(f32::from(area.size.width), cw, zoom, 2);
         let rows = super::geometry::whole_cells(f32::from(area.size.height), ch, zoom, 1);
@@ -481,17 +492,18 @@ impl Pane {
                 self.glyphs.rows.clear();
                 self.glyphs.layout = Some(layout);
             }
-            let (dirty, from_below) = if copying {
-                ([u64::MAX; 16], [0; 16])
-            } else {
-                self.vt.take_dirty_rows()
-            };
-            self.glyphs.rows.resize_with(frame.rows as usize, || None);
+            self.glyphs
+                .rows
+                .resize_with(frame.rows as usize, CachedRow::default);
             // The foreground grid shares one draw order. Keep the cursor
             // underneath it and positive-z Kitty graphics above it.
             w.paint_layer(area, |w| {
                 for (y, cells) in frame.cells.chunks(cols).enumerate() {
-                    let mut cached = self.glyphs.rows[y].take();
+                    let (damage, shifted) = if copying {
+                        (RowDamage::ALL, false)
+                    } else {
+                        self.vt.take_damage(y)
+                    };
                     // Do not replay a selection, cursor or hovered link as plain text.
                     let link = self
                         .link_hover
@@ -503,92 +515,105 @@ impl Pane {
                         || sel
                             .as_ref()
                             .is_some_and(|s| *s.start() < (y + 1) * cols && *s.end() >= y * cols);
-                    let bit = 1 << (y % 64);
-                    let mut dy = 0;
-                    if transient {
-                        cached = None;
-                    } else if dirty[y / 64] & bit != 0 {
-                        cached = None;
-                        // Only move interior rows in a native grid. Partial
-                        // edges and scaled previews can have different clips.
-                        if fit == 1.
-                            && y > 0
-                            && y + 2 < self.glyphs.rows.len()
-                            && from_below[y / 64] & bit != 0
-                        {
-                            cached = self.glyphs.rows[y + 1].take();
-                            dy = -i32::from(self.grid.3);
-                        }
+                    // Only move interior rows in a native grid. Partial edges
+                    // and scaled previews can have different clips.
+                    let scroll =
+                        !transient && shifted && fit == 1. && y > 0 && y + 2 < frame.rows as usize;
+                    let dy = if scroll { -i32::from(self.grid.3) } else { 0 };
+                    let source = y + usize::from(scroll);
+                    let mut row = std::mem::take(&mut self.glyphs.rows[source]);
+                    // Keep the original single run for full rewrites, static
+                    // rows and scrolling. Split only on sparse edits.
+                    let whole = transient
+                        || if scroll || damage.is_empty() {
+                            row.runs.len() <= 1
+                        } else {
+                            damage.dense(cols)
+                        };
+                    let width = if whole { cols } else { RowDamage::WIDTH };
+                    let runs = cols.div_ceil(width);
+                    if row.runs.len() != runs || transient {
+                        row.runs.clear();
+                        row.runs.resize_with(runs, || None);
                     }
-                    w.paint_cached_glyphs(&mut cached, dy, |w| {
-                        let colors = |x: usize| {
-                            if focused && !frame.extras.is_empty() {
-                                let i = (y * cols + x) as u32;
-                                if let Ok(k) = frame.extras.binary_search_by_key(&i, |c| c.cell) {
-                                    let c = frame.extras[k];
-                                    if c.kind & 3 == 0 {
-                                        return (c.ink, c.fill);
+                    for (block, cached) in row.runs.iter_mut().enumerate() {
+                        let offset = block * width;
+                        let range = offset..(offset + width).min(cols);
+                        if !scroll && (damage.contains(block) || (whole && !damage.is_empty())) {
+                            *cached = None;
+                        }
+                        w.paint_cached_glyphs(cached, dy, |w| {
+                            let colors = |x: usize| {
+                                if focused && !frame.extras.is_empty() {
+                                    let i = (y * cols + x) as u32;
+                                    if let Ok(k) = frame.extras.binary_search_by_key(&i, |c| c.cell)
+                                    {
+                                        let c = frame.extras[k];
+                                        if c.kind & 3 == 0 {
+                                            return (c.ink, c.fill);
+                                        }
                                     }
                                 }
-                            }
-                            if cursor.is_some_and(|span| span.inverts(x, y)) {
-                                (0x191919, 0xecdbb2)
-                            } else if sel.as_ref().is_some_and(|s| s.contains(&(y * cols + x))) {
-                                (0xc1c1c1, 0x413e3d)
-                            } else {
-                                (cells[x].fg, cells[x].bg)
-                            }
-                        };
-                        let mut decorated = false;
-                        for (x, c) in cells.iter().enumerate() {
-                            if c.flags & 16 != 0 || c.text.is_empty() {
-                                continue;
-                            }
-                            decorated |= c.flags & 12 != 0;
-                            if c.text == " " {
-                                continue;
-                            }
-                            let style = c.flags & 3;
-                            let mut origin = pos(x, y);
-                            if c.text.is_ascii() {
-                                origin.x = px(snap(origin.x.into()));
-                            }
-                            self.glyphs.paint(
-                                &c.text,
-                                style,
-                                &fonts[style as usize],
-                                origin,
-                                (c.glyph_width() == 2).then_some(cw),
-                                colors(x),
-                                w,
-                                cx,
-                            );
-                        }
-                        if decorated || link.is_some() {
-                            for (x, c) in cells.iter().enumerate() {
+                                if cursor.is_some_and(|span| span.inverts(x, y)) {
+                                    (0x191919, 0xecdbb2)
+                                } else if sel.as_ref().is_some_and(|s| s.contains(&(y * cols + x)))
+                                {
+                                    (0xc1c1c1, 0x413e3d)
+                                } else {
+                                    (cells[x].fg, cells[x].bg)
+                                }
+                            };
+                            let mut decorated = false;
+                            for (i, c) in cells[range.clone()].iter().enumerate() {
                                 if c.flags & 16 != 0 || c.text.is_empty() {
                                     continue;
                                 }
-                                let flags = c.flags
-                                    | if link.is_some_and(|s| s.contains(&(y * cols + x))) {
-                                        4
-                                    } else {
-                                        0
-                                    };
-                                for offset in decorations(flags, ch, 1.) {
-                                    for col in x..(x + c.glyph_width()).min(cols) {
-                                        let mut r = rect(col, y, 1);
-                                        r.origin.y += px(offset);
-                                        r.size.height = px(1.);
-                                        w.paint_quad(fill(r, rgb(colors(col).0)));
+                                decorated |= c.flags & 12 != 0;
+                                if c.text == " " {
+                                    continue;
+                                }
+                                let style = c.flags & 3;
+                                // The mask painter snaps both axes in physical pixels.
+                                let x = offset + i;
+                                self.glyphs.paint(
+                                    &c.text,
+                                    style,
+                                    &fonts[style as usize],
+                                    pos(x, y),
+                                    (c.glyph_width() == 2).then_some(cw),
+                                    colors(x),
+                                    w,
+                                    cx,
+                                );
+                            }
+                            if decorated || link.is_some() {
+                                for x in range.clone() {
+                                    let c = &cells[x];
+                                    if c.flags & 16 != 0 || c.text.is_empty() {
+                                        continue;
+                                    }
+                                    let flags = c.flags
+                                        | if link.is_some_and(|s| s.contains(&(y * cols + x))) {
+                                            4
+                                        } else {
+                                            0
+                                        };
+                                    for offset in decorations(flags, ch, 1.) {
+                                        for col in x..(x + c.glyph_width()).min(cols) {
+                                            let mut r = rect(col, y, 1);
+                                            r.origin.y += px(offset);
+                                            r.size.height = px(1.);
+                                            w.paint_quad(fill(r, rgb(colors(col).0)));
+                                        }
                                     }
                                 }
                             }
-                        }
-                    });
-                    if !transient {
-                        self.glyphs.rows[y] = cached;
+                        });
                     }
+                    if transient {
+                        row.runs.clear();
+                    }
+                    self.glyphs.rows[y] = row;
                 }
             });
             images(w, 0, i32::MAX);

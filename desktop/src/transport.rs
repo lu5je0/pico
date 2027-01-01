@@ -91,7 +91,6 @@ pub enum Event {
     Control(control::Request),
     ProgramStarted,
     SshReady(PathBuf),
-    Browser(BrowserFrame),
     Transfer(Transfer),
     Viewport {
         cols: u16,
@@ -130,11 +129,9 @@ pub enum Transfer {
     },
 }
 
-mod browser;
 pub(crate) mod control;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod transfer;
-pub use browser::BrowserFrame;
 
 pub fn session_id() -> String {
     let mut bytes = [0; 16];

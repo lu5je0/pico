@@ -36,7 +36,6 @@ pub(super) fn local_env(cmd: &mut Command) -> Result<()> {
         "KITTY_PID",
         "KITTY_WINDOW_ID",
         "KITTY_PUBLIC_KEY",
-        "TERMINAL_BROWSER_TERMINAL_SOCKET",
     ] {
         cmd.env_remove(key);
     }

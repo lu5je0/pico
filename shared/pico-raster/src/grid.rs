@@ -10,7 +10,56 @@ pub struct Cell {
     pub flags: u8,
 }
 
+/// Track exact changes to the resolved grid across snapshots. A bit
+/// covers 32 adjacent columns, up to the terminal limit of 1024 columns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowDamage(u32);
+
+impl RowDamage {
+    pub const WIDTH: usize = 32;
+    pub const ALL: Self = Self(u32::MAX);
+
+    #[inline]
+    pub fn mark(&mut self, column: usize) {
+        self.0 |= 1 << (column / Self::WIDTH);
+    }
+
+    pub fn contains(self, block: usize) -> bool {
+        self.0 & (1 << block) != 0
+    }
+
+    /// A single draw is cheaper when most of the row needs new glyphs.
+    pub fn dense(self, columns: usize) -> bool {
+        self.0.count_ones() as usize * Self::WIDTH * 2 >= columns
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 impl Cell {
+    /// Zero denotes an empty cell in the VT. A cluster starting with the
+    /// same character must still be replaced when its combining marks go away.
+    #[inline]
+    pub fn matches_codepoint(&self, cp: u32) -> bool {
+        match cp {
+            0 => self.text.is_empty(),
+            1..=127 => self.text.as_bytes() == [cp as u8],
+            _ => self
+                .text
+                .chars()
+                .next()
+                .is_some_and(|ch| ch as u32 == cp && ch.len_utf8() == self.text.len()),
+        }
+    }
+
+    /// Background runs are painted separately. A blank cell can still
+    /// contribute a line decoration, including a space under a link.
+    pub fn has_ink(&self) -> bool {
+        self.flags & 16 == 0 && !self.text.is_empty() && (self.text != " " || self.flags & 12 != 0)
+    }
+
     /// A spacer can also be the last cell before a soft wrap. Only the
     /// explicit wide lead flag proves a glyph occupies two columns.
     pub fn glyph_width(&self) -> usize {
@@ -158,6 +207,36 @@ pub fn origin(start: f32, available: f32, used: f32, scale: f32, [first, last]: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scalar_must_match_the_entire_cell() {
+        let mut cell = Cell::default();
+        assert!(cell.matches_codepoint(0));
+        for ch in ['x', 'é', '中', '𠀀'] {
+            cell.text = ch.to_string();
+            assert!(cell.matches_codepoint(ch as u32));
+            assert!(!cell.matches_codepoint(0));
+            cell.text.push('\u{301}');
+            assert!(!cell.matches_codepoint(ch as u32));
+        }
+    }
+
+    #[test]
+    fn glyph_damage_covers_block_boundaries_and_the_last_column() {
+        let mut damage = RowDamage::default();
+        assert!(damage.is_empty());
+        damage.mark(31);
+        assert!(damage.contains(0));
+        assert!(!damage.contains(1));
+        assert!(!damage.dense(100));
+        damage.mark(32);
+        assert!(damage.contains(1));
+        assert!(damage.dense(100));
+        damage.mark(1023);
+        assert!(damage.contains(31));
+        assert!(!damage.dense(1024));
+        assert!(RowDamage::ALL.dense(1024));
+    }
 
     #[test]
     fn cursor_and_decorations_respect_glyph_and_grid_bounds() {

@@ -457,6 +457,30 @@ fn read_ready(master: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(used)
 }
 
+// A persistent socket reports EOF itself. Only a direct child or mux
+// needs periodic status checks. Transfer deadlines also apply when idle.
+fn poll_timeout(
+    persistent: bool,
+    mux: bool,
+    paused: bool,
+    partial: bool,
+    transfer: Option<Duration>,
+) -> i32 {
+    let limit = if paused {
+        Some(8) // Non-UI consumers may not signal output_drained.
+    } else if partial {
+        Some(20)
+    } else if mux {
+        Some(30)
+    } else if persistent {
+        None
+    } else {
+        Some(250)
+    };
+    let deadline = transfer.map(|t| t.as_nanos().div_ceil(1_000_000) as i32);
+    limit.into_iter().chain(deadline).min().unwrap_or(-1)
+}
+
 impl Worker {
     pub(super) fn ending(&self) -> bool {
         self.state.end_session.load(Ordering::Acquire)
@@ -521,7 +545,7 @@ impl Worker {
                             }
                             link.socket.set_nonblocking(true)?;
                             let mut stream = File::from(std::os::fd::OwnedFd::from(link.socket));
-                            self.pump(&mut stream, None, None, Scope::Viewport, link.tty.as_ref())?;
+                            self.pump(&mut stream, None, None, Scope::Viewport)?;
                             Ok(ExitReason::LocalEnded)
                         })();
                         if self.ending()
@@ -631,7 +655,7 @@ impl Worker {
         socket: Option<&Path>,
         scope: Scope,
     ) -> Result<Option<ExitStatus>> {
-        self.pump(&mut tty.master, Some(&mut tty.process), socket, scope, None)
+        self.pump(&mut tty.master, Some(&mut tty.process), socket, scope)
     }
 
     // A local persistent session replaces the PTY descriptor with a stream.
@@ -642,12 +666,10 @@ impl Worker {
         mut process: Option<&mut Process>,
         socket: Option<&Path>,
         scope: Scope,
-        browser_pty: Option<&File>,
     ) -> Result<Option<ExitStatus>> {
         let persistent_local = process.is_none();
         let mut frames = VecDeque::new();
         let mut decoder = super::viewport::Decoder::default();
-        let mut browser = super::browser::Browser::default();
         let mut filter = Filter::new(scope);
         let mut deferred = VecDeque::new();
         let mut pending = VecDeque::<u8>::new();
@@ -705,16 +727,13 @@ impl Worker {
                     revents: 0,
                 },
             ];
-            let browser_pending = browser.pending();
-            let timeout = if paused {
-                8 // Safety net for non-UI consumers which don't signal output_drained.
-            } else if browser_pending || decoder.lone_escape() {
-                20
-            } else if socket.is_some() {
-                30
-            } else {
-                250
-            };
+            let timeout = poll_timeout(
+                persistent_local,
+                socket.is_some(),
+                paused,
+                decoder.lone_escape(),
+                filter.remaining(),
+            );
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
             if ready < 0 {
                 let e = io::Error::last_os_error();
@@ -732,12 +751,6 @@ impl Worker {
                 && let Some(endpoint) = &mut self.control
             {
                 endpoint.ready(&self.events);
-            }
-            if ready == 0 && browser_pending {
-                browser.flush(|event| {
-                    filter.event(event, &mut pending);
-                    Ok(())
-                })?;
             }
             if ready == 0 && decoder.lone_escape() {
                 decoder.flush(|event| {
@@ -798,21 +811,8 @@ impl Worker {
                 match read_ready(io_fd, &mut buf) {
                     Ok(0) => {}
                     Ok(n) => {
-                        if scope == Scope::Local {
-                            browser.feed(io_fd, &buf[..n], |event| {
-                                filter.event(event, &mut pending);
-                                Ok(())
-                            })?;
-                            continue;
-                        }
                         if scope == Scope::Viewport {
                             decoder.feed(&buf[..n], |event| {
-                                if let (Some(master), Event::Data(bytes)) = (browser_pty, &event) {
-                                    return browser.feed(master, bytes, |frame| {
-                                        filter.event(frame, &mut pending);
-                                        Ok(())
-                                    });
-                                }
                                 filter.event(event, &mut pending);
                                 Ok(())
                             })?;
@@ -846,10 +846,6 @@ impl Worker {
                     || persistent_local && fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0
                 {
                     decoder.flush(|event| {
-                        filter.event(event, &mut pending);
-                        Ok(())
-                    })?;
-                    browser.flush(|event| {
                         filter.event(event, &mut pending);
                         Ok(())
                     })?;

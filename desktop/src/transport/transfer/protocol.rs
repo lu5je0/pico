@@ -83,8 +83,19 @@ impl Session {
         let problem = self.drive(w, |p, host| p.close_download(host)).err();
         self.finish(problem, false, w);
     }
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(if self.picking() { 300 } else { 60 })
+    }
     pub fn expired(&self) -> bool {
-        self.last.elapsed() >= Duration::from_secs(if self.picking() { 300 } else { 60 })
+        self.last.elapsed() >= self.timeout()
+    }
+    pub fn remaining(&self) -> Duration {
+        let timeout = if self.protocol.awaiting_close() {
+            Duration::from_secs(2)
+        } else {
+            self.timeout()
+        };
+        timeout.saturating_sub(self.last.elapsed())
     }
     fn drive<T>(
         &mut self,

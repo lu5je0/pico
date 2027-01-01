@@ -1,6 +1,6 @@
 //! Owned libghostty-vt terminal and snapshots for one desktop tab.
 use super::clipboard::{Bridge, Callbacks, ClipboardAccess};
-use pico_raster::background::MarginColors;
+use pico_raster::{background::MarginColors, grid::RowDamage};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -11,11 +11,6 @@ use std::{
 };
 
 const PNG_SCRATCH_BUDGET: usize = 24 * 1024 * 1024;
-
-pub(crate) fn valid_image(width: u32, height: u32) -> bool {
-    // SAFETY: pure size check shared with the VT's Kitty image importer.
-    unsafe { paw_vt_valid_image(width, height) }
-}
 
 /// A Kitty image in physical viewport pixels. Clip to the terminal viewport.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +86,8 @@ impl Frame {
 struct RenderCell {
     fg: u32,
     bg: u32,
+    // Zero means text starts with a native-endian u32 codepoint.
+    // Otherwise len is the UTF-8 byte count of a complete cluster.
     len: u16,
     flags: u8,
     text: [u8; 5],
@@ -119,9 +116,11 @@ struct FrameInfo {
     pending_wrap: bool,
     dirty: [u64; 16],
     from_below: [u64; 16],
+    ink_only: [u64; 16],
     image_generation: u64,
     extras: *const ExtraCursor,
     extra_count: usize,
+    spans: *const [u16; 2],
 }
 
 #[derive(Default)]
@@ -221,10 +220,8 @@ unsafe extern "C" fn paw_decode_png(
 }
 
 unsafe extern "C" {
-    fn paw_vt_valid_image(width: u32, height: u32) -> bool;
     fn paw_vt_image_budget() -> usize;
     fn paw_vt_setup() -> bool;
-    fn paw_vt_browser_frame(v: *mut c_void, fd: i32, width: u32, height: u32) -> bool;
     fn paw_vt_new(cols: u16, rows: u16) -> *mut c_void;
     fn paw_vt_free(v: *mut c_void);
     fn paw_vt_write(
@@ -247,6 +244,7 @@ unsafe extern "C" {
     fn paw_vt_title(v: *const c_void, len: *mut usize) -> *const u8;
     fn paw_vt_frame(v: *mut c_void, info: *mut FrameInfo) -> *const RenderCell;
     fn paw_vt_sync_epoch(v: *const c_void) -> u64;
+    fn paw_vt_receiving_image(v: *const c_void) -> bool;
     fn paw_vt_images(v: *mut c_void) -> bool;
     fn paw_vt_copy_bgra(
         v: *mut c_void,
@@ -262,7 +260,7 @@ unsafe extern "C" {
 pub struct Terminal {
     native: NonNull<c_void>,
     pub(super) programs: super::program::Programs,
-    pending_paint: [u64; 16],
+    pending_paint: Vec<RowDamage>,
     from_below: [u64; 16],
     cells: Arc<[Cell]>,
     cell_cols: u16,
@@ -293,12 +291,6 @@ fn dimensions(cols: u16, rows: u16) -> (u16, u16) {
 }
 
 impl Terminal {
-    pub fn browser_frame(&mut self, image: &crate::transport::BrowserFrame) -> bool {
-        let (fd, width, height) = image.parts();
-        // The verified file stays pinned for the duration of the synchronous import.
-        unsafe { paw_vt_browser_frame(self.native.as_ptr(), fd, width, height) }
-    }
-
     pub fn new(cols: u16, rows: u16) -> Self {
         static SETUP: Once = Once::new();
         // SAFETY: Install the process-global, stateless PNG callback once,
@@ -310,7 +302,7 @@ impl Terminal {
         Self {
             programs: Default::default(),
             native: NonNull::new(ptr).expect("unable to allocate libghostty terminal"),
-            pending_paint: [u64::MAX; 16],
+            pending_paint: Vec::new(),
             from_below: [0; 16],
             cells: Arc::default(),
             cell_cols: 0,
@@ -432,6 +424,15 @@ impl Terminal {
         unsafe { paw_vt_sync_epoch(self.native.as_ptr()) }
     }
 
+    // A partial upload may share a read with visible text or the end of
+    // another image. Reuse the existing row and placement caches to check
+    // for those changes without parsing the wire a second time.
+    pub(super) fn unchanged_upload(&mut self, previous: &Frame) -> bool {
+        // SAFETY: Read-only query on a live terminal.
+        let receiving = unsafe { paw_vt_receiving_image(self.native.as_ptr()) };
+        receiving && self.frame() == *previous
+    }
+
     pub fn clear_pwd(&mut self) {
         // SAFETY: This VT is exclusively borrowed.
         unsafe { paw_vt_clear_pwd(self.native.as_ptr()) }
@@ -488,18 +489,13 @@ impl Terminal {
             }
             pixels.set_len(size);
         }
-        // Browsers may retransmit the same tiles under a new generation.
-        // Compare the exact BGRA crop before invalidating a resident texture.
-        if let Some(mut image) = previous
-            && image.texture.as_bytes(0)? == pixels
-        {
-            image.generation = im.generation;
-            return Some(image);
-        }
         let buffer = image::RgbaImage::from_raw(im.sw, im.sh, pixels)?;
         Some(CachedTexture {
             generation: im.generation,
-            texture: Arc::new(gpui::RenderImage::new([image::Frame::new(buffer)])),
+            texture: gpui::RenderImage::updated_frame(
+                previous.as_ref().map(|old| &old.texture),
+                image::Frame::new(buffer),
+            ),
             opaque,
         })
     }
@@ -570,6 +566,7 @@ impl Terminal {
             self.cell_cols = info.cols;
             self.cells = vec![Cell::default(); raw.len()].into();
             self.background_rows.fill(0);
+            self.pending_paint = vec![RowDamage::ALL; info.rows as usize];
         } else if info.dirty.iter().all(|bits| *bits == 0) {
             return;
         }
@@ -577,43 +574,70 @@ impl Terminal {
         // one. Preserve its contents if another caller retained a snapshot.
         let cells = Arc::make_mut(&mut self.cells);
         let cols = usize::from(info.cols);
+        // SAFETY: the native snapshot owns one span per row. Only dirty
+        // rows have a span for this frame, in absolute cell coordinates.
+        let spans = unsafe { slice::from_raw_parts(info.spans, usize::from(info.rows)) };
+        let mut displaced = None;
         for (y, row) in raw.chunks_exact(cols).enumerate() {
             if info.dirty[y / 64] & (1 << (y % 64)) == 0 {
+                continue;
+            }
+            // A full row swap replaces the next row's strings. Its span
+            // was computed against the original strings, so update it all.
+            let [first, end] = if displaced == Some(y) {
+                [0, cols]
+            } else {
+                spans[y].map(usize::from)
+            };
+            if first == end {
                 continue;
             }
             let start = y * cols;
             // Track non-default backgrounds while the cell data is hot.
             // Cursor-only frames should never scan the full text buffer.
             let row_bit = 1 << (y % 64);
+            let had_background = self.background_rows[y / 64] & row_bit != 0;
             self.background_rows[y / 64] &= !row_bit;
-            // Move the strings with their row. Only displace a destination
-            // that is going to be rewritten later in this same snapshot.
+            // A change to blank backgrounds can reuse the glyphs, but the
+            // cells must still be updated from this frame's resolved colors.
             let below = y + 1;
             let bit = 1 << (below % 64);
-            if info.from_below[y / 64] & (1 << (y % 64)) != 0
+            let identical = info.from_below[y / 64] & row_bit != 0;
+            if (identical || info.ink_only[y / 64] & row_bit != 0)
                 && below < usize::from(info.rows)
                 && info.dirty[below / 64] & bit != 0
             {
-                let (above, rest) = cells.split_at_mut(start + cols);
-                above[start..].swap_with_slice(&mut rest[..cols]);
-                background_changed = true;
-                if self.background_rows[below / 64] & bit != 0 {
-                    self.background_rows[y / 64] |= row_bit;
-                }
                 // A snapshot read between paints can make the glyph cache
                 // older than the strings just moved.
-                if self.pending_paint[below / 64] & bit == 0 {
+                if self.pending_paint[below].is_empty() {
                     self.from_below[y / 64] |= 1 << (y % 64);
                 }
-                continue;
+                // The next row's paint is consumed by the move.
+                self.pending_paint[y] = RowDamage::ALL;
+                self.pending_paint[below] = RowDamage::ALL;
+                if identical && end - first == cols {
+                    let (above, rest) = cells.split_at_mut(start + cols);
+                    above[start..].swap_with_slice(&mut rest[..cols]);
+                    displaced = Some(below);
+                    background_changed = true;
+                    if self.background_rows[below / 64] & bit != 0 {
+                        self.background_rows[y / 64] |= row_bit;
+                    }
+                    continue;
+                }
             }
             let mut background = false;
-            for (dst, src) in cells[start..start + cols].iter_mut().zip(row) {
+            let mut damage = self.pending_paint[y];
+            for (i, (dst, src)) in cells[start + first..start + end]
+                .iter_mut()
+                .zip(&row[first..end])
+                .enumerate()
+            {
+                let x = first + i;
                 background |= src.bg != super::PAPER;
                 background_changed |= dst.bg != src.bg;
-                dst.fg = src.fg;
-                dst.bg = src.bg;
-                dst.flags = src.flags;
+                let [a, b, c, d, _] = src.text;
+                let cp = u32::from_ne_bytes([a, b, c, d]);
                 let len = usize::from(src.len);
                 let bytes = if len <= src.text.len() {
                     &src.text[..len]
@@ -622,20 +646,46 @@ impl Terminal {
                     // bytes and stays live until the next bridge call.
                     unsafe { slice::from_raw_parts(src.extra, len) }
                 };
-                if dst.text.as_bytes() != bytes {
+                let text_changed = if len == 0 {
+                    !dst.matches_codepoint(cp)
+                } else {
+                    dst.text.as_bytes() != bytes
+                };
+                if !text_changed && dst.fg == src.fg && dst.bg == src.bg && dst.flags == src.flags {
+                    continue;
+                }
+                // A decorated wide lead also paints the second column
+                // in that column's ink, even across a run boundary.
+                if x > 0 && (src.flags | dst.flags) & 16 != 0 && dst.fg != src.fg {
+                    damage.mark(x - 1);
+                }
+                let had_ink = dst.has_ink();
+                dst.fg = src.fg;
+                dst.bg = src.bg;
+                dst.flags = src.flags;
+                if text_changed {
                     if dst.text.capacity() > 64 && dst.text.capacity() > len * 4 {
                         // Do not pin unusually large graphemes after erasure.
                         dst.text = String::new();
                     }
                     dst.text.clear();
-                    if let [byte @ 0..=127] = bytes {
-                        dst.text.push(char::from(*byte));
-                    } else if !bytes.is_empty() {
+                    if len != 0 {
                         dst.text.push_str(&String::from_utf8_lossy(bytes));
+                    } else if cp != 0 {
+                        dst.text
+                            .push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
                     }
                 }
+                if had_ink || dst.has_ink() {
+                    damage.mark(x);
+                }
             }
-            if background {
+            self.pending_paint[y] = damage;
+            if background
+                || (had_background
+                    && (first != 0 || end != cols)
+                    && row.iter().any(|cell| cell.bg != super::PAPER))
+            {
                 self.background_rows[y / 64] |= row_bit;
             }
         }
@@ -650,11 +700,11 @@ impl Terminal {
 
     // Mouse hit testing and the IME can request snapshots between paints.
     // Accumulate dirty bits until the renderer actually consumes them.
-    pub(super) fn take_dirty_rows(&mut self) -> ([u64; 16], [u64; 16]) {
-        (
-            std::mem::take(&mut self.pending_paint),
-            std::mem::take(&mut self.from_below),
-        )
+    pub(super) fn take_damage(&mut self, row: usize) -> (RowDamage, bool) {
+        let bit = 1 << (row % 64);
+        let moved = self.from_below[row / 64] & bit != 0;
+        self.from_below[row / 64] &= !bit;
+        (std::mem::take(&mut self.pending_paint[row]), moved)
     }
 
     pub fn frame(&mut self) -> Frame {
@@ -665,7 +715,8 @@ impl Terminal {
         self.from_below.fill(0);
         let count = usize::from(info.cols) * usize::from(info.rows);
         if ptr.is_null() {
-            self.pending_paint.fill(u64::MAX);
+            self.cell_cols = 0;
+            self.pending_paint = vec![RowDamage::ALL; info.rows as usize];
             return Frame {
                 cols: info.cols,
                 rows: info.rows,
@@ -682,9 +733,6 @@ impl Terminal {
         // SAFETY: update_cells finishes reading native data before any further
         // calls to the bridge. A frame contains only Rust-owned data.
         unsafe { self.update_cells(slice::from_raw_parts(ptr, count), &info) };
-        for (bits, dirty) in self.pending_paint.iter_mut().zip(info.dirty) {
-            *bits |= dirty;
-        }
         Frame {
             cols: info.cols,
             rows: info.rows,
@@ -750,6 +798,32 @@ mod tests {
             assert_eq!(got, expected, "split at {cut}");
             assert_eq!(vt.frame().cursor, Some((3, 0, 0)));
             assert_eq!(vt.frame().extras.len(), 2);
+        }
+    }
+
+    #[test]
+    fn kitty_multi_cursor_scan_preserves_sgr_text_and_color_resets() {
+        let text = b">>\x1b[31mred\x1b[0m -> [> >>";
+        let mut plain = Terminal::new(32, 4);
+        plain.write(text);
+        let expected = plain.frame();
+        let input = [text.as_slice(), b"\x1b[>29;0 q\x1b[>100 q\x1b[6n"].concat();
+        for cut in 0..=input.len() {
+            let mut vt = Terminal::new(32, 4);
+            let mut reply = vt.write(&input[..cut]);
+            reply.extend(vt.write(&input[cut..]));
+            assert_eq!(reply, b"\x1b[>100;29:2:1:15 q\x1b[1;15R", "cut {cut}");
+            assert_eq!(vt.frame().cells, expected.cells, "cut {cut}");
+        }
+        // A custom color survives clearing the extra cursors, but not a reset.
+        for reset in [b"\x1b[!p".as_slice(), b"\x1bc"] {
+            let mut vt = Terminal::new(32, 4);
+            vt.write(b"\x1b[>30;5:2 q\x1b[>0;4 q");
+            assert_eq!(vt.write(b"\x1b[>101 q"), b"\x1b[>101;30:5:2;40:0 q");
+            for byte in reset {
+                vt.write(&[*byte]);
+            }
+            assert_eq!(vt.write(b"\x1b[>101 q"), b"\x1b[>101;30:0;40:0 q");
         }
     }
 
@@ -1019,19 +1093,117 @@ mod tests {
     }
 
     #[test]
+    fn repeated_writes_only_invalidate_changed_glyph_blocks() {
+        let mut vt = Terminal::new(100, 3);
+        let line = b"\x1b[1;1Habc\x1b[1;70Hxyz";
+        vt.write(line);
+        vt.frame();
+        vt.take_damage(0);
+        vt.write(line);
+        vt.frame();
+        assert!(vt.take_damage(0).0.is_empty());
+        vt.write(b"\x1b[1;2HZ");
+        vt.frame();
+        vt.write(b"\x1b[1;70H\x1b[31mx");
+        vt.frame();
+        let (damage, moved) = vt.take_damage(0);
+        assert!(!moved);
+        assert!(damage.contains(0));
+        assert!(!damage.contains(1));
+        assert!(damage.contains(2));
+        assert!(!damage.contains(3));
+    }
+
+    #[test]
+    fn colored_blank_only_needs_glyphs_when_decorated() {
+        let mut vt = Terminal::new(100, 3);
+        vt.frame();
+        vt.take_damage(1);
+        vt.write(b"\x1b[2;40H\x1b[41m ");
+        assert_eq!(vt.frame().background_rows[0], 2);
+        assert!(vt.take_damage(1).0.is_empty());
+        vt.write(b"\x1b[2;40H\x1b[4m ");
+        vt.frame();
+        assert!(vt.take_damage(1).0.contains(1));
+    }
+
+    #[test]
+    fn decoded_scalars_and_graphemes_preserve_utf8() {
+        let mut vt = Terminal::new(32, 2);
+        let text = "é中𠀀e\u{301}";
+        vt.write(text.as_bytes());
+        let frame = vt.frame();
+        let rendered: String = frame.cells.iter().map(|cell| cell.text.as_str()).collect();
+        assert_eq!(rendered, text);
+    }
+
+    #[test]
     fn dirty_rows_accumulate_until_painted() {
         let mut vt = Terminal::new(12, 72);
         vt.frame();
-        vt.take_dirty_rows();
+        vt.pending_paint.fill(RowDamage::default());
         vt.write(b"\x1b[3;1Ha");
         vt.frame();
         vt.write(b"\x1b[66;1Hb");
         vt.frame();
-        let (dirty, _) = vt.take_dirty_rows();
-        assert_ne!(dirty[0] & 4, 0);
-        assert_ne!(dirty[1] & 2, 0);
-        assert_eq!(dirty[0] & 8, 0);
-        assert_eq!(vt.take_dirty_rows(), ([0; 16], [0; 16]));
+        assert!(vt.take_damage(2).0.contains(0));
+        assert!(vt.take_damage(65).0.contains(0));
+        assert!(vt.take_damage(3).0.is_empty());
+        assert!(vt.take_damage(2).0.is_empty());
+    }
+
+    #[test]
+    fn partial_row_keeps_background_outside_the_edit() {
+        let mut vt = Terminal::new(97, 3);
+        vt.write(b"\x1b[2;3H\x1b[41m \x1b[2;96H \x1b[m");
+        let initial = vt.frame();
+        vt.take_damage(1);
+        vt.write("\x1b[2;46H中".as_bytes());
+        let next = vt.frame();
+        assert_eq!(next.background_rows[0], 2);
+        assert_eq!(next.margins, initial.margins);
+        assert!(vt.take_damage(1).0.contains(1));
+        vt.write(b"\x1b[2;3H ");
+        assert_eq!(vt.frame().background_rows[0], 2);
+        vt.write(b"\x1b[2;96H ");
+        assert_eq!(vt.frame().background_rows[0], 0);
+        assert!(vt.take_damage(1).0.is_empty());
+    }
+
+    #[test]
+    fn partial_row_detects_replaced_and_shortened_clusters() {
+        let mut vt = Terminal::new(97, 3);
+        vt.frame();
+        vt.take_damage(0);
+        for text in [
+            "e\u{301}\u{308}\u{302}",
+            "e\u{301}\u{308}\u{303}",
+            "e\u{301}",
+            "e",
+            "界",
+            "𠀀",
+        ] {
+            vt.write(format!("\x1b[1;65H{text}").as_bytes());
+            assert_eq!(vt.frame().cells[64].text, text);
+            assert!(vt.take_damage(0).0.contains(2));
+        }
+    }
+
+    #[test]
+    fn full_row_move_before_a_partial_edit_across_dirty_words() {
+        let mut vt = Terminal::new(96, 66);
+        let a = "a".repeat(96);
+        let b = "b".repeat(96);
+        vt.write(format!("\x1b[64;1H{a}\x1b[65;1H{b}\x1b[66;1H{b}\x1b[66;41Hx").as_bytes());
+        let old = vt.frame();
+        vt.pending_paint.fill(RowDamage::default());
+        vt.write(format!("\x1b[64;1H{b}\x1b[65;41Hx\x1b[66;41Hy").as_bytes());
+        let new = vt.frame();
+        assert_eq!(new.cells[63 * 96..65 * 96], old.cells[64 * 96..]);
+        assert!(vt.take_damage(63).1);
+        assert!(vt.take_damage(64).1);
+        assert_eq!(new.cells[65 * 96 + 40].text, "y");
+        assert_eq!(new.cells[65 * 96 + 95].text, "b");
     }
 
     #[test]
@@ -1039,17 +1211,63 @@ mod tests {
         let mut vt = Terminal::new(10, 5);
         vt.write(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
         vt.frame();
-        vt.take_dirty_rows();
+        vt.pending_paint.fill(RowDamage::default());
         vt.write(b"\r\nsix\x1b[2;1H\x1b[31mthree");
         vt.frame();
-        let (_, shifted) = vt.take_dirty_rows();
-        assert_ne!(shifted[0] & 4, 0);
-        assert_eq!(shifted[0] & 2, 0, "same text but different colors");
+        assert!(vt.take_damage(2).1);
+        assert!(!vt.take_damage(1).1, "same text but different colors");
+        vt.pending_paint.fill(RowDamage::default());
         vt.write(b"\x1b[5;1H\r\nseven");
         vt.frame();
         vt.write(b"\r\neight");
         vt.frame();
-        assert_eq!(vt.take_dirty_rows().1, [0; 16], "intermediate snapshot");
+        assert_eq!(vt.from_below, [0; 16], "intermediate snapshot");
+    }
+
+    #[test]
+    fn scrolling_reuses_ink_but_updates_blank_backgrounds() {
+        let mut vt = Terminal::new(64, 6);
+        vt.write(b"top\r\nold\r\ntext\x1b[64G\x1b[41m \x1b[m\r\nline\r\nlast\r\nend");
+        let old = vt.frame();
+        vt.pending_paint.fill(RowDamage::default());
+        vt.write(b"\r\nnew\x1b[2;64H\x1b[42m \x1b[m\x1b[3;40H\x1b[4m \x1b[m");
+        let new = vt.frame();
+        assert!(vt.take_damage(1).1, "only the blank background changed");
+        assert!(!vt.take_damage(2).1, "an underlined space adds ink");
+        assert_eq!(new.cells[64].text, "t");
+        assert_ne!(new.cells[127].bg, old.cells[191].bg);
+        assert_eq!(new.background_rows[0], 1 << 1);
+    }
+
+    #[test]
+    fn scrolling_matches_full_decode_after_edits_and_palette_changes() {
+        let mut vt = Terminal::new(48, 8);
+        let mut history = String::new();
+        for step in [
+            "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n\x1b[31mred\x1b[m\r\n7",
+            "\r\n中英",
+            "\r\n9\x1b]4;1;rgb:12/34/56\x07",
+            "\x1b[4;2H!\x1b[8;1H",
+            "\r\ne\u{301}\u{308}\u{302}",
+            "\r\n11\x1b[7;1He\u{301}\u{308}\u{303}\x1b[8;1H",
+            "\r\n\x1b[31ma\x1b[32mb\x1b[33mc\x1b[34md\x1b[35me\x1b[36mf\x1b[37mg\x1b[31mh\x1b[32mi\x1b[m",
+            "\r\n13\x1b[7;9H\x1b[34mi\x1b[m\x1b[8;1H",
+            "\r\n14\x1b[43m\x1b[K\x1b[m",
+            "\r\n15\r\n16",
+        ] {
+            history.push_str(step);
+            vt.write(step.as_bytes());
+            let mut reference = Terminal::new(48, 8);
+            reference.write(history.as_bytes());
+            assert_eq!(vt.frame(), reference.frame(), "after {step:?}");
+            vt.pending_paint.fill(RowDamage::default());
+        }
+        // Same cell count, different row stride.
+        assert!(vt.resize(32, 12, 8, 16));
+        vt.frame();
+        vt.write(b"\x1b[12;1H\r\nresized");
+        let frame = vt.frame();
+        assert_eq!(frame.cells[11 * 32].text, "r");
     }
 
     #[test]
@@ -1083,7 +1301,7 @@ mod tests {
             "top\r\n\x1b[34;41m中ab\x1b[0m\r\ne\u{301}\r\ne\u{301}\u{308}\u{302}\r\nend".as_bytes(),
         );
         let old = vt.frame();
-        vt.take_dirty_rows();
+        vt.pending_paint.fill(RowDamage::default());
         vt.write(b"\r\nnext");
         let new = vt.frame();
         assert_eq!(new.cells[..64], old.cells[16..]);
@@ -1194,34 +1412,152 @@ mod tests {
         assert_eq!(vt.write(b"\x1b[6n"), b"\x1b[2;3R");
     }
 
-    #[test]
-    fn pinned_browser_import_replaces_pixels_and_keeps_file_access_scoped() {
+    fn kitty_path(options: &str, path: &std::path::Path) -> Vec<u8> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        use std::{io::Write, os::fd::AsRawFd};
-        let mut vt = Terminal::new(20, 5);
-        vt.resize(20, 5, 10, 18);
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(&[4, 8, 15, 255]).unwrap();
-        std::io::Seek::rewind(file.as_file_mut()).unwrap();
-        let encoded = STANDARD.encode(file.path().as_os_str().as_encoded_bytes());
-        // SAFETY: a private regular file lives throughout each import.
-        let import = |vt: &mut Terminal, w| unsafe {
-            paw_vt_browser_frame(vt.native.as_ptr(), file.as_raw_fd(), w, 1)
-        };
-        assert!(!import(&mut vt, 2));
-        assert!(import(&mut vt, 1));
-        let frame = vt.frame();
-        assert_eq!(
-            frame.images[0].texture.as_bytes(0).unwrap(),
-            [15, 8, 4, 255]
-        );
-        vt.write(format!("\x1b_Ga=T,f=32,s=1,v=1,t=f,i=2;{encoded}\x1b\\").as_bytes());
-        assert!(vt.frame().images.iter().all(|im| im.id == 1));
+        let encoded = STANDARD.encode(path.as_os_str().as_encoded_bytes());
+        format!("\x1b_G{options};{encoded}\x1b\\").into_bytes()
     }
 
     #[test]
-    fn consecutive_retina_browser_frames_keep_the_replacement_visible() {
-        use std::os::{fd::AsRawFd, unix::fs::FileExt};
+    fn kitty_file_query_and_fragmented_placement() {
+        use std::io::Write;
+        let mut vt = Terminal::new(20, 5);
+        vt.write(b"\x1b[?1049h");
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&[4, 8, 15, 255, 2, 3, 5, 255]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let alias = dir.path().join("any name");
+        std::os::unix::fs::symlink(file.path(), &alias).unwrap();
+        let query = kitty_path("a=q,t=f,f=32,s=1,v=1,i=12,S=4", &alias);
+        assert_eq!(vt.write(&query), b"\x1b_Gi=12;OK\x1b\\");
+        assert!(vt.frame().images.is_empty());
+
+        let cmd = kitty_path(
+            "i=37,p=5,a=T,v=1,s=1,t=f,f=32,S=4,O=4,z=-2,q=2",
+            file.path(),
+        );
+        for byte in cmd.chunks(1) {
+            assert!(vt.write(byte).is_empty());
+        }
+        let frame = vt.frame();
+        assert_eq!(frame.images.len(), 1);
+        let im = &frame.images[0];
+        assert_eq!((im.id, im.z), (37, -2));
+        assert_eq!(im.texture.as_bytes(0).unwrap(), [5, 3, 2, 255]);
+        assert!(file.path().exists());
+    }
+
+    #[test]
+    fn kitty_temporary_file_only_removes_marked_files() {
+        use std::io::Write;
+        let mut vt = Terminal::new(20, 5);
+        let cmd = "a=T,t=t,i=5,f=32,s=1,v=1";
+        let mut plain = tempfile::NamedTempFile::new().unwrap();
+        plain.write_all(&[4, 8, 15, 255]).unwrap();
+        assert_eq!(
+            vt.write(&kitty_path(cmd, plain.path())),
+            b"\x1b_Gi=5;OK\x1b\\"
+        );
+        assert!(plain.path().exists());
+        assert_eq!(vt.frame().images.len(), 1);
+
+        let mut tmp = tempfile::Builder::new()
+            .prefix("tty-graphics-protocol-")
+            .tempfile()
+            .unwrap();
+        tmp.write_all(&[4, 8, 16, 255]).unwrap();
+        assert_eq!(
+            vt.write(&kitty_path(cmd, tmp.path())),
+            b"\x1b_Gi=5;OK\x1b\\"
+        );
+        assert!(!tmp.path().exists());
+        assert_eq!(
+            vt.frame().images[0].texture.as_bytes(0).unwrap(),
+            [16, 8, 4, 255]
+        );
+    }
+
+    #[test]
+    fn kitty_file_errors_are_uniform_and_special_files_are_not_read() {
+        use std::{ffi::CString, os::unix::fs::symlink};
+        let mut vt = Terminal::new(20, 5);
+        let dir = tempfile::tempdir().unwrap();
+        let short = dir.path().join("short");
+        std::fs::write(&short, [1, 2, 3]).unwrap();
+        let pipe = dir.path().join("tty-graphics-protocol-pipe");
+        let name = CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: name is a terminated string in our private temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let device = dir.path().join("device");
+        symlink("/dev/null", &device).unwrap();
+        let query = "a=q,t=f,i=11,f=32,s=1,v=1";
+        let error = b"\x1b_Gi=11;EBADF:Failed to read image file\x1b\\";
+        for path in [
+            dir.path(),
+            &dir.path().join("missing"),
+            &short,
+            &device,
+            &pipe,
+        ] {
+            assert_eq!(vt.write(&kitty_path(query, path)), error);
+        }
+        assert!(
+            vt.write(&kitty_path("a=T,t=t,i=11,f=32,s=1,v=1,q=2", &pipe))
+                .is_empty()
+        );
+        assert!(pipe.exists());
+        assert!(vt.frame().images.is_empty());
+        assert_eq!(vt.write(b"\x1b[5n"), b"\x1b[0n");
+    }
+
+    #[test]
+    fn kitty_shared_memory_reads_the_requested_range_and_unlinks() {
+        use std::{ffi::CString, fs::File, os::fd::FromRawFd, path::Path};
+        let name = format!("/pico-image-{}", std::process::id());
+        let cname = CString::new(name.as_str()).unwrap();
+        // SAFETY: create an exclusive object and map its own initialized page.
+        unsafe {
+            let fd = libc::shm_open(
+                cname.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600,
+            );
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            let file = File::from_raw_fd(fd);
+            let len = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            file.set_len(len as u64).unwrap();
+            let page = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            assert_ne!(page, libc::MAP_FAILED);
+            std::slice::from_raw_parts_mut(page.cast::<u8>(), len)[4..8]
+                .copy_from_slice(&[2, 3, 5, 255]);
+            assert_eq!(libc::munmap(page, len), 0);
+        }
+        let mut vt = Terminal::new(20, 5);
+        let cmd = kitty_path("a=T,t=s,i=9,f=32,s=1,v=1,O=4,S=4", Path::new(&name));
+        let reply = vt.write(&cmd);
+        // SAFETY: this also cleans up the name if the import failed to unlink it.
+        assert_eq!(unsafe { libc::shm_unlink(cname.as_ptr()) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        assert_eq!(reply, b"\x1b_Gi=9;OK\x1b\\");
+        assert_eq!(
+            vt.frame().images[0].texture.as_bytes(0).unwrap(),
+            [5, 3, 2, 255]
+        );
+    }
+
+    #[test]
+    fn kitty_consecutive_large_file_frames_keep_the_replacement_visible() {
+        use std::os::unix::fs::FileExt;
         let mut vt = Terminal::new(32, 8);
         vt.resize(32, 8, 12, 24);
         // A sparse fixture still exercises libghostty's full import and
@@ -1233,15 +1569,129 @@ mod tests {
             .unwrap();
         for red in [85, 170] {
             file.as_file().write_all_at(&[red, 0, 0, 255], 0).unwrap();
-            // SAFETY: the private file is pinned through this import.
-            assert!(unsafe {
-                paw_vt_browser_frame(vt.native.as_ptr(), file.as_raw_fd(), width, height)
-            });
+            let cmd = kitty_path(
+                &format!("a=T,f=32,s={width},v={height},t=f,i=42,C=1"),
+                file.path(),
+            );
+            assert_eq!(vt.write(&cmd), b"\x1b_Gi=42;OK\x1b\\");
             let frame = vt.frame();
             assert_eq!(frame.images.len(), 1);
             let pixels = frame.images[0].texture.as_bytes(0).unwrap();
             assert_eq!(&pixels[..4], &[0, 0, red, 255]);
         }
+    }
+
+    fn kitty_direct(options: &str, encoded: &[u8], chunk: usize) -> Vec<u8> {
+        let mut wire = format!("\x1b_Ga=T,{options},").into_bytes();
+        let mut chunks = encoded.chunks(chunk).peekable();
+        while let Some(data) = chunks.next() {
+            let more = chunks.peek().is_some();
+            wire.extend_from_slice(if more { b"m=1;" } else { b"m=0;" });
+            wire.extend_from_slice(data);
+            wire.extend_from_slice(b"\x1b\\");
+            if more {
+                wire.extend_from_slice(b"\x1b_G");
+            }
+        }
+        wire
+    }
+
+    #[test]
+    fn kitty_upload_skips_only_unchanged_fragments() {
+        let mut vt = Terminal::new(20, 5);
+        let before = vt.frame();
+        vt.write(b"\x1b_Ga=T,f=24,s=2,v=1,i=7,C=1,m=1;QU");
+        assert!(vt.unchanged_upload(&before));
+        vt.write(b"JD\x1b\\");
+        assert!(vt.unchanged_upload(&before));
+        vt.write(b"\x1b_Gm=0;REVG\x1b\\");
+        assert!(!vt.unchanged_upload(&before));
+        let first = vt.frame();
+        assert_eq!(first.images.len(), 1);
+
+        // Repeat the placement, then begin a third upload in the same read.
+        vt.write(b"\x1b_Ga=T,f=24,s=2,v=1,i=7,C=1,m=1;REVG\x1b\\");
+        assert!(vt.unchanged_upload(&first));
+        vt.write(b"\x1b_Gm=0;QUJD\x1b\\\x1b_Ga=T,f=24,s=2,v=1,i=7,C=1,m=1;QU");
+        assert!(!vt.unchanged_upload(&first));
+        let second = vt.frame();
+        assert_ne!(first.images, second.images);
+        assert!(vt.unchanged_upload(&second));
+    }
+
+    #[test]
+    fn kitty_stalled_upload_does_not_hide_other_output() {
+        let mut vt = Terminal::new(20, 5);
+        let before = vt.frame();
+        vt.write(b"\x1b_Ga=T,f=24,s=2,v=1,i=7,C=1,m=1;QUJD\x1b\\");
+        assert!(vt.unchanged_upload(&before));
+        vt.write(b"X\r");
+        assert!(!vt.unchanged_upload(&before));
+        let text = vt.frame();
+        assert_eq!(text.cells[0].text, "X");
+        assert!(vt.unchanged_upload(&text));
+        vt.write(b"\x1b[3;4H");
+        assert!(!vt.unchanged_upload(&text));
+        let moved = vt.frame();
+        assert_eq!(moved.ime_position, Some((3, 2)));
+        vt.write(b"\x1b_Gm=0;REVG\x1b\\");
+        assert!(!vt.unchanged_upload(&moved));
+        assert_eq!(vt.frame().images.len(), 1);
+    }
+
+    #[test]
+    fn kitty_direct_chunks_survive_fragmentation_and_replacement() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut vt = Terminal::new(40, 12);
+        // Cover short, exact and oversized APC payloads, including both
+        // kinds of padding. PTY reads need not align with the APCs.
+        for (width, height, chunk, read) in [
+            (12, 1, 4096, 1),
+            (32, 24, 4096, 4095),
+            (41, 25, 4096, 17),
+            (47, 22, 8192, 4096),
+            (128, 127, 4096, 32768),
+            (480, 264, 1_000_000, 4095),
+        ] {
+            let rgba: Vec<u8> = (0..width * height * 4)
+                .map(|i| (i * 73 + i / 11) as u8)
+                .collect();
+            let encoded = STANDARD.encode(&rgba);
+            let options = format!("f=32,s={width},v={height},i=21,p=1,c=4,r=2,C=1");
+            let wire = kitty_direct(&options, encoded.as_bytes(), chunk);
+            let replies: Vec<_> = wire.chunks(read).flat_map(|part| vt.write(part)).collect();
+            assert_eq!(replies, b"\x1b_Gi=21,p=1;OK\x1b\\");
+            let frame = vt.frame();
+            assert_eq!(frame.images.len(), 1);
+            let pixels = frame.images[0].texture.as_bytes(0).unwrap();
+            let mut expected = rgba;
+            for p in expected.chunks_exact_mut(4) {
+                p.swap(0, 2);
+            }
+            assert_eq!(pixels.len(), expected.len());
+            assert!(
+                pixels == expected,
+                "{width}x{height}, chunk={chunk}, read={read}"
+            );
+        }
+    }
+
+    #[test]
+    fn kitty_direct_invalid_base64_does_not_publish_pixels() {
+        let mut vt = Terminal::new(20, 5);
+        for index in [0, 15, 31, 32, 63, 64, 4095] {
+            let mut payload = vec![b'A'; 4096];
+            payload[index] = b'!';
+            vt.write(b"\x1b_Ga=T,f=32,s=32,v=24,i=9;");
+            vt.write(&payload);
+            vt.write(b"\x1b\\");
+            assert!(vt.frame().images.is_empty(), "invalid byte at {index}");
+        }
+        let mut valid = b"\x1b_Ga=T,f=32,s=16,v=1,i=9;".to_vec();
+        valid.extend([b'A'; 86]); // 64 bytes without trailing "==".
+        valid.extend_from_slice(b"\x1b\\");
+        assert_eq!(vt.write(&valid), b"\x1b_Gi=9;OK\x1b\\");
+        assert_eq!(vt.frame().images.len(), 1);
     }
 
     #[test]
@@ -1306,26 +1756,41 @@ mod tests {
     }
 
     #[test]
-    fn kitty_png_and_unsafe_media() {
+    fn kitty_invalid_media_names() {
         let mut vt = Terminal::new(12, 8);
         for medium in ["f", "t", "s"] {
-            let command = format!("\x1b_Ga=T,t={medium},f=24,i=9,s=2,v=1;AQIDBAUG\x1b\\");
+            let command = format!("\x1b_Ga=T,t={medium},f=24,i=9,s=2,v=1;AA==\x1b\\");
             let response = vt.write(command.as_bytes());
-            assert!(!response.windows(2).any(|v| v == b"OK"));
+            assert_eq!(response, b"\x1b_Gi=9;EBADF:Failed to read image file\x1b\\");
             assert!(vt.frame().images.is_empty());
         }
+    }
+
+    #[test]
+    fn kitty_direct_and_file_png_have_identical_pixels() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut vt = Terminal::new(12, 8);
         vt.write(b"\x1b_Ga=T,f=100,i=7;iVBORw0KGgoAAAANSUhEUgAAIAEAAAABCAYAAACZiUteAAAAEUlEQVR4nGMQkdNoMLJxYwAABvMBj/HnFrMAAAAASUVORK5CYII=\x1b\\");
         assert!(vt.frame().images.is_empty());
-        let command = b"\x1b_Ga=T,f=100,i=7;iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGMQkdNoMLJxYwAABvMBj/HnFrMAAAAASUVORK5CYII=\x1b\\";
-        for chunk in command.chunks(7) {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGMQkdNoMLJxYwAABvMBj/HnFrMAAAAASUVORK5CYII=";
+        let command = format!("\x1b_Ga=T,f=100,i=7;{png}\x1b\\");
+        for chunk in command.as_bytes().chunks(7) {
             vt.write(chunk);
         }
-        let f = vt.frame();
-        assert_eq!(f.images.len(), 1);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), STANDARD.decode(png).unwrap()).unwrap();
         assert_eq!(
-            f.images[0].texture.as_bytes(0).unwrap(),
-            &[40, 30, 20, 128, 70, 60, 50, 0]
+            vt.write(&kitty_path("a=T,t=f,f=100,i=8", file.path())),
+            b"\x1b_Gi=8;OK\x1b\\"
         );
+        let f = vt.frame();
+        assert_eq!(f.images.len(), 2);
+        for image in f.images.iter() {
+            assert_eq!(
+                image.texture.as_bytes(0).unwrap(),
+                &[40, 30, 20, 128, 70, 60, 50, 0]
+            );
+        }
     }
 
     #[test]
@@ -1459,20 +1924,24 @@ mod tests {
             time::{Duration, Instant},
         };
         fn measure(vt: &mut Terminal, label: &str, writes: [&[u8]; 2], expected: usize) {
+            let mut input = Duration::ZERO;
             let mut time = Duration::ZERO;
             let n = 200;
             for i in 0..n + 10 {
+                let feed = Instant::now();
                 vt.write(writes[i % 2]);
                 let start = Instant::now();
                 let frame = black_box(vt.frame());
                 assert_eq!(frame.images.len(), expected);
                 drop(frame);
                 if i >= 10 {
+                    input += start - feed;
                     time += start.elapsed();
                 }
             }
             eprintln!(
-                "{label} {:?}/frame ({n} snapshots, excluding VT input)",
+                "{label} {:?} VT input, {:?} snapshot per frame ({n} frames)",
+                input / n as u32,
                 time / n as u32
             );
         }
@@ -1494,6 +1963,15 @@ mod tests {
             [text_a.as_bytes(), text_b.as_bytes()],
             0,
         );
+        let log: [&[u8]; 2] = [
+            b"\r\n\x1b[36m000001\x1b[m test log stream shell build 0123456789 abcdef",
+            b"\r\n\x1b[36m000002\x1b[m test log stream shell build 0123456789 abcdef",
+        ];
+        let mut scrolling = Terminal::new(111, 38);
+        for i in 0..38 {
+            scrolling.write(log[i % 2]);
+        }
+        measure(&mut scrolling, "scroll one line", log, 0);
         vt.write(b"\x1b[H");
         for id in 1..=256 {
             vt.write(
@@ -1505,18 +1983,14 @@ mod tests {
         // Count CPU conversion into RenderImage. No GPU or window is involved.
         let mut vt = Terminal::new(160, 48);
         for bits in [24, 32] {
-            let image = |c: &str| {
-                let payload = c.repeat(512 * 288 * bits / 6);
-                format!("\x1b_Ga=T,f={bits},i=1,s=512,v=288,c=160,r=48,C=1;{payload}\x1b\\")
-            };
-            let a = image("/");
-            let b = image("A");
-            measure(
-                &mut vt,
-                &format!("512x288 f={bits}"),
-                [a.as_bytes(), b.as_bytes()],
-                1,
-            );
+            let options = format!("f={bits},i=1,s=512,v=288,c=160,r=48,C=1");
+            let len = 512 * 288 * bits / 6;
+            for chunk in [len, 4096] {
+                let a = kitty_direct(&options, &vec![b'/'; len], chunk);
+                let b = kitty_direct(&options, &vec![b'A'; len], chunk);
+                let label = format!("512x288 f={bits} chunk={chunk}");
+                measure(&mut vt, &label, [&a, &b], 1);
+            }
         }
     }
 }

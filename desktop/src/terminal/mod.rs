@@ -19,7 +19,6 @@ pub(crate) use program::{Program, Programs};
 mod render;
 mod transfer;
 mod vt;
-pub(crate) use vt::valid_image;
 
 use crate::{
     config::FONT,
@@ -292,6 +291,7 @@ impl Pane {
                             return false;
                         }
                         let ime_before = p.ime_enabled();
+                        let composing = !p.preedit.is_empty();
                         let epoch = p.vt.sync_epoch();
                         let mut painted = false;
                         let mut force = false;
@@ -330,16 +330,6 @@ impl Pane {
                                     }
                                 }
                                 Event::Control(request) => cx.emit(Notice::Control(request)),
-                                Event::Browser(image) => {
-                                    if p.is_local() && p.vt.browser_frame(&image) {
-                                        painted = true;
-                                        // A browser frame can arrive just after the compositor
-                                        // callback, without any input to trigger an early paint.
-                                        // Arm once for the batch, including a trailing sync-end
-                                        // in the next read. Never present inside the drain loop.
-                                        p.echo.arm(Instant::now());
-                                    }
-                                }
                                 Event::Viewport {
                                     cols,
                                     rows,
@@ -424,11 +414,24 @@ impl Pane {
                         if painted || force {
                             let held = !force && p.vt.mode(2026);
                             let complete = epoch != p.vt.sync_epoch();
-                            match p.repaint.output(held, complete, Instant::now()) {
+                            let now = Instant::now();
+                            match p.repaint.output(held, complete, now) {
                                 Presentation::Ready => {
-                                    p.publish(cx);
-                                    if painted && !force && !held && p.echo.ready(Instant::now()) {
-                                        interactive = p.owner_window.map(|w| (w, p.focus.clone()));
+                                    let refresh =
+                                        force || complete || (composing && p.preedit.is_empty());
+                                    let published = p.publish(refresh, cx);
+                                    if published && painted && !force && !held {
+                                        let output = if complete {
+                                            echo::Output::Synchronized
+                                        } else if rx.is_empty() {
+                                            echo::Output::Drained
+                                        } else {
+                                            echo::Output::Queued
+                                        };
+                                        if p.echo.ready(now, output) {
+                                            interactive =
+                                                p.owner_window.map(|w| (w, p.focus.clone()));
+                                        }
                                     }
                                 }
                                 Presentation::StartTimer => p.watch_hold(cx),
@@ -469,10 +472,7 @@ impl Pane {
         })
         .detach();
     }
-    fn publish(&mut self, cx: &mut Context<Self>) {
-        // Snapshot lazily, once at the next actual paint. A subsequent PTY
-        // update can replace this frame without another GPUI notification.
-        self.frame = None;
+    fn publish(&mut self, force: bool, cx: &mut Context<Self>) -> bool {
         let layout = self.exit.is_some() || self.tracks_mouse() != self.drawn_mouse_mode;
         let title = self.vt.title();
         // OSC 7 can change without an OSC title change. Keep layout independent
@@ -486,12 +486,26 @@ impl Pane {
             self.last_title = title;
             cx.emit(Notice::TitleChanged);
         }
+        // An unchanged image fragment needs neither a paint nor the
+        // immediate presentation slot reserved for the completed frame.
+        if !force
+            && !layout
+            && self
+                .frame
+                .as_ref()
+                .is_some_and(|f| self.vt.unchanged_upload(f))
+        {
+            return false;
+        }
+        // Snapshot lazily at the next actual paint.
+        self.frame = None;
         let first = self.repaint.request();
         if layout {
             cx.notify();
         } else if first {
             App::notify(cx, self.pixels.entity_id());
         }
+        true
     }
 
     fn watch_hold(&self, cx: &mut Context<Self>) {
@@ -512,7 +526,7 @@ impl Pane {
                             return Some(remaining);
                         }
                         p.repaint.timed_out = true;
-                        p.publish(cx);
+                        p.publish(true, cx);
                     }
                     p.repaint.timer_running = false;
                     None

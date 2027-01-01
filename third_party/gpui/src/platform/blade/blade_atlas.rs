@@ -1,6 +1,6 @@
 use crate::{
-    AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas,
-    Point, Size, platform::AtlasTextureList,
+    AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, ImageId,
+    PlatformAtlas, Point, Size, platform::AtlasTextureList,
 };
 use anyhow::Result;
 use blade_graphics as gpu;
@@ -27,7 +27,7 @@ struct BladeAtlasState {
     uploads: Vec<PendingUpload>,
     // A streamed image retires just before its replacement is painted.
     // Hold at most one tile, only until this frame is submitted.
-    retired: Option<AtlasTile>,
+    retired: Option<(ImageId, AtlasTile)>,
 }
 
 #[cfg(gles)]
@@ -68,7 +68,7 @@ impl BladeAtlas {
     pub fn before_frame(&self, gpu_encoder: &mut gpu::CommandEncoder) {
         let mut lock = self.0.lock();
         lock.flush(gpu_encoder);
-        if let Some(tile) = lock.retired.take() {
+        if let Some((_, tile)) = lock.retired.take() {
             lock.release_texture(tile.texture_id);
         }
     }
@@ -101,8 +101,18 @@ impl PlatformAtlas for BladeAtlas {
             let Some((size, bytes)) = build()? else {
                 return Ok(None);
             };
-            let tile = lock.allocate(size, key.texture_kind());
-            lock.upload_texture(tile.texture_id, tile.bounds, &bytes);
+            let (tile, previous) = lock.allocate(size, key.texture_kind());
+            let mut bounds = tile.bounds;
+            let mut upload = &bytes[..];
+            if let AtlasKey::Image(image) = key
+                && let Some(rows) = image.upload_rows(previous)
+            {
+                let stride = usize::from(size.width) * 4;
+                bounds.origin.y += DevicePixels::from(rows.start);
+                bounds.size.height = rows.len().into();
+                upload = &bytes[rows.start * stride..rows.end * stride];
+            }
+            lock.upload_texture(tile.texture_id, bounds, upload);
             lock.tiles_by_key.insert(key.clone(), tile.clone());
             Ok(Some(tile))
         }
@@ -115,13 +125,13 @@ impl PlatformAtlas for BladeAtlas {
             return;
         };
         let id = tile.texture_id;
-        if id.kind == AtlasTextureKind::Polychrome
-            && tile.bounds.size.width.0 >= 512
-            && tile.bounds.size.height.0 >= 256
+        // Even a small image can own the last reference to a full atlas.
+        // Reuse its exact rectangle only after the previous upload was sent.
+        if let AtlasKey::Image(image) = key
             && lock.retired.is_none()
             && !lock.uploads.iter().any(|upload| upload.id == id)
         {
-            lock.retired = Some(tile);
+            lock.retired = Some((image.image_id, tile));
         } else {
             lock.release_texture(id);
         }
@@ -147,15 +157,16 @@ impl BladeAtlasState {
         }
     }
 
-    fn allocate(&mut self, size: Size<DevicePixels>, texture_kind: AtlasTextureKind) -> AtlasTile {
-        if self
+    fn allocate(
+        &mut self,
+        size: Size<DevicePixels>,
+        texture_kind: AtlasTextureKind,
+    ) -> (AtlasTile, Option<ImageId>) {
+        if let Some((previous, tile)) = self
             .retired
-            .as_ref()
-            .is_some_and(|tile| tile.texture_id.kind == texture_kind && tile.bounds.size == size)
+            .take_if(|(_, tile)| tile.texture_id.kind == texture_kind && tile.bounds.size == size)
         {
-            // Transfer the existing texture reference to the new key. The
-            // upload replaces the whole tile before any sprites are drawn.
-            return self.retired.take().unwrap();
+            return (tile, Some(previous));
         }
         {
             let textures = &mut self.storage[texture_kind];
@@ -165,12 +176,12 @@ impl BladeAtlasState {
                 .rev()
                 .find_map(|texture| texture.allocate(size))
             {
-                return tile;
+                return (tile, None);
             }
         }
 
         let texture = self.push_texture(size, texture_kind);
-        texture.allocate(size).unwrap()
+        (texture.allocate(size).unwrap(), None)
     }
 
     fn push_texture(

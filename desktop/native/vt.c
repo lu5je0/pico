@@ -10,10 +10,6 @@
 #define PICO_IMAGE_BUDGET (64*1024*1024)
 #include "../../shared/kitty_image.h"
 
-bool paw_vt_valid_image(uint32_t width, uint32_t height) {
-    return valid_image(width, height);
-}
-
 size_t paw_vt_image_budget(void) {
     return MAX_IMAGE_BYTES;
 }
@@ -24,23 +20,15 @@ enum { MAX_REPLY=1024*1024 };
 
 #include "../../shared/multiple_cursors.h"
 
-// Shared layout with src/terminal/vt.rs. Most graphemes fit inline. Longer UTF-8
-// sequences are owned by the cell and replaced when its row changes.
-typedef struct {
-    uint32_t fg, bg;
-    uint16_t len;
-    uint8_t flags, text[5];
-    uint8_t *extra;
-} RenderCell;
-
 typedef struct {
     uint16_t cols, rows, x, y, ime_x, ime_y;
     uint8_t shape;
     bool pending_wrap;
     // dimensions() caps the grid at 1024 rows.
-    uint64_t dirty[16], from_below[16], image_generation;
+    uint64_t dirty[16], from_below[16], ink_only[16], image_generation;
     const PicoExtra *extras;
     size_t extra_count;
+    const uint16_t (*spans)[2];
 } FrameInfo;
 
 typedef struct {
@@ -52,6 +40,7 @@ typedef struct {
     bool clipboard_reply;
     PicoMulti multi;
     PicoCells decoded;
+    PicoScroll scroll;
     GhosttyRenderState render;
     GhosttyRenderStateRowIterator row;
     GhosttyRenderStateRowCells cells;
@@ -60,6 +49,7 @@ typedef struct {
     uint64_t sync_epoch;
     GhosttySizeReportSize size;
     RenderCell *cache;
+    uint16_t spans[1024][2];
     size_t count;
     bool redraw;
     uint8_t *reply;
@@ -90,19 +80,33 @@ static const PicoClipboard *pico_clipboard(void *userdata) {
 // libghostty checks the image store limit after collecting/decompressing
 // chunks. Bound those transient allocations too. The context and vtable
 // outlive every allocation, and each tab is always accessed serially.
-static void *vt_alloc(void *ctx, size_t len, uint8_t alignment, uintptr_t address) {
+static void *vt_remap(void *ctx, void *old, size_t old_len, uint8_t alignment,
+                      size_t len, uintptr_t address) {
     (void)address;
     PawVt *v = ctx;
     // Replacing an image can hold the old pixels, the input and the new
     // pixels at once. Leave room for the grid and scrollback as well.
     const size_t limit = 3 * MAX_IMAGE_BYTES + 16 * 1024 * 1024;
-    if (len > MAX_IMAGE_BYTES || v->allocated > limit - len || alignment > 24)
+    size_t other = v->allocated - old_len;
+    if (len > MAX_IMAGE_BYTES || other > limit - len || alignment > 24)
         return NULL;
+    if (old && old_len == len) return old;
     size_t align = (size_t)1 << alignment;
-    void *ptr = align <= _Alignof(max_align_t) ? malloc(len) :
-                aligned_alloc(align, (len + align - 1) & ~(align - 1));
-    if (ptr) v->allocated += len;
+    // realloc preserves fundamental alignment only. libghostty owns the
+    // original block until the remap succeeds.
+    void *ptr;
+    if (align <= _Alignof(max_align_t)) {
+        ptr = realloc(old, len);
+    } else {
+        if (old) return NULL;
+        ptr = aligned_alloc(align, (len + align - 1) & ~(align - 1));
+    }
+    if (ptr) v->allocated = other + len;
     return ptr;
+}
+
+static void *vt_alloc(void *ctx, size_t len, uint8_t alignment, uintptr_t address) {
+    return vt_remap(ctx, NULL, 0, alignment, len, address);
 }
 
 static void vt_free(void *ctx, void *ptr, size_t len, uint8_t alignment, uintptr_t address) {
@@ -127,6 +131,7 @@ void paw_vt_free(PawVt *v) {
     if (v->row) ghostty_render_state_row_iterator_free(v->row);
     if (v->render) ghostty_render_state_free(v->render);
     if (v->terminal) ghostty_terminal_free(v->terminal);
+    pico_scroll_clear(&v->scroll);
     free_cache(v);
     mc_clear(&v->multi);
     free(v->reply);
@@ -162,6 +167,10 @@ static void render_hold(GhosttyTerminal t, void *userdata, bool held) {
 
 uint64_t paw_vt_sync_epoch(const PawVt *v) {
     return v->sync_epoch;
+}
+
+bool paw_vt_receiving_image(const PawVt *v) {
+    return pico_kitty_receiving(v->terminal);
 }
 
 static bool report_size(GhosttyTerminal t, void *userdata, GhosttySizeReportSize *size) {
@@ -224,13 +233,15 @@ static bool configure(PawVt *v) {
     const size_t history = 4 * 1024 * 1024;
     const uint64_t image_budget = MAX_IMAGE_BYTES;
     const size_t apc_budget = 32 * 1024 * 1024;
-    const bool disabled = false;
     GhosttyTerminal t = v->terminal;
-    // A remote PTY may only provide bytes inline, never a filesystem path
-    // or shared memory handle. Do not enable animation ticking.
-    return ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &disabled) == GHOSTTY_SUCCESS &&
-           ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE, NULL) == GHOSTTY_SUCCESS &&
-           ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM, &disabled) == GHOSTTY_SUCCESS &&
+    // File paths and POSIX shared memory always refer to the desktop host.
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    const GhosttyString temp_dir = { .ptr = (const uint8_t *)tmp, .len = strlen(tmp) };
+    const bool enabled = true;
+    return ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &enabled) == GHOSTTY_SUCCESS &&
+           ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE, &temp_dir) == GHOSTTY_SUCCESS &&
+           ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM, &enabled) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY, &apc_budget) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &image_budget) == GHOSTTY_SUCCESS &&
            ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_USERDATA, v) == GHOSTTY_SUCCESS &&
@@ -249,7 +260,9 @@ static bool configure(PawVt *v) {
 }
 
 PawVt *paw_vt_new(uint16_t cols, uint16_t rows) {
-    static const GhosttyAllocatorVtable allocator = {.alloc=vt_alloc, .free=vt_free};
+    static const GhosttyAllocatorVtable allocator = {
+        .alloc=vt_alloc, .remap=vt_remap, .free=vt_free
+    };
     PawVt *v = calloc(1, sizeof(*v));
     if (!v) return NULL;
     v->allocator = (GhosttyAllocator){.ctx=v, .vtable=&allocator};
@@ -399,38 +412,48 @@ static bool copy_text(GhosttyRenderStateRowCells cells, RenderCell *out) {
     return true;
 }
 
-static bool render_row(PawVt *v, RenderCell *out, const GhosttyRenderStateColors *colors) {
+typedef enum { ROW_ERROR, ROW_INLINE, ROW_OVERFLOW, ROW_MOVED } RowResult;
+
+static RowResult render_row(PawVt *v, RenderCell *out, const GhosttyRenderStateColors *colors,
+                            uint16_t y, bool can_move) {
     GhosttyRow row;
     bool wrapped;
     if (ghostty_render_state_row_get(v->row, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &row) != GHOSTTY_SUCCESS ||
-        ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, &wrapped) != GHOSTTY_SUCCESS) return false;
+        ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, &wrapped) != GHOSTTY_SUCCESS) return ROW_ERROR;
     PicoRow line;
-    if (!pico_row_begin(&line, &v->decoded, v->row, v->cells, colors, v->size.columns)) return false;
+    if (!pico_row_begin(&line, &v->decoded, v->row, v->cells, colors, v->size.columns) ||
+        !pico_scroll_row(&v->scroll, &line, y, can_move, wrapped)) return ROW_ERROR;
+    if (line.moved) {
+        memcpy(out, out + v->size.columns, v->size.columns * sizeof(*out));
+        return ROW_MOVED;
+    }
+    RowResult result = ROW_INLINE;
     for (uint16_t x = 0; x < v->size.columns; x++, out++) {
         const PicoCell *cell = pico_row_cell(&line, x);
-        if (!cell) return false;
+        if (!cell) return ROW_ERROR;
         out->flags = line.paint.flags | cell->flags |
                      (wrapped && x + 1 == v->size.columns ? WRAP : 0);
         out->bg = line.paint.bg;
         out->fg = line.paint.fg;
-        // Canonicalize unused inline bytes for the exact row comparison.
-        memset(out->text, 0, sizeof(out->text));
-        if (line.paint.hidden || (cell->flags & SPACER)) {
-            out->len = 0;
-        } else if (pico_cluster(cell) || cell->codepoint >= 128) {
-            if (!pico_cluster(cell) && ghostty_render_state_row_cells_select(line.cells,x) != GHOSTTY_SUCCESS)
-                return false;
-            if (!copy_text(line.cells, out)) return false;
+        // Keep unused bytes zero for exact row comparisons.
+        bool visible = !line.paint.hidden && !(cell->flags & SPACER);
+        if (visible && pico_cluster(cell)) {
+            memset(out->text, 0, sizeof(out->text));
+            if (!copy_text(line.cells, out)) return ROW_ERROR;
+            // realloc can keep the same address while changing the text.
+            if (out->len > sizeof(out->text)) result = ROW_OVERFLOW;
         } else {
-            out->len = cell->codepoint != 0;
-            out->text[0] = (uint8_t)cell->codepoint;
+            uint32_t cp = visible ? cell->codepoint : 0;
+            out->len = 0;
+            memcpy(out->text, &cp, sizeof(cp));
+            out->text[4] = 0;
         }
         if (out->extra && out->len <= sizeof(out->text)) {
             free(out->extra);
             out->extra = NULL;
         }
     }
-    return true;
+    return result;
 }
 
 static PicoSample mc_sample(const void *cells, size_t i) {
@@ -440,8 +463,8 @@ static PicoSample mc_sample(const void *cells, size_t i) {
 
 const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
     uint16_t cols = v->size.columns, rows = v->size.rows;
-    *info = (FrameInfo){.cols=cols, .rows=rows};
-    if (rows > sizeof(info->dirty) * 8) return NULL;
+    *info = (FrameInfo){.cols=cols, .rows=rows, .spans=v->spans};
+    if (rows > sizeof(info->dirty) * 8 || cols > 1024) return NULL;
     size_t count = (size_t)cols * rows;
     if (count != v->count) {
         RenderCell *next = calloc(count, sizeof(*next));
@@ -480,19 +503,41 @@ const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
         if (ghostty_render_state_set(v->render, GHOSTTY_RENDER_STATE_OPT_DIRTY, &all) != GHOSTTY_SUCCESS)
             return NULL;
     }
+    if (!pico_scroll_begin(&v->scroll, v->render, cols, rows, redraw)) return NULL;
     uint16_t y, rendered = 0;
+    // One scratch row, regardless of viewport height. After two broad
+    // rewrites the remaining rows are cheaper to update in one pass.
+    uint8_t previous[cols * sizeof(RenderCell)];
+    unsigned broad = 0;
+    bool compare = !redraw && cols >= 24;
     while (ghostty_render_state_row_iterator_next_dirty(v->row, &y)) {
         if (y >= rows) return NULL;
         RenderCell *row = v->cache + (size_t)y * cols;
-        if (!render_row(v, row, &colors)) return NULL;
-        // Compare resolved cells, not page-local style IDs. The next row
-        // must still be the previous snapshot. Non-null overflow pointers
-        // are unique to each cell, so such rows cannot match by accident.
+        // A nonempty span proves this row changed. Without a span check,
+        // rule out identical adjacent rows before overwriting this one.
         size_t below = y + 1;
-        if (!redraw && below < rows &&
+        bool can_move = !redraw && below < rows &&
             !(info->dirty[below / 64] & (UINT64_C(1) << (below % 64))) &&
-            memcmp(row, row + cols, cols * sizeof(*row)) == 0)
-            info->from_below[y / 64] |= UINT64_C(1) << (y % 64);
+            (compare || memcmp(row, row + cols, cols * sizeof(*row)) != 0);
+        if (compare) memcpy(previous, row, cols * sizeof(*row));
+        RowResult result = render_row(v, row, &colors, y, can_move);
+        if (result == ROW_ERROR) return NULL;
+        // Compare resolved cells, not page-local style IDs.
+        uint16_t *span = v->spans[y];
+        span[0] = 0;
+        span[1] = cols;
+        if (compare && result != ROW_OVERFLOW) {
+            pico_row_span(previous, row, sizeof(*row), cols, span);
+            if (span[1] - span[0] > cols * 3 / 4 && ++broad == 2) compare = false;
+        }
+        if (can_move && span[0] != span[1] && result != ROW_OVERFLOW) {
+            uint64_t bit = UINT64_C(1) << (y % 64);
+            if (result == ROW_MOVED || memcmp(row, row + cols, cols * sizeof(*row)) == 0) {
+                info->from_below[y / 64] |= bit;
+            } else if (v->scroll.track && pico_same_ink(row, row + cols, cols)) {
+                info->ink_only[y / 64] |= bit;
+            }
+        }
         info->dirty[y / 64] |= UINT64_C(1) << (y % 64);
         rendered++;
     }
@@ -543,5 +588,4 @@ bool paw_vt_copy_bgra(PawVt *v, const ImageInfo *i, uint8_t *restrict dst,
 }
 
 #if defined(__linux__) || defined(__APPLE__)
-#include "browser.inc"
 #endif

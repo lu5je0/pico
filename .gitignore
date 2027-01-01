@@ -22,7 +22,7 @@ __pycache__/
 # Separately distributed grammar data
 *.gram
 
-# Fetched and verified by desktop/native/ghostty-macos.sh
+# Cached XCFramework from older macOS builds
 /third_party/ghostty/macos-universal/
 
 /android/gpui/target/

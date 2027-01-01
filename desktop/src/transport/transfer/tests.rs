@@ -18,6 +18,33 @@ fn every_split() {
         assert!(events.next().is_none());
     }
 }
+
+#[test]
+fn markdown_and_stray_can_bytes_do_not_hide_a_split_marker() {
+    let prefix = b"**bold**\x18X * bullet *\x18 **\x18B0100000023be51\n***";
+    let input = [prefix.as_slice(), RZ].concat();
+    for cut in 0..=input.len() {
+        let mut f = Filter::new(Scope::Local);
+        let mut out = VecDeque::new();
+        let mut text = Vec::new();
+        let mut picks = 0;
+        for part in [&input[..cut], &input[cut..]] {
+            f.event(Event::Data(part.to_vec()), &mut out);
+            for event in f.drain() {
+                match event {
+                    Event::Data(data) => text.extend(data),
+                    Event::Transfer(Transfer::Pick { upload: true, .. }) => picks += 1,
+                    _ => panic!("unexpected event at {cut}"),
+                }
+            }
+        }
+        assert_eq!(picks, 1, "split {cut}");
+        // The one or two stars already echoed at the split stay visible.
+        let header = cut.saturating_sub(prefix.len());
+        let echoed = if header < MAX_MARK { header.min(2) } else { 0 };
+        assert_eq!(text, &input[..prefix.len() + echoed], "split {cut}");
+    }
+}
 #[test]
 fn passive() {
     for scope in [Scope::Raw, Scope::Viewport, Scope::Shared] {

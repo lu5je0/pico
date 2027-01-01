@@ -11,10 +11,6 @@ fn main() {
     );
 
     if os == "macos" {
-        println!("cargo:rerun-if-changed=native/browser_macos.c");
-        cc::Build::new()
-            .file("native/browser_macos.c")
-            .compile("pico_browser");
         println!("cargo:rerun-if-changed=native/window.m");
         println!("cargo:rerun-if-changed=native/notifications.m");
         cc::Build::new()
@@ -29,15 +25,12 @@ fn main() {
     let desktop = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let ghostty = desktop.join("../third_party/ghostty");
     let include = ghostty.join("include");
-    let lib = if os == "macos" {
-        ghostty.join("macos-universal")
-    } else {
-        ghostty.join(format!("{arch}-linux-gnu"))
-    };
+    let target = if os == "macos" { "macos" } else { "linux-gnu" };
+    let lib = ghostty.join(format!("{arch}-{target}"));
     let archive = lib.join("libghostty-vt.a");
     assert!(
         archive.is_file(),
-        "Missing {}. Run bash desktop/native/rebuild-ghostty.sh at the repository root (macOS: bash desktop/native/ghostty-macos.sh)",
+        "Missing {}. Rebuild desktop archives on Linux with bash desktop/native/rebuild-ghostty.sh",
         archive.display()
     );
 
@@ -50,7 +43,6 @@ fn main() {
     println!("cargo:rerun-if-changed=../shared/terminal_metadata.h");
     println!("cargo:rerun-if-changed=../shared/multiple_cursors.h");
     println!("cargo:rerun-if-changed=native/vt.c");
-    println!("cargo:rerun-if-changed=native/browser.inc");
     println!("cargo:rerun-if-changed={}", include.display());
     println!("cargo:rerun-if-changed={}", archive.display());
     // GPUI dlopens the Vulkan loader. A NixOS build has no /usr/lib

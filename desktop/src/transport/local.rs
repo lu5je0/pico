@@ -328,8 +328,8 @@ pub(super) fn attach(
 }
 
 fn ack(socket: &mut UnixStream) -> Result<Option<File>> {
-    // A terminal-browser file probe still has to prove ownership against
-    // the actual PTY. The duplicate is never used to read or inject data.
+    // The PTY identifies the login session.
+    // The duplicate is never used to read or inject data.
     use std::os::fd::FromRawFd;
     let mut status = 0u8;
     let mut iov = libc::iovec {
@@ -375,8 +375,7 @@ fn ack(socket: &mut UnixStream) -> Result<Option<File>> {
     ensure!(msg.msg_flags & libc::MSG_CTRUNC == 0, "本机 PTY 信息被截断");
     #[cfg(target_os = "linux")]
     ensure!(tty.is_some(), "未收到本机 PTY");
-    // Darwin has no MSG_CMSG_CLOEXEC. Older Mac daemons do not send a PTY
-    // descriptor and cannot grant access to local browser frames.
+    // Darwin has no MSG_CMSG_CLOEXEC. Older Mac daemons omit the PTY.
     #[cfg(target_os = "macos")]
     if let Some(file) = &tty {
         // SAFETY: the received descriptor is owned by file.

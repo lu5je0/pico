@@ -1,0 +1,320 @@
+--- a/src/build/GhosttyZig.zig
++++ b/src/build/GhosttyZig.zig
+@@ -176,5 +176,5 @@
+         // don't need libcpp. System-provided simdutf headers still
+         // use C++ stdlib headers, so we need libcpp in that case.
+-        .link_libc = if (cfg.simd) true else null,
++        .link_libc = true,
+         .link_libcpp = if (cfg.simd and
+             b.systemIntegrationOption("simdutf", .{}) and
+@@ -187,4 +187,5 @@
+     vt.addOptions("build_options", general_options);
+     vt_options.add(b, vt);
++    vt.addCSourceFile(.{ .file = b.path("pico_kitty_file.c") });
+
+     // We always need unicode tables
+--- a/src/terminal/kitty/graphics_image.zig
++++ b/src/terminal/kitty/graphics_image.zig
+@@ -227,5 +227,5 @@
+         const pathz = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return error.InvalidData;
+
+-        const fd = std.c.shm_open(pathz, @as(c_int, @bitCast(std.c.O{ .ACCMODE = .RDONLY })), @as(u16, 0));
++        const fd = std.c.shm_open(pathz, @as(c_int, @bitCast(std.c.O{ .ACCMODE = .RDONLY, .NONBLOCK = builtin.os.tag == .linux })), @as(u16, 0));
+         switch (std.posix.errno(fd)) {
+             .SUCCESS => {},
+@@ -262,5 +262,5 @@
+         // Get the memory range we'll read. Validate it to make sure
+         // it doesn't overflow.
+-        const range = try self.sharedMemoryRange(t, stat_size);
++        const range = try self.sourceRange(t, stat_size);
+
+         const map = std.posix.mmap(
+@@ -281,11 +281,11 @@
+     }
+
+-    const SharedMemoryRange = struct {
++    const SourceRange = struct {
+         start: usize,
+         end: usize,
+     };
+
+-    /// Returns the byte range to copy from a shared memory object.
+-    fn sharedMemoryRange(
++    /// Returns the byte range to copy from a file or shared memory object.
++    fn sourceRange(
+         self: *const LoadingImage,
+         t: command.Transmission,
+@@ -294,5 +294,5 @@
+         InvalidData,
+         DimensionsTooLarge,
+-    }!SharedMemoryRange {
++    }!SourceRange {
+         const expected_size: ?usize = switch (self.image.format) {
+             // PNG dimensions come from the decoded data.
+@@ -335,4 +335,7 @@
+         return .{ .start = start, .end = start + data_size };
+     }
++
++    extern fn pico_kitty_open(path: [*:0]const u8, size: *u64) c_int;
++    extern fn pico_kitty_remove(path: [*:0]const u8, fd: c_int) void;
+
+     /// Reads the data from a temporary file and returns it. This allocates
+@@ -353,124 +356,34 @@
+         }
+
+-        // Some Windows paths are dangerous to even open, so the raw path
+-        // is checked before the open. The canonical path of the opened
+-        // file is checked again in validatedFilePath. See kitty_windows
+-        // for what is refused and why.
+-        if (comptime builtin.target.os.tag == .windows) {
+-            kitty_windows.checkPath(path) catch |err| {
+-                log.warn("invalid image path: {}", .{err});
+-                return error.InvalidData;
+-            };
+-        }
+-
+-        // The canonical path buffer is sized for the longest path the
+-        // platform allows, which is about 96 KiB on Windows, so it is
+-        // heap allocated rather than placed on the stack of whichever
+-        // host thread feeds the stream. It is allocated before the open
+-        // so the deferred temporary file deletion below can still use it.
+-        const abs_buf = try alloc.alloc(u8, std.Io.Dir.max_path_bytes);
+-        defer alloc.free(abs_buf);
+-
+-        // Open our file right away before we do validation. This avoids
+-        // TOCTOU issues.
+-        var file = std.Io.Dir.cwd().openFile(
+-            io,
+-            path,
+-            .{},
+-        ) catch |err| {
+-            log.warn("failed to open image file: {}", .{err});
+-            return error.InvalidData;
+-        };
+-
+-        // We'll populate a delete path if this is a temporary file.
+-        var delete_path: ?[]const u8 = null;
+-        defer {
+-            file.close(io);
+-            if (delete_path) |p| {
+-                std.Io.Dir.cwd().deleteFile(io, p) catch |err| {
+-                    log.warn("failed to delete temporary file: {}", .{err});
+-                };
+-            }
+-        }
+-
+-        // Derive the path from the open handle so the file we validate is the
+-        // exact file we read. Resolving a path before opening it would allow a
+-        // cooperating process to swap a symlink or directory entry in between.
+-        const abs_path = validatedFilePath(
+-            io,
+-            file,
+-            abs_buf,
+-        ) catch |err| {
+-            log.warn("failed to validate image file path: {}", .{err});
+-            return error.InvalidData;
+-        };
+-
+-        // Temporary file logic
+-        if (medium == .temporary_file) {
+-            assert(self.temporary_directory != null);
+-            if (!try isPathInTempDir(
+-                io,
+-                alloc,
+-                self.temporary_directory.?,
+-                abs_path,
+-            )) return error.TemporaryFileNotInTempDir;
+-            if (std.mem.indexOf(
+-                u8,
+-                abs_path,
+-                "tty-graphics-protocol",
+-            ) == null) return error.TemporaryFileNotNamedCorrectly;
+-            delete_path = abs_path;
+-        }
+-
+-        // File must be a regular file
+-        if (file.stat(io)) |stat| {
+-            if (stat.kind != .file) {
+-                log.warn("file is not a regular file kind={}", .{stat.kind});
+-                return error.InvalidData;
+-            }
+-        } else |err| {
+-            log.warn("failed to stat file: {}", .{err});
+-            return error.InvalidData;
+-        }
+-
+-        var buf: [4096]u8 = undefined;
+-        var buf_reader = file.reader(io, &buf);
+-        if (t.offset > 0) {
+-            buf_reader.seekTo(@intCast(t.offset)) catch |err| {
+-                log.warn("failed to seek to offset {}: {}", .{ t.offset, err });
+-                return error.InvalidData;
+-            };
+-        }
+-        const reader = &buf_reader.interface;
+-
+-        // Read the file
+-        var managed: std.ArrayList(u8) = .empty;
+-        errdefer managed.deinit(alloc);
+-        if (t.size > 0) {
+-            // S is the exact number of bytes to read, not a maximum:
+-            // https://sw.kovidgoyal.net/kitty/graphics-protocol/#local-client
+-            const size = std.math.cast(usize, t.size) orelse
+-                return error.InvalidData;
+-            if (size > max_size) return error.InvalidData;
+-
+-            // Read exact size
+-            const data = reader.readAlloc(alloc, size) catch |err| {
+-                log.warn("failed to read image file: {}", .{err});
+-                return switch (err) {
+-                    error.OutOfMemory => error.OutOfMemory,
+-                    else => error.InvalidData,
+-                };
+-            };
+-            managed = .fromOwnedSlice(data);
+-        } else {
+-            reader.appendRemaining(alloc, &managed, .limited(max_size)) catch {
+-                log.warn("failed to read image file: {?}", .{buf_reader.err});
+-                return error.InvalidData;
+-            };
+-        }
+-
+-        // Set our data
+-        assert(self.data.items.len == 0);
+-        self.data = managed;
++        // Pico desktop: check before opening devices or FIFOs, then verify
++        // the actual file again. Never block if the name is swapped mid-open.
++        const name = posix.toPosixPath(path) catch return error.InvalidData;
++        var buf: [posix.PATH_MAX]u8 = undefined;
++        const resolved = std.c.realpath(&name, &buf) orelse return error.InvalidData;
++        const canonical = std.mem.span(resolved);
++        try checkImagePath(canonical);
++        var size: u64 = undefined;
++        const fd = pico_kitty_open(resolved, &size);
++        if (fd < 0) return error.InvalidData;
++        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
++        defer file.close(io);
++        var after: [posix.PATH_MAX]u8 = undefined;
++        const abs_path = validatedFilePath(io, file, &after) catch return error.InvalidData;
++        if (!std.mem.eql(u8, canonical, abs_path)) return error.InvalidData;
++
++        // An unmarked file can be read but is never eligible for removal.
++        const temporary = medium == .temporary_file and
++            std.mem.indexOf(u8, abs_path, "tty-graphics-protocol") != null and
++            try isPathInTempDir(io, alloc, self.temporary_directory.?, abs_path);
++        defer if (temporary) pico_kitty_remove(&name, fd);
++
++        // As with shared memory, even an implicit size has a known bound.
++        // Growing a buffer past it can exceed the host's per-image budget.
++        const range = try self.sourceRange(t, @intCast(size));
++        const data = try alloc.alloc(u8, range.end - range.start);
++        errdefer alloc.free(data);
++        const n = file.readPositionalAll(io, data, range.start) catch return error.InvalidData;
++        if (n != data.len) return error.InvalidData;
++        self.data = .fromOwnedSlice(data);
+     }
+
+@@ -485,4 +398,9 @@
+         }
+
++        try checkImagePath(path);
++        return path;
++    }
++
++    fn checkImagePath(path: []const u8) error{InvalidData}!void {
+         // This is logic copied directly from Kitty, mostly. This is really
+         // rough but it will catch obvious bad actors.
+@@ -494,6 +412,4 @@
+             return error.InvalidData;
+         }
+-
+-        return path;
+     }
+
+@@ -1125,5 +1041,5 @@
+     };
+
+-    const explicit = try loading.sharedMemoryRange(.{
++    const explicit = try loading.sourceRange(.{
+         .offset = 2,
+         .size = 3,
+@@ -1132,5 +1048,5 @@
+     try testing.expectEqual(@as(usize, 5), explicit.end);
+
+-    const implicit = try loading.sharedMemoryRange(.{
++    const implicit = try loading.sourceRange(.{
+         .offset = 2,
+     }, 5);
+@@ -1152,5 +1068,5 @@
+     try std.testing.expectError(
+         error.InvalidData,
+-        loading.sharedMemoryRange(.{ .offset = 4 }, 3),
++        loading.sourceRange(.{ .offset = 4 }, 3),
+     );
+ }
+@@ -1169,5 +1085,5 @@
+     try std.testing.expectError(
+         error.DimensionsTooLarge,
+-        loading.sharedMemoryRange(.{}, 1),
++        loading.sourceRange(.{}, 1),
+     );
+ }
+@@ -1404,5 +1320,5 @@
+ }
+
+-test "image load: temporary file without correct path" {
++test "image load: unmarked temporary file is read and retained" {
+     const testing = std.testing;
+     const alloc = testing.allocator;
+@@ -1433,10 +1349,12 @@
+     defer cmd.deinit(alloc);
+     var dir_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+-    try testing.expectError(error.TemporaryFileNotNamedCorrectly, LoadingImage.init(
++    var image = try LoadingImage.init(
+         io,
+         alloc,
+         &cmd,
+         .allWithTempDir(dir_path_buf[0..try tmp_dir.dir.realPath(testing.io, &dir_path_buf)]),
+-    ));
++    );
++    defer image.deinit(alloc);
++    try testing.expectEqualSlices(u8, data, image.data.items);
+
+     // Temporary file should still be there
+@@ -1444,5 +1362,5 @@
+ }
+
+-test "image load: temporary file outside directory prefix is rejected" {
++test "image load: temporary file outside directory is retained" {
+     const testing = std.testing;
+     const alloc = testing.allocator;
+@@ -1491,10 +1409,7 @@
+     };
+     defer cmd.deinit(alloc);
+-    try testing.expectError(
+-        error.TemporaryFileNotInTempDir,
+-        LoadingImage.init(io, alloc, &cmd, .allWithTempDir(trusted_path)),
+-    );
+-
+-    // Rejection must happen before temporary-file cleanup is armed.
++    var image = try LoadingImage.init(io, alloc, &cmd, .allWithTempDir(trusted_path));
++    defer image.deinit(alloc);
++    try testing.expectEqualSlices(u8, data, image.data.items);
+     try outside_dir.access(io, filename, .{});
+ }
+--- a/src/terminal/kitty/graphics_exec.zig
++++ b/src/terminal/kitty/graphics_exec.zig
+@@ -134,6 +134,12 @@
+
+     // Handle the quiet settings
+-    if (resp_) |resp| {
++    if (resp_) |response| {
++        var resp = response;
+         if (!resp.ok()) {
++            // Do not expose file existence, type, length or decoder diagnostics
++            // to the terminal peer. Preserve identifiers and quiet semantics.
++            if (cmd.transmission()) |t| {
++                if (t.medium != .direct) resp.message = "EBADF:Failed to read image file";
++            }
+             log.warn("erroneous kitty graphics response: {s}", .{resp.message});
+         }
