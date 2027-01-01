@@ -48,7 +48,7 @@ impl Desktop {
             Resume(source, token) => self.resume_session(source, token, w, cx)?,
             Edit(None) => self.edit_host(None, w, cx),
             Duplicate => {
-                let mut p = self.editor.as_ref().unwrap().profile.clone();
+                let mut p = self.editor.as_ref().unwrap().draft(cx)?;
                 p.name += " 副本";
                 p.address.credential.clear();
                 p.id = transport::session_id();
@@ -73,19 +73,30 @@ impl Desktop {
                     self.popup(Layer::Hosts, w, cx)
                 }
             }
+            CheckService => self.check_service(cx),
+            ChooseKey => self.choose_key(cx),
+            Reveal => self.editor.as_ref().unwrap().fields[5].update(cx, |f, cx| f.reveal(cx)),
             Jump => self.popup(Layer::Gateways, w, cx),
             SetJump(id) => {
-                self.editor
-                    .as_mut()
-                    .context("未打开服务器编辑器")?
-                    .profile
-                    .jump = id;
+                let e = self.editor.as_mut().context("未打开服务器编辑器")?;
+                if e.profile.jump != id {
+                    e.profile.jump = id;
+                    e.checking = None;
+                    e.service = None;
+                    self.check_service(cx);
+                }
                 self.popup(Layer::Host, w, cx);
             }
             Persist | Clear => {
                 let e = self.editor.as_mut().context("未打开服务器编辑器")?;
                 if matches!(op, Persist) {
                     e.profile.persistent = !e.profile.persistent;
+                    if e.profile.persistent {
+                        self.check_service(cx);
+                    } else {
+                        e.service = None;
+                        e.checking = None;
+                    }
                 } else {
                     e.clear = !e.clear;
                 }
@@ -93,6 +104,17 @@ impl Desktop {
             Install => {
                 if let Layer::Install(id) = &self.overlay {
                     let mut next = Settings::load()?;
+                    let e = self.editor.as_ref().context("未打开服务器编辑器")?;
+                    anyhow::ensure!(
+                        &e.profile.id == id
+                            && e.saved_route(&next, cx)
+                            && next.via(&e.profile) == self.settings.via(&e.profile),
+                        "连接配置已变更，请重新打开服务器配置并核对托管主机"
+                    );
+                    anyhow::ensure!(
+                        e.profile.jump.is_none() || !e.profile.address.user.is_empty(),
+                        "经跳板机保留会话需要填写目标用户名"
+                    );
                     let p = next
                         .servers
                         .iter_mut()

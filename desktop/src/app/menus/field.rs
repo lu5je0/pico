@@ -138,7 +138,9 @@ pub struct Field {
     scroll: Pixels,
     dragging: bool,
     password: bool,
+    revealed: bool,
     inline: bool,
+    pub(super) trailing_button: bool,
 }
 
 impl Field {
@@ -152,7 +154,9 @@ impl Field {
             scroll: px(0.),
             dragging: false,
             password: false,
+            revealed: false,
             inline: false,
+            trailing_button: false,
         }
     }
 
@@ -161,8 +165,8 @@ impl Field {
         field.editor.anchor = 0;
         field
     }
-    pub fn password(cx: &mut Context<Self>) -> Self {
-        let mut field = Self::new(String::new(), "留空保持原设置", cx);
+    pub fn password(saved: bool, cx: &mut Context<Self>) -> Self {
+        let mut field = Self::new(String::new(), if saved { "已保存" } else { "可选" }, cx);
         field.password = true;
         field
     }
@@ -179,6 +183,24 @@ impl Field {
 
     pub fn composing(&self) -> bool {
         self.editor.marked.is_some()
+    }
+
+    pub(super) fn set_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.editor = Editor::new(path);
+        cx.notify();
+    }
+
+    pub(super) fn reveal(&mut self, cx: &mut Context<Self>) {
+        self.revealed = !self.revealed;
+        cx.notify();
+    }
+
+    pub(super) fn masked(&self) -> bool {
+        self.password && !self.revealed
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.editor.text.is_empty()
     }
 
     pub fn value(&self) -> String {
@@ -249,7 +271,7 @@ impl Field {
 
     fn index_at(&self, x: Pixels) -> usize {
         let byte = self.line.closest_index_for_x(x - self.origin.x);
-        if self.password {
+        if self.masked() {
             return self.editor.unmasked_offset(byte);
         }
         let text = &self.editor.text;
@@ -298,7 +320,7 @@ impl Field {
     }
 
     fn x_at(&self, byte: usize) -> Pixels {
-        let offset = if self.password {
+        let offset = if self.masked() {
             self.editor.masked_offset(byte)
         } else {
             byte
@@ -325,7 +347,7 @@ impl Field {
         let empty = self.editor.text.is_empty();
         let text = if empty {
             self.placeholder.clone()
-        } else if self.password {
+        } else if self.masked() {
             MASK.repeat(self.editor.text.graphemes(true).count()).into()
         } else {
             self.editor.text.clone().into()
@@ -410,6 +432,7 @@ impl Render for Field {
                     .border_color(rgb(border))
                     .rounded(px(6.))
                     .px(px(9.))
+                    .when(self.trailing_button, |d| d.pr(px(35.)))
             })
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::key))

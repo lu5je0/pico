@@ -31,6 +31,13 @@ impl AssetSource for Icons {
             "local.svg" => {
                 "M4 4H20Q22 4 22 6V16Q22 18 20 18H4Q2 18 2 16V6Q2 4 4 4Z M8 21H16 M12 18V21 M6 8l3 3-3 3 M12 14h4"
             }
+            "laptop.svg" => "M4 17V6Q4 4 6 4H18Q20 4 20 6V17 M3 17h18l2 2q0 1-2 1H3q-2 0-2-1z",
+            "terminal.svg" => "M4 3h16q2 0 2 2v14q0 2-2 2H4q-2 0-2-2V5q0-2 2-2Z M2 8h20 M6 12l3 3-3 3 M12 18h5",
+            "route.svg" => "M2 12h20m-5-5 5 5-5 5",
+            "eye.svg" => "M2 12Q12-3 22 12Q12 27 2 12Z M15 12a3 3 0 1 0-6 0 3 3 0 1 0 6 0",
+            "eye-off.svg" => "M3 3l18 18 M6 6Q3 8 2 12Q8 22 16 18 M10 5Q17 4 22 12L19 16 M9 9a4 4 0 0 0 6 6",
+            "pulse.svg" => "M2 12h5l3-9 5 18 3-9h4",
+            "upload.svg" => "M12 16V3m-6 6 6-6 6 6M3 21h18",
             "via.svg" => "M4 5v7a3 3 0 0 0 3 3h13m-5-5 5 5-5 5",
             "close.svg" => "M5 5l14 14 M5 19L19 5",
             "hide.svg" => "M12 3v11 M7 9l5 5 5-5 M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4",

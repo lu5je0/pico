@@ -14,7 +14,7 @@ pub use rules::Preferences;
 pub const FONT: &str = "JetBrainsMonoNL Nerd Font Mono";
 pub const DEFAULT_PT: f32 = if cfg!(target_os = "macos") { 14. } else { 12.5 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub id: String,
     pub name: String,

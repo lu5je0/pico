@@ -23,7 +23,7 @@ pub(crate) mod cli;
 #[path = "discovery.rs"]
 mod discovery;
 pub(crate) mod mux;
-pub use discovery::{discover, stop_remote};
+pub use discovery::{ServiceInfo, ServiceState, discover, service_info, stop_remote};
 
 // Finder launches apps outside the user's login shell. Use the same system
 // OpenSSH for the master, gateway proxy and mux channels on macOS.

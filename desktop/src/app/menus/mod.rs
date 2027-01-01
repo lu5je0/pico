@@ -7,6 +7,7 @@ mod picker;
 mod profiles;
 mod recovery;
 mod render;
+mod server;
 
 use super::*;
 pub(super) use field::Field;
@@ -40,6 +41,7 @@ pub(super) enum Layer {
     Hosts,
     Host,
     Gateways,
+    Service,
     Appearance,
     SafeArea,
     Delete(String),
@@ -61,9 +63,10 @@ impl Layer {
                 Some(Self::TabMenu(key, anchor))
             }
             Self::Grouping(key, anchor) if !vertical_tabs => Some(Self::TabMenu(key, anchor)),
-            Self::Gateways => Some(Self::Host),
+            Self::Gateways | Self::Service | Self::Delete(_) => Some(Self::Host),
+            Self::Install(_) => Some(Self::Service),
             Self::Sessions | Self::Hosts | Self::Appearance => Some(Self::Settings),
-            Self::Host | Self::Install(_) | Self::Delete(_) => Some(Self::Hosts),
+            Self::Host => Some(Self::Hosts),
             Self::End(..) => Some(Self::Sessions),
             Self::SafeArea => Some(Self::Appearance),
             _ => None,
@@ -107,6 +110,8 @@ pub struct Editor {
     after_tab: Option<usize>,
     clear: bool,
     busy: bool,
+    service: Option<Result<transport::ServiceInfo>>,
+    checking: Option<Task<()>>,
 }
 
 #[derive(Clone)]
@@ -122,6 +127,9 @@ enum Op {
     Drop,
     Install,
     Persist,
+    ChooseKey,
+    Reveal,
+    CheckService,
     Jump,
     SetJump(Option<String>),
     Clear,
@@ -255,8 +263,8 @@ impl Desktop {
         self.keys.reset();
         self.prefix = false;
         let keep_editor = matches!(
-            (&self.overlay, &layer),
-            (Layer::Host, Layer::Gateways) | (Layer::Gateways, Layer::Host)
+            layer,
+            Layer::Host | Layer::Gateways | Layer::Service | Layer::Install(_) | Layer::Delete(_)
         );
         self.name_field = match &layer {
             Layer::Name(target, _) => {
@@ -288,6 +296,10 @@ impl Desktop {
         self.picker = (self.overlay == Layer::NewTab).then(|| self.new_tab_picker(w, cx));
         if let Some(field) = &self.name_field {
             field.read(cx).focus_handle(cx).focus(w);
+        } else if self.overlay == Layer::Host
+            && let Some(e) = &self.editor
+        {
+            e.fields[0].read(cx).focus_handle(cx).focus(w);
         } else if self.picker.is_none() {
             self.focus.focus(w);
         }
@@ -412,6 +424,18 @@ impl Desktop {
 mod control_tests {
     use super::{Layer, NameTarget, Op, Side};
     use gpui::{point, px};
+
+    #[test]
+    fn service_and_confirmation_return_to_the_editor() {
+        assert_eq!(
+            Layer::Install("h".into()).parent(false),
+            Some(Layer::Service)
+        );
+        for layer in [Layer::Service, Layer::Gateways, Layer::Delete("h".into())] {
+            assert_eq!(layer.parent(false), Some(Layer::Host));
+        }
+        assert_eq!(Layer::Host.parent(false), Some(Layer::Hosts));
+    }
 
     #[test]
     fn tab_submenus_keep_the_clicked_tab_and_pointer_on_back() {

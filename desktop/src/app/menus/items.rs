@@ -103,7 +103,7 @@ impl Desktop {
                 ));
                 rows.push(Item::new("paint", "外观", "", Go(Layer::Appearance)).section());
                 rows.push(
-                    Item::new("shell", "本地终端持久化", "", LocalPersistence)
+                    Item::new("shell", "保留本地会话", "", LocalPersistence)
                         .toggle(self.settings.local_persistence),
                 );
                 rows.push(Item::new("refresh", "重新加载配置", "R", Reload).section());
@@ -146,48 +146,27 @@ impl Desktop {
                     ));
                 }
             }
-            Layer::Host => {
+            Layer::Host => {}
+            Layer::Service => {
                 let e = self.editor.as_ref().unwrap();
-                let p = &e.profile;
-                let exists = self.settings.profile(&p.id).is_some();
-                rows.push(Item::new(
-                    "right",
-                    "跳板机",
-                    self.settings
-                        .via(p)
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("直连"),
-                    Jump,
-                ));
-                rows.push(Item::new("history", "持久化", "", Persist).toggle(p.persistent));
-                if !p.address.credential.is_empty() {
-                    rows.push(Item::new(
-                        "close",
-                        "清除已保存的密码",
-                        if e.clear { "保存后清除" } else { "保留" },
-                        Clear,
-                    ))
-                }
-                rows.push(Item::new("check", "保存", "Enter", Save(false)));
-                rows.push(Item::new("shell", "保存并连接", "", Save(true)));
-                if exists {
-                    rows.push(Item::new("copy", "复制服务器", "", Duplicate));
-                    rows.push(Item::new(
-                        "server",
-                        "安装或升级 pico-server",
-                        "已保存的配置",
-                        Go(Layer::Install(p.id.clone())),
-                    ));
-                    rows.push(Item::new(
-                        "close",
-                        "删除服务器",
+                rows.push(Item::new("pulse", "检查服务状态", "", CheckService));
+                rows.push(
+                    Item::new(
+                        "upload",
+                        e.install_label(),
                         "",
-                        Go(Layer::Delete(p.id.clone())),
-                    ));
-                }
+                        Go(Layer::Install(e.profile.id.clone())),
+                    )
+                    .section(),
+                );
             }
             Layer::Delete(_) => rows.push(Item::new("close", "确认删除", "", Drop)),
-            Layer::Install(_) => rows.push(Item::new("server", "安装并连接", "", Install)),
+            Layer::Install(_) => rows.push(Item::new(
+                "server",
+                format!("{}并连接", self.editor.as_ref().unwrap().install_label()),
+                "",
+                Install,
+            )),
             Layer::End(source, token) => {
                 rows.push(Item::new(
                     "close",
@@ -419,7 +398,7 @@ impl Desktop {
                 }
                 let close = Item::new("close", "关闭标签", "", Close(key));
                 if self.can_hide_tab(i, cx) {
-                    rows.push(Item::new("hide", "隐藏并保留会话", "", HideTab(key)).section());
+                    rows.push(Item::new("hide", "断开并保留会话", "", HideTab(key)).section());
                     rows.push(close);
                 } else {
                     rows.push(close.section());

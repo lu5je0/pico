@@ -3,20 +3,32 @@ use super::*;
 use crate::app::icons::icon;
 
 // Use the pane's route even if its saved profile changed after connecting.
-fn persistence_host(settings: &Settings, target: &Target) -> String {
+fn connection_details(
+    settings: &Settings,
+    target: &Target,
+    persistent: bool,
+    connected: bool,
+) -> String {
     let Target::Ssh { host, jump, .. } = target else {
         return String::new();
     };
-    let (role, owner) = match jump {
-        Some(gateway) => ("跳板机", gateway),
-        None => ("目标机", host),
+    let name = |host: &transport::SshHost| {
+        settings
+            .servers
+            .iter()
+            .find(|p| config::same_host(&p.address, host))
+            .map_or_else(|| host.host.clone(), |p| p.name.clone())
     };
-    let name = settings
-        .servers
-        .iter()
-        .find(|p| config::same_host(&p.address, owner))
-        .map_or(owner.host.as_str(), |p| p.name.as_str());
-    format!("持久化 · {role} {name}")
+    let mut path = vec!["本机".to_owned()];
+    path.extend(jump.iter().map(name));
+    path.push(name(host));
+    let mut details = path.join(" → ");
+    if persistent {
+        details.push_str(&format!("\n会话由 {} 保留", path[1]));
+    } else if connected {
+        details.push_str("\n普通 SSH");
+    }
+    details
 }
 
 impl Desktop {
@@ -45,7 +57,22 @@ impl Desktop {
             Layer::Gateways => ("选择跳板机", 5., 415.),
             Layer::GroupServers(_) => ("选择新标签的服务器", 5., 382.),
             Layer::Servers(x) => ("连接服务器", *x as f32 - 20., 382.),
-            Layer::Host => ("服务器配置", 5., 415.),
+            Layer::Host => {
+                let exists = self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| self.settings.profile(&e.profile.id).is_some());
+                (
+                    if exists {
+                        "编辑服务器"
+                    } else {
+                        "添加服务器"
+                    },
+                    5.,
+                    440.,
+                )
+            }
+            Layer::Service => ("会话服务", 5., 420.),
             Layer::Appearance => ("外观", 5., 350.),
             Layer::SafeArea => ("安全区", 5., 350.),
             Layer::Move => ("移到其他标签", 74., 300.),
@@ -65,7 +92,7 @@ impl Desktop {
             ),
             Layer::TabMenu(key, _) => ("tab-context-menu", tab_left(*key), 260.),
             Layer::Delete(_) => ("删除服务器", 5., 320.),
-            Layer::Install(_) => ("安装 pico-server", 5., 365.),
+            Layer::Install(_) => (self.editor.as_ref().unwrap().install_label(), 5., 395.),
             Layer::End(..) => ("结束会话", stroke + self.recovery_left(width, 365.), 365.),
             _ => ("切换标签", 74., 320.),
         };
@@ -86,33 +113,19 @@ impl Desktop {
                 };
                 let tab = &self.tabs[i];
                 let pane = tab.active.read(cx);
-                let mut label = if pane.id.is_some() {
-                    persistence_host(&self.settings, &pane.target)
-                } else {
-                    String::new()
-                };
+                let mut label = connection_details(
+                    &self.settings,
+                    &pane.target,
+                    pane.id.is_some(),
+                    pane.multiplex.is_some(),
+                );
                 if !label.is_empty() && !matches!(tab.root, Node::Leaf(_)) {
                     label.insert_str(0, "当前分屏 · ");
                 }
                 label
             }
-            Layer::Host if self.editor.as_ref().unwrap().profile.persistent => {
-                let profile = &self.editor.as_ref().unwrap().profile;
-                match self.settings.via(profile) {
-                    Some(gateway) => format!("持久化将由跳板机 {} 托管", gateway.name),
-                    None => "持久化将由目标机托管".into(),
-                }
-            }
-            Layer::Install(id) => self
-                .settings
-                .profile(id)
-                .map(|p| {
-                    format!(
-                        "将在 {} 的 ~/.local/bin 安装程序，通过 systemd 用户服务运行。",
-                        self.settings.via(p).unwrap_or(p).name
-                    )
-                })
-                .unwrap_or_default(),
+            Layer::Host | Layer::Service => String::new(),
+            Layer::Install(_) => self.editor.as_ref().unwrap().confirmation(&self.settings),
             Layer::Delete(id) => self
                 .settings
                 .profile(id)
@@ -184,6 +197,7 @@ impl Desktop {
             );
         let tab_menu = matches!(self.overlay, Layer::TabMenu(..));
         let appearance = self.overlay == Layer::Appearance;
+        let host = self.overlay == Layer::Host;
         let mut menu = div()
             .id(ElementId::Name(SharedString::from(menu_id)))
             .when(anchor.is_none(), |d| {
@@ -195,13 +209,13 @@ impl Desktop {
                 }
             })
             .w(px(size))
-            .max_h(px(
-                (height - if anchor.is_some() { 12. } else { 52. }).max(52.)
-            ))
+            .max_h(px((height
+                - if anchor.is_some() || host { 10. } else { 52. })
+            .max(52.)))
             .flex()
             .flex_col()
             .occlude()
-            .overflow_y_scroll()
+            .when(!host, |d| d.overflow_y_scroll())
             .p(px(if tab_menu { 5. } else { 7. }))
             .bg(rgb(0x2c2d2c))
             .text_color(rgb(0xe4e5e2))
@@ -267,27 +281,21 @@ impl Desktop {
                     .child(field.clone()),
             );
         }
-        if self.overlay == Layer::Host
-            && let Some(editor) = &self.editor
-        {
-            for (i, field) in editor.fields.iter().enumerate() {
-                menu = menu.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .p(px(4.))
-                        .h(px(41.))
+        if let Some(editor) = &self.editor {
+            match self.overlay {
+                Layer::Host => {
+                    menu = menu
                         .child(
                             div()
-                                .w(px(65.))
-                                .pl(px(6.))
-                                .text_size(px(13.))
-                                .text_color(rgb(0xc9c9c5))
-                                .child(["名称", "地址", "用户名", "端口", "私钥", "密码"][i]),
+                                .id("host-fields")
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(editor.host_form(&self.settings, cx)),
                         )
-                        .child(div().flex_1().min_w_0().h_full().child(field.clone())),
-                )
+                        .child(editor.host_buttons(&self.settings, cx))
+                }
+                Layer::Service => menu = menu.child(editor.service_details(&self.settings)),
+                _ => {}
             }
         }
         let divider = || {
@@ -298,7 +306,7 @@ impl Desktop {
                 .h(px(1.))
                 .bg(rgb(0x434442))
         };
-        if !tab_menu {
+        if !tab_menu && self.overlay != Layer::Host {
             menu = menu.child(divider());
         }
         for (idx, r) in rows.into_iter().enumerate() {
@@ -320,10 +328,11 @@ impl Desktop {
                     Layer::Hosts
                         | Layer::Sessions
                         | Layer::Appearance
+                        | Layer::Install(_)
                         | Layer::SafeArea
                         | Layer::MoveGroup(..)
                         | Layer::Grouping(..)
-                )
+                ) | Op::CheckService
             );
             let shortcut = matches!(r.op, Op::Reload | Op::Split(..));
             let badge = matches!(r.op, Op::Go(Layer::Sessions)) && self.session_dot(cx).is_some();
@@ -472,7 +481,7 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{Relay, Settings, persistence_host, transport};
+    use super::{Relay, Settings, connection_details, transport};
 
     #[test]
     fn active_session_host_survives_route_edits() {
@@ -489,16 +498,27 @@ mod tests {
                 .unwrap()
         };
         let existing = route(&settings);
+        assert_eq!(
+            connection_details(&settings, &existing, false, false),
+            "本机 → gateway → box"
+        );
+        assert_eq!(
+            connection_details(&settings, &existing, false, true),
+            "本机 → gateway → box\n普通 SSH"
+        );
         settings.servers[1].jump = None;
         assert_eq!(
-            persistence_host(&settings, &existing),
-            "持久化 · 跳板机 gateway"
+            connection_details(&settings, &existing, true, true),
+            "本机 → gateway → box\n会话由 gateway 保留"
         );
         assert_eq!(
-            persistence_host(&settings, &route(&settings)),
-            "持久化 · 目标机 box"
+            connection_details(&settings, &route(&settings), true, true),
+            "本机 → box\n会话由 box 保留"
         );
         settings.servers[0].address.host = "new".into();
-        assert_eq!(persistence_host(&settings, &existing), "持久化 · 跳板机 gw");
+        assert_eq!(
+            connection_details(&settings, &existing, true, true),
+            "本机 → gw → box\n会话由 gw 保留"
+        );
     }
 }

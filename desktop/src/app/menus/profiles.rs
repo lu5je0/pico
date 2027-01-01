@@ -3,6 +3,48 @@ use super::*;
 use crate::{config::same_host, transport::SshHost};
 use anyhow::Context as _;
 
+impl Editor {
+    pub(super) fn draft(&self, cx: &App) -> Result<Profile> {
+        let mut p = self.profile.clone();
+        let get = |i: usize| self.fields[i].read(cx).value().trim().to_owned();
+        p.name = get(0);
+        let port = get(3);
+        let mut a = SshHost {
+            host: get(1),
+            user: get(2),
+            identity: get(4),
+            port: if port.is_empty() {
+                0
+            } else {
+                port.parse::<u16>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .context("请输入 1–65535 之间的端口")?
+            },
+            ..Default::default()
+        };
+        let old = p.address;
+        if same_host(&old, &a) && !self.clear {
+            a.credential = old.credential.clone()
+        }
+        p.address = a;
+        Ok(p)
+    }
+
+    // Installation connects using the saved route. The confirmation may enable
+    // session retention, but must never silently discard other draft changes.
+    pub(super) fn saved_route(&self, settings: &Settings, cx: &App) -> bool {
+        let Some(saved) = settings.profile(&self.profile.id) else {
+            return false;
+        };
+        self.fields[5].read(cx).is_empty()
+            && self.draft(cx).is_ok_and(|mut draft| {
+                draft.persistent = saved.persistent;
+                draft == *saved
+            })
+    }
+}
+
 impl Desktop {
     // Keep the source identity, not its position: a different tab may exit
     // while the server picker or credential dialog is open.
@@ -53,20 +95,26 @@ impl Desktop {
         for (s, hint) in [
             (p.name.clone(), "名称"),
             (a.host.clone(), "主机地址或 SSH 别名"),
-            (a.user.clone(), "用户名 · 默认使用 SSH 配置"),
+            (a.user.clone(), "默认使用 SSH 配置"),
             (
                 if a.port == 0 {
                     String::new()
                 } else {
                     a.port.to_string()
                 },
-                "端口 · 默认 22",
+                "默认 22",
             ),
-            (a.identity.clone(), "私钥路径 · 可选"),
+            (a.identity.clone(), "选择文件或输入路径（可选）"),
         ] {
             fields.push(cx.new(|cx| Field::new(s, hint, cx)))
         }
-        fields.push(cx.new(Field::password));
+        fields.push(cx.new(|cx| Field::password(!a.credential.is_empty(), cx)));
+        for field in &fields[4..] {
+            field.update(cx, |f, _| f.trailing_button = true);
+        }
+        for field in &fields {
+            cx.observe(field, |_, _, cx| cx.notify()).detach();
+        }
         fields[0].read(cx).focus_handle(cx).focus(w);
         self.editor = Some(Editor {
             fields,
@@ -74,7 +122,71 @@ impl Desktop {
             after_tab,
             clear: false,
             busy: false,
+            checking: None,
+            service: None,
         });
+        self.check_service(cx);
+    }
+
+    pub(super) fn check_service(&mut self, cx: &mut Context<Self>) {
+        let e = self.editor.as_mut().unwrap();
+        if !e.profile.persistent || !e.saved_route(&self.settings, cx) || e.checking.is_some() {
+            return;
+        }
+        let owner = self
+            .settings
+            .via(&e.profile)
+            .unwrap_or(&e.profile)
+            .address
+            .clone();
+        // Closing the editor or changing route drops this task, so a late
+        // result cannot overwrite a different host's status.
+        e.checking = Some(cx.spawn(async move |desktop, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { transport::service_info(&owner) })
+                .await;
+            let _ = desktop.update(cx, |s, cx| {
+                if let Some(e) = &mut s.editor {
+                    e.service = Some(result);
+                    e.checking = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn choose_key(&self, cx: &mut Context<Self>) {
+        let field = self.editor.as_ref().unwrap().fields[4].clone();
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择私钥".into()),
+        });
+        cx.spawn(async move |desktop, cx| {
+            let path: Result<_> =
+                async { Ok(picker.await??.and_then(|paths| paths.into_iter().next())) }.await;
+            let _ = desktop.update(cx, |s, cx| {
+                if !s
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.fields[4] == field && !e.busy)
+                {
+                    return;
+                }
+                match path {
+                    Ok(Some(path)) => match path.to_str() {
+                        Some(path) => field.update(cx, |f, cx| f.set_path(path, cx)),
+                        None => s.message = "私钥路径不是有效的 UTF-8".into(),
+                    },
+                    Ok(None) => return,
+                    Err(err) => s.message = format!("选择私钥失败，{err}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     pub(super) fn save_host(
         &mut self,
@@ -83,32 +195,11 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let e = self.editor.as_mut().unwrap();
-        let mut p = e.profile.clone();
-        let get = |i: usize| e.fields[i].read(cx).value().trim().to_owned();
-        p.name = get(0);
-        let port = get(3);
-        let mut a = SshHost {
-            host: get(1),
-            user: get(2),
-            identity: get(4),
-            port: if port.is_empty() {
-                0
-            } else {
-                port.parse::<u16>()
-                    .ok()
-                    .filter(|&n| n > 0)
-                    .context("请输入 1–65535 之间的端口")?
-            },
-            ..Default::default()
-        };
-        let old = p.address;
+        let mut p = e.draft(cx)?;
+        let old = e.profile.address.clone();
         let password = e.fields[5].read(cx).value();
-        if same_host(&old, &a) && !e.clear {
-            a.credential = old.credential.clone()
-        }
-        p.address = a;
         if p.persistent && p.jump.is_some() && p.address.user.is_empty() {
-            anyhow::bail!("跳板持久会话需要填写目标用户名")
+            anyhow::bail!("经跳板机保留会话需要填写目标用户名")
         }
         let mut settings = Settings::load()?;
         let changed = !password.is_empty() || old.credential != p.address.credential;

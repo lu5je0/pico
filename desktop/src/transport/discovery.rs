@@ -78,9 +78,8 @@ pub fn stop_remote(target: &Target, id: &str) -> Result<()> {
     Ok(())
 }
 
-// Run both operations over one authenticated control socket. No interactive
-// terminal, password prompt, installer, or fallback shell for a stop request.
-fn inspect(first: &SshHost, stop: Option<Stop<'_>>) -> Result<Vec<RemoteSession>> {
+// The control master and query permit must outlive every channel on this login.
+fn with_login<T>(first: &SshHost, query: impl FnOnce(&Control, Instant) -> Result<T>) -> Result<T> {
     validate(first, None, &Relay::Off)?;
     let deadline = Instant::now() + Duration::from_secs(8);
     let _permit = Permit::acquire(deadline)?;
@@ -105,33 +104,103 @@ fn inspect(first: &SshHost, stop: Option<Stop<'_>>) -> Result<Vec<RemoteSession>
         credentials::authenticated(first);
     }
     drop(helper);
-    let request = |cmd: &str, input: &[u8]| {
-        linux::execute(None, control.channel(false, Some(cmd)), input, deadline)
-    };
-    let (_, state) = control.probe(request)?;
-    ensure!(
-        matches!(state.as_str(), "RELAY_READY" | "RELAY_SHARED"),
-        "服务器未启用共享会话"
-    );
-    let rows = parse(&request(
-        if stop.is_some() { LIST } else { GROUP_LIST },
-        &[],
-    )?)?;
-    if let Some(Stop {
-        host,
-        via,
-        id,
-        selected,
-    }) = stop
-    {
-        if verify_session(&rows, host, via, id, selected)? {
-            request(
-                &format!(r#"exec "$HOME/.local/bin/pico-server" end {id}"#),
-                &[],
+    query(&control, deadline)
+}
+
+pub struct ServiceInfo {
+    pub user: String,
+    pub state: ServiceState,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ServiceState {
+    Missing,
+    Unavailable,
+    Running {
+        installed_version: Option<String>,
+        legacy: bool,
+    },
+}
+
+// Only a verified, responding executable may be asked for its version.
+// RELAY_INSTALL alone cannot distinguish a missing file from a stopped or unknown binary.
+pub fn service_info(first: &SshHost) -> Result<ServiceInfo> {
+    with_login(first, |control, deadline| {
+        let request = |cmd: &str, input: &[u8]| {
+            linux::execute(None, control.channel(false, Some(cmd)), input, deadline)
+        };
+        let (_, status) = control.probe(request)?;
+        let state = service_state(&status, |cmd| request(cmd, &[]))?;
+        let user = request("id -un", &[])?;
+        ensure!(
+            !user.is_empty() && !user.chars().any(char::is_control),
+            "无法确认登录账号"
+        );
+        Ok(ServiceInfo { user, state })
+    })
+}
+
+fn service_state(status: &str, request: impl Fn(&str) -> Result<String>) -> Result<ServiceState> {
+    match status {
+        "RELAY_INSTALL" => {
+            let exists = request(
+                r#"for f in "$HOME/.local/bin/pico-server" "$HOME/.local/bin/relay-server"; do if [ -e "$f" ] || [ -L "$f" ]; then echo present; exit 0; fi; done; echo missing"#,
             )?;
+            match exists.as_str() {
+                "missing" => Ok(ServiceState::Missing),
+                "present" => Ok(ServiceState::Unavailable),
+                _ => anyhow::bail!("无法确认服务安装状态"),
+            }
         }
+        "RELAY_READY" | "RELAY_SHARED" | "RELAY_LEGACY" | "RELAY_DIRECT" => {
+            let version =
+                request(r#""$HOME/.local/bin/pico-server" version 2>/dev/null || echo unknown"#)?;
+            let installed_version = version
+                .split_whitespace()
+                .last()
+                .filter(|v| v.len() <= 32 && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+                .map(str::to_owned);
+            Ok(ServiceState::Running {
+                installed_version,
+                legacy: status != "RELAY_READY",
+            })
+        }
+        _ => anyhow::bail!("无法确认会话服务状态"),
     }
-    Ok(rows)
+}
+
+// Run both operations over one authenticated control socket. No interactive
+// terminal, password prompt, installer, or fallback shell for a stop request.
+fn inspect(first: &SshHost, stop: Option<Stop<'_>>) -> Result<Vec<RemoteSession>> {
+    with_login(first, |control, deadline| {
+        let request = |cmd: &str, input: &[u8]| {
+            linux::execute(None, control.channel(false, Some(cmd)), input, deadline)
+        };
+        let (_, state) = control.probe(request)?;
+        ensure!(
+            matches!(state.as_str(), "RELAY_READY" | "RELAY_SHARED"),
+            "服务器未启用共享会话"
+        );
+        let rows = parse(&request(
+            if stop.is_some() { LIST } else { GROUP_LIST },
+            &[],
+        )?)?;
+        if let Some(Stop {
+            host,
+            via,
+            id,
+            selected,
+        }) = stop
+        {
+            if verify_session(&rows, host, via, id, selected)? {
+                request(
+                    &format!(r#"exec "$HOME/.local/bin/pico-server" end {id}"#),
+                    &[],
+                )?;
+            }
+        }
+        Ok(rows)
+    })
 }
 
 pub(super) fn verify_session(
@@ -168,6 +237,55 @@ pub(super) fn after_attach(worker: &Worker, control: &Control) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn service_probe_never_runs_unverified_programs() {
+        for (reply, expected) in [
+            ("missing", ServiceState::Missing),
+            ("present", ServiceState::Unavailable),
+        ] {
+            let state = service_state("RELAY_INSTALL", |cmd| {
+                assert!(cmd.contains("[ -e"));
+                assert!(!cmd.contains(" version"));
+                Ok(reply.to_owned())
+            })
+            .unwrap();
+            assert_eq!(state, expected);
+        }
+        assert!(service_state("RELAY_INSTALL", |_| Ok("unexpected".into())).is_err());
+        assert!(service_state("RELAY_INSTALL", |_| anyhow::bail!("SSH closed")).is_err());
+        assert!(service_state("unexpected", |_| panic!()).is_err());
+    }
+
+    #[test]
+    fn installed_version_does_not_determine_running_capabilities() {
+        for state in [
+            "RELAY_READY",
+            "RELAY_SHARED",
+            "RELAY_LEGACY",
+            "RELAY_DIRECT",
+        ] {
+            let result = service_state(state, |cmd| {
+                assert!(cmd.contains(" version"));
+                Ok("pico-server 1.3.13".into())
+            })
+            .unwrap();
+            assert_eq!(
+                result,
+                ServiceState::Running {
+                    installed_version: Some("1.3.13".into()),
+                    legacy: state != "RELAY_READY",
+                }
+            );
+        }
+        assert_eq!(
+            service_state("RELAY_DIRECT", |_| Ok("unknown".into())).unwrap(),
+            ServiceState::Running {
+                installed_version: None,
+                legacy: true
+            }
+        );
+    }
 
     #[test]
     fn validates_routes_before_resume() {
