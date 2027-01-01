@@ -258,6 +258,8 @@ Linux 通过会话总线为每个窗口单独导出 `com.canonical.dbusmenu`。X
 
 如果一行的首尾底色相同，且该色覆盖至少 90% 的单元格，这一行的底色会向左右延伸到分屏边缘。多行输入框逐行判断，文字和光标位置不变。光标、pico 选区、输入法和图片不参与取色。关闭后留白使用固定底色。
 
+「外观 → 分屏动画」对应 `split_animation`，默认开启。打开和关闭分屏的动画均为 80 毫秒。关闭开关后，分屏布局立即切换。菜单会将选择保存到 `config.toml`。
+
 「外观 → 垂直同步」使用 `vsync` 控制。默认关闭，优先降低按键回显延迟。开启后 Linux 使用 Vulkan FIFO，macOS 启用 Metal 图层同步。关闭时 Linux 优先使用 MAILBOX，实际呈现节奏仍受驱动和桌面合成器影响。macOS 在未配置此选项时也可用环境变量 `PICO_METAL_VSYNC=1` 默认开启。
 
 ### 按主机和屏幕配置
@@ -271,6 +273,7 @@ padding = 0
 mouse_hide_wait = 3.0
 adaptive_background = true
 step_resize = true
+split_animation = true
 safe_area = { top = 0, right = 0, bottom = 0, left = 0 }
 
 [[rules]]
@@ -284,7 +287,7 @@ font_size = 13
 vsync = true
 ```
 
-- 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`mouse_hide_wait`、`adaptive_background`、`safe_area`、`border`、`step_resize`、`vsync` 和 `local_persistence`。
+- 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`mouse_hide_wait`、`adaptive_background`、`safe_area`、`border`、`step_resize`、`split_animation`、`vsync` 和 `local_persistence`。
 - `mouse_hide_wait` 只控制终端区域的鼠标指针。正数表示鼠标闲置多少秒后隐藏，默认 `3.0`，打字不会重新计时。设为 `0` 关闭自动隐藏，设为负数（如 `-1`）则在按键或输入法输入时立即隐藏。移动、点击或滚动鼠标都会重新显示指针。
 - 同一条规则的条件需全部满足。省略的条件不限，数组内任意值匹配即可。`host` 匹配本机短主机名，忽略大小写，与 SSH 目标无关。`os` 可选 `linux` 或 `macos`。
 - `screen = "main"` 指内置屏，`"external"` 指外接屏，和主屏幕设置无关。macOS 使用系统的内置标记，Linux 将 eDP、LVDS、DSI 接口识别为内置屏。无法获得屏幕信息时仅匹配不限制屏幕的规则。Wayland 跨屏时，在窗口完全离开原屏幕后切换。

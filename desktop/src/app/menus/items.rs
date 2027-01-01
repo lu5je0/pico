@@ -234,6 +234,7 @@ impl Desktop {
                         .toggle(s.step_resize)
                         .section(),
                 );
+                rows.push(Item::new("", "分屏动画", "", SplitAnimation).toggle(s.split_animation));
                 rows.push(Item::new("", "垂直同步", "", Vsync).toggle(s.vsync));
             }
             Layer::SafeArea => {

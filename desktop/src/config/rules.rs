@@ -19,6 +19,7 @@ pub struct Preferences {
     pub tab_font_size: f32,
     pub safe_area: Insets,
     pub step_resize: bool,
+    pub split_animation: bool,
     pub vsync: bool,
     pub local_persistence: bool,
     pub padding: f32,
@@ -34,6 +35,7 @@ impl Default for Preferences {
             tab_font_size: if cfg!(target_os = "macos") { 12. } else { 14. },
             safe_area: Insets::default(),
             step_resize: true,
+            split_animation: true,
             vsync: cfg!(target_os = "macos")
                 && env::var_os("PICO_METAL_VSYNC").as_deref() == Some(std::ffi::OsStr::new("1")),
             local_persistence: true,
@@ -346,6 +348,7 @@ impl Rules {
         for (key, before, after) in [
             ("vsync", old.vsync, new.vsync),
             ("step_resize", old.step_resize, new.step_resize),
+            ("split_animation", old.split_animation, new.split_animation),
             (
                 "adaptive_background",
                 old.adaptive_background,
@@ -413,6 +416,29 @@ padding = 3
         assert_eq!(external.safe_area.right, 2.);
         assert_eq!(rules.resolve(None).font_size, 12.5);
         assert_eq!(rules.resolve(Some(true)), main);
+        Ok(())
+    }
+    #[test]
+    fn split_animation_saves_to_the_matching_rule_or_global_default() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[[rules]]\nwhen={screen='main'}\nsplit_animation=true # laptop\n",
+        )?;
+        let rules = Rules::load(dir.path())?;
+        let mut external = rules.resolve(Some(false));
+        assert!(external.split_animation);
+        external.split_animation = false;
+        rules.save(dir.path(), Some(false), &external)?;
+        let rules = Rules::load(dir.path())?;
+        assert!(!rules.resolve(None).split_animation);
+        let mut main = rules.resolve(Some(true));
+        assert!(main.split_animation);
+        main.split_animation = false;
+        rules.save(dir.path(), Some(true), &main)?;
+        assert!(fs::read_to_string(path)?.contains("split_animation=false # laptop"));
+        assert!(!Rules::load(dir.path())?.resolve(Some(true)).split_animation);
         Ok(())
     }
     #[test]

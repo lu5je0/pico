@@ -147,6 +147,7 @@ enum Op {
     SaveName,
     SidebarWidth(u16),
     StepResize,
+    SplitAnimation,
     Vsync,
     LocalPersistence,
     Resume(SessionSource, String),

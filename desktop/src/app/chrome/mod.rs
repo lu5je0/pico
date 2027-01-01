@@ -4,6 +4,7 @@ mod resize;
 mod sidebar;
 pub(super) use sidebar::{Host, Sidebar};
 mod splits;
+pub(super) use splits::SplitMotion;
 mod tabs;
 
 use super::*;
@@ -407,6 +408,7 @@ impl Render for Desktop {
         let bar = self
             .bar(width, side_width, w, cx)
             .rounded_t(px((radius - 1.0_f32).max(0.)));
+        self.advance_split(w);
         let deck = self.paint_tree(
             &self.tabs[self.tab].root,
             vec![],

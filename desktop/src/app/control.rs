@@ -90,6 +90,9 @@ impl Desktop {
                         split.before,
                         split.size,
                     );
+                    if self.settings.split_animation && (index == self.tab || !open.keep_focus) {
+                        self.split_motion = chrome::SplitMotion::open(&self.tabs[index], &view);
+                    }
                     if !open.keep_focus {
                         self.tabs[index].active = view;
                         self.switch(index, w, cx)

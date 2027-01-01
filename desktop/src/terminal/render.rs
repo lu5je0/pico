@@ -328,6 +328,11 @@ impl Pane {
                 .detach();
                 return None;
             }
+            // Several paints can precede the first compositor placement.
+            // An unfocused window still starts via the bounded timer above.
+            if !w.is_window_active() {
+                return None;
+            }
             self.start(cx);
         }
         let fit = if self.viewport.is_some() {
@@ -339,6 +344,8 @@ impl Pane {
         } else {
             1.
         };
+        // The display transform never changes the PTY or remote grid size.
+        let fit = fit * self.presentation_scale;
         let (cw, ch, fs) = (cw * fit, ch * fit, fs * fit);
         let (view_cols, view_rows) = self.canvas_size();
         let (used_w, used_h) = (cw * view_cols as f32, ch * view_rows as f32);
@@ -363,7 +370,6 @@ impl Pane {
         );
         // Cell hit testing, Kitty graphics, composition and text all use one origin.
         self.bounds = area;
-        let zoom = zoom / fit;
         self.cell = (cw, ch);
         let focused = self.focus.is_focused(w) && w.is_window_active();
         let copying = self.copy_mode.is_some();
@@ -383,6 +389,211 @@ impl Pane {
         let cursor = frame.cursor_span(focused, !self.preedit.is_empty());
         self.textures
             .sync(&frame.images, |image| cx.drop_image(image, Some(w)));
+        // Keep the last anchor only while the insertion point is outside the viewport.
+        if let Some((x, y)) = frame.ime_cell() {
+            let next = Bounds::new(
+                area.origin + point(px(cw * x as f32), px(ch * y as f32)),
+                size(px(cw), px(ch)),
+            );
+            if focused && (!self.ime_focused || self.ime != next) {
+                w.invalidate_character_coordinates();
+            }
+            self.ime = next;
+        }
+        self.ime_focused = focused;
+        let covered = GridPaint {
+            glyphs: &mut self.glyphs,
+            vt: (!copying).then_some(&mut self.vt),
+            grid: self.grid,
+            selection: self.selection,
+            link_hover: self.link_hover.as_ref(),
+            fallback_font: self.fallback_font.as_deref(),
+        }
+        .draw(frame, area, (fs, cw, ch, fit), focused, cursor, w, cx);
+        if !self.preedit.is_empty() && self.preedit.is_ascii() {
+            let base = font(FONT);
+            self.glyphs.prepare(
+                fs,
+                cw,
+                ch,
+                w.scale_factor(),
+                fit,
+                self.fallback_font.as_deref(),
+            );
+            let mut r = self.ime;
+            r.size.width = px(cw * self.preedit.len() as f32);
+            r.origin.x = r.left().min(area.right() - r.size.width).max(area.left());
+            w.paint_quad(fill(r, rgb(0xebdcb2)));
+            for (i, _) in self.preedit.char_indices() {
+                self.glyphs.paint(
+                    &self.preedit[i..i + 1],
+                    0,
+                    &base,
+                    r.origin + point(px(i as f32 * cw), px(0.)),
+                    None,
+                    (PAPER, 0xebdcb2),
+                    w,
+                    cx,
+                );
+            }
+        } else if !self.preedit.is_empty() {
+            let run = TextRun {
+                len: self.preedit.len(),
+                font: font(FONT),
+                color: rgb(PAPER).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line =
+                w.text_system()
+                    .shape_line(self.preedit.clone().into(), px(fs), &[run], None);
+            let mut r = self.ime;
+            r.size.width = line.width + px(5.);
+            r.origin.x = r.left().min(area.right() - r.size.width).max(area.left());
+            w.paint_quad(fill(r, rgb(0xebdcb2)));
+            let _ = line.paint(r.origin + point(px(2.), px(0.)), px(ch), w, cx);
+        }
+        self.adaptive_background.then(|| {
+            if covered {
+                MarginColors::solid(frame.margins.base)
+            } else {
+                frame.margins.clone()
+            }
+        })
+    }
+
+    // Retain only the displayed cells and their visual resources. A closing
+    // animation must never keep the PTY, SSH lease or input handlers alive.
+    pub(crate) fn snapshot(&mut self, cx: &mut Context<Self>) -> Option<Entity<FrozenPane>> {
+        if self.bounds.is_empty() {
+            return None;
+        }
+        let (cols, rows) = self.canvas_size();
+        let frame = if let Some(mode) = &mut self.copy_mode {
+            mode.frame(cols, rows).clone()
+        } else {
+            self.frame.take().unwrap_or_else(|| self.vt.frame())
+        };
+        let image = FrozenPane {
+            frame,
+            grid: self.grid,
+            cell: self.cell,
+            initial_scale: self.presentation_scale,
+            offset: self.grid_offset,
+            pt: self.pt,
+            fallback: self.fallback_font.clone(),
+            selection: self.selection,
+            adaptive: self.adaptive_background,
+            glyphs: std::mem::take(&mut self.glyphs),
+            textures: std::mem::take(&mut self.textures),
+        };
+        Some(cx.new(|cx| {
+            cx.on_release(|pane: &mut FrozenPane, cx| pane.textures.release(cx))
+                .detach();
+            image
+        }))
+    }
+}
+
+pub(crate) struct FrozenPane {
+    initial_scale: f32,
+    frame: Frame,
+    grid: (u16, u16, u16, u16),
+    cell: (f32, f32),
+    offset: Point<Pixels>,
+    pt: f32,
+    fallback: Option<String>,
+    selection: Option<(usize, usize)>,
+    adaptive: bool,
+    glyphs: GlyphCache,
+    textures: Textures,
+}
+
+impl FrozenPane {
+    pub(crate) fn element(image: Entity<Self>, scale: f32) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, w, cx| {
+                image.update(cx, |s, cx| {
+                    let ratio = scale / s.initial_scale;
+                    let (cw, ch) = (s.cell.0 * ratio, s.cell.1 * ratio);
+                    let (fs, width, _) = super::geometry::cell_metrics(s.pt, w.scale_factor());
+                    let fit = cw / width;
+                    let area = Bounds::new(
+                        bounds.origin
+                            + s.offset
+                            + point(
+                                px((s.cell.0 - cw) * s.frame.cols as f32 * 0.5),
+                                px((s.cell.1 - ch) * s.frame.rows as f32 * 0.5),
+                            ),
+                        size(px(cw * s.frame.cols as f32), px(ch * s.frame.rows as f32)),
+                    );
+                    let covered = w.with_content_mask(Some(ContentMask { bounds: area }), |w| {
+                        GridPaint {
+                            glyphs: &mut s.glyphs,
+                            vt: None,
+                            grid: s.grid,
+                            selection: s.selection,
+                            link_hover: None,
+                            fallback_font: s.fallback.as_deref(),
+                        }
+                        .draw(
+                            &s.frame,
+                            area,
+                            (fs * fit, cw, ch, fit),
+                            false,
+                            None,
+                            w,
+                            cx,
+                        )
+                    });
+                    if s.adaptive {
+                        if covered {
+                            paint_margins(
+                                area,
+                                ch,
+                                w,
+                                area,
+                                &MarginColors::solid(s.frame.margins.base),
+                            );
+                        } else {
+                            paint_margins(area, ch, w, area, &s.frame.margins);
+                        }
+                    }
+                });
+            },
+        )
+        .size_full()
+    }
+}
+
+struct GridPaint<'a> {
+    glyphs: &'a mut GlyphCache,
+    vt: Option<&'a mut Terminal>,
+    grid: (u16, u16, u16, u16),
+    selection: Option<(usize, usize)>,
+    link_hover: Option<&'a std::ops::Range<usize>>,
+    fallback_font: Option<&'a str>,
+}
+
+impl GridPaint<'_> {
+    fn draw(
+        &mut self,
+        frame: &Frame,
+        area: Bounds<Pixels>,
+        (fs, cw, ch, fit): (f32, f32, f32, f32),
+        focused: bool,
+        cursor: Option<vt::CursorSpan>,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        // A clipped pane may expose only the padding. GPUI
+        // doesn't open a glyph layer for a completely clipped grid.
+        if area.intersect(&w.content_mask().bounds).is_empty() {
+            return false;
+        }
+        let zoom = w.scale_factor().max(1.) / fit;
         let images = |window: &mut Window, lo: i32, hi: i32| {
             for img in frame.images.iter().filter(|img| (lo..=hi).contains(&img.z)) {
                 draw_image(window, img, area.origin, zoom);
@@ -402,15 +613,6 @@ impl Pane {
         let rect =
             |x: usize, y: usize, n: usize| Bounds::new(pos(x, y), size(px(cw * n as f32), px(ch)));
         let base = font(FONT);
-        // Keep the last anchor only while the insertion point is outside the viewport.
-        if let Some((x, y)) = frame.ime_cell() {
-            let next = rect(x, y, 1);
-            if focused && (!self.ime_focused || self.ime != next) {
-                w.invalidate_character_coordinates();
-            }
-            self.ime = next;
-        }
-        self.ime_focused = focused;
         if !covered {
             images(w, i32::MIN, -1073741825);
             let mut bold = base.clone();
@@ -479,14 +681,8 @@ impl Pane {
             if let Some(span) = cursor {
                 paint_cursor(span, 0xecdbb2);
             }
-            self.glyphs.prepare(
-                fs,
-                cw,
-                ch,
-                w.scale_factor(),
-                fit,
-                self.fallback_font.as_deref(),
-            );
+            self.glyphs
+                .prepare(fs, cw, ch, w.scale_factor(), fit, self.fallback_font);
             let layout = (area, cw, cols);
             if self.glyphs.layout != Some(layout) {
                 self.glyphs.rows.clear();
@@ -499,15 +695,13 @@ impl Pane {
             // underneath it and positive-z Kitty graphics above it.
             w.paint_layer(area, |w| {
                 for (y, cells) in frame.cells.chunks(cols).enumerate() {
-                    let (damage, shifted) = if copying {
-                        (RowDamage::ALL, false)
-                    } else {
-                        self.vt.take_damage(y)
-                    };
+                    let (damage, shifted) = self
+                        .vt
+                        .as_deref_mut()
+                        .map_or((RowDamage::ALL, false), |vt| vt.take_damage(y));
                     // Do not replay a selection, cursor or hovered link as plain text.
                     let link = self
                         .link_hover
-                        .as_ref()
                         .filter(|s| s.start < (y + 1) * cols && s.end > y * cols);
                     let transient = link.is_some()
                         || cursor.is_some_and(|c| c.y == y && c.kind == CursorKind::Block)
@@ -618,79 +812,36 @@ impl Pane {
             });
             images(w, 0, i32::MAX);
         }
-        if !self.preedit.is_empty() && self.preedit.is_ascii() {
-            self.glyphs.prepare(
-                fs,
-                cw,
-                ch,
-                w.scale_factor(),
-                fit,
-                self.fallback_font.as_deref(),
-            );
-            let mut r = self.ime;
-            r.size.width = px(cw * self.preedit.len() as f32);
-            r.origin.x = r.left().min(area.right() - r.size.width).max(area.left());
-            w.paint_quad(fill(r, rgb(0xebdcb2)));
-            for (i, _) in self.preedit.char_indices() {
-                self.glyphs.paint(
-                    &self.preedit[i..i + 1],
-                    0,
-                    &base,
-                    r.origin + point(px(i as f32 * cw), px(0.)),
-                    None,
-                    (PAPER, 0xebdcb2),
-                    w,
-                    cx,
-                );
-            }
-        } else if !self.preedit.is_empty() {
-            let run = TextRun {
-                len: self.preedit.len(),
-                font: base,
-                color: rgb(PAPER).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line =
-                w.text_system()
-                    .shape_line(self.preedit.clone().into(), px(fs), &[run], None);
-            let mut r = self.ime;
-            r.size.width = line.width + px(5.);
-            r.origin.x = r.left().min(area.right() - r.size.width).max(area.left());
-            w.paint_quad(fill(r, rgb(0xebdcb2)));
-            let _ = line.paint(r.origin + point(px(2.), px(0.)), px(ch), w, cx);
-        }
-        self.adaptive_background.then(|| {
-            if covered {
-                MarginColors::solid(frame.margins.base)
-            } else {
-                frame.margins.clone()
-            }
-        })
+        covered
     }
+}
 
-    fn paint_margins(&self, w: &mut Window, bounds: Bounds<Pixels>, margins: &MarginColors) {
-        let outer = w.content_mask().bounds;
-        if outer.is_empty() {
-            return;
-        }
-        let edges = |r: Bounds<Pixels>| [r.left(), r.top(), r.right(), r.bottom()];
-        margins.paint(
-            edges(outer),
-            edges(bounds.intersect(&self.bounds)),
-            |row| self.bounds.top() + px(self.cell.1 * row as f32),
-            |[l, t, r, b], color| {
-                // The pane already paints PAPER beneath the grid and margins.
-                if color != PAPER {
-                    w.paint_quad(fill(
-                        Bounds::from_corners(point(l, t), point(r, b)),
-                        rgb(color),
-                    ));
-                }
-            },
-        );
+fn paint_margins(
+    area: Bounds<Pixels>,
+    ch: f32,
+    w: &mut Window,
+    bounds: Bounds<Pixels>,
+    margins: &MarginColors,
+) {
+    let outer = w.content_mask().bounds;
+    if outer.is_empty() {
+        return;
     }
+    let edges = |r: Bounds<Pixels>| [r.left(), r.top(), r.right(), r.bottom()];
+    margins.paint(
+        edges(outer),
+        edges(bounds.intersect(&area)),
+        |row| area.top() + px(ch * row as f32),
+        |[l, t, r, b], color| {
+            // The pane already paints PAPER beneath the grid and margins.
+            if color != PAPER {
+                w.paint_quad(fill(
+                    Bounds::from_corners(point(l, t), point(r, b)),
+                    rgb(color),
+                ));
+            }
+        },
+    );
 }
 impl Render for Pane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -756,8 +907,12 @@ impl Render for Pane {
                                             cx,
                                         )
                                     });
+                                // An entering pane can be partly clipped on the left or top.
+                                // Measure from its own canvas, independent of that clip.
+                                p.grid_offset = p.bounds.origin - bounds.origin
+                                    + point(px(p.insets.left.inset), px(p.insets.top.inset));
                                 if let Some(margins) = margins {
-                                    p.paint_margins(w, bounds, &margins);
+                                    paint_margins(p.bounds, p.cell.1, w, bounds, &margins);
                                 }
                                 if matches!(p.pointer, mouse::Pointer::Hidden) {
                                     w.set_cursor_style(CursorStyle::None, &hitbox);

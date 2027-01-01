@@ -178,7 +178,7 @@ impl Desktop {
             Action::DetachWindow => {
                 if n > 1 || self.tabs[self.tab].root.leaves().len() > 1 {
                     match create_window(First::Pane(v.clone()), opening_display(Some(w), cx), cx) {
-                        Ok(_) => self.remove(&v, w, cx),
+                        Ok(_) => self.remove_at(self.tab, &v, w, cx),
                         Err(e) => {
                             self.popup(Layer::Settings, w, cx);
                             self.message = format!("无法分离窗口 · {e:#}");

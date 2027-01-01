@@ -292,11 +292,28 @@ impl Desktop {
     ) {
         let t = &mut self.tabs[i];
         t.root.split(&t.active, &v, axis);
+        if self.settings.split_animation {
+            self.split_motion = chrome::SplitMotion::open(t, &v);
+        }
         t.active = v;
         self.dismiss(w, cx);
     }
     pub(super) fn remove(&mut self, view: &View, w: &mut Window, cx: &mut Context<Self>) {
         let Some(i) = self.find(view) else { return };
+        if i == self.tab && self.settings.split_animation {
+            self.split_motion =
+                chrome::SplitMotion::close(&self.tabs[i], view, self.split_motion.as_ref(), cx);
+        }
+        self.remove_at(i, view, w, cx);
+    }
+
+    pub(super) fn remove_at(
+        &mut self,
+        i: usize,
+        view: &View,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let background = i != self.tab;
         self.subscriptions.remove(&view.entity_id());
         if self.tabs[i].remove(view) {

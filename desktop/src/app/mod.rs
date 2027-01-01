@@ -78,6 +78,7 @@ struct Desktop {
     resize_task: Option<Task<()>>,
     resize_grid: Option<(sizing::Steps, f32)>,
     motion: motion::Motion,
+    split_motion: Option<chrome::SplitMotion>,
 }
 pub(crate) enum First {
     Local(Option<PathBuf>),
@@ -200,6 +201,7 @@ impl Desktop {
             resize_task: None,
             resize_grid: None,
             motion: motion::Motion::default(),
+            split_motion: None,
         };
         cx.observe_global::<terminal::OpenSessions>(Self::sessions_changed)
             .detach();

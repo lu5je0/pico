@@ -17,6 +17,7 @@ pub(crate) use paste::ImageFilter;
 mod program;
 pub(crate) use program::{Program, Programs};
 mod render;
+pub(crate) use render::FrozenPane;
 mod transfer;
 mod vt;
 
@@ -151,6 +152,8 @@ pub struct Pane {
     focus: FocusHandle,
     cell: (f32, f32),
     bounds: Bounds<Pixels>,
+    grid_offset: Point<Pixels>,
+    pub(crate) presentation_scale: f32,
     // grid is the client's physical PTY offer. The remote canvas can have
     // another aspect ratio while this device is watching the active client.
     grid: (u16, u16, u16, u16),
@@ -226,6 +229,8 @@ impl Pane {
             focus: cx.focus_handle(),
             cell: (10., 22.),
             bounds: Bounds::default(),
+            grid_offset: Point::default(),
+            presentation_scale: 1.,
             grid: (100, 32, 10, 22),
             grouped: false,
             viewport: None,
