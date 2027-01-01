@@ -1,27 +1,27 @@
 # pico
 
-**简体中文** · [English](README.en.md)
+**English** · [简体中文](README.zh-CN.md)
 
-**一款极速、轻量、可扩展的 GPU 加速终端。**
+**A blazing-fast, lightweight, and extensible GPU-accelerated terminal.**
 
-pico 原生支持 Linux、macOS 和 Android。桌面端基于 Rust 和 GPUI 构建，三端共用 libghostty-vt 终端核心。
+pico runs natively on Linux, macOS, and Android. The desktop app uses Rust and GPUI. All three platforms share the same libghostty-vt terminal core.
 
-[下载安装包](https://github.com/lu5je0/pico/releases) · [桌面指南](desktop/README.md) · [Android 指南](docs/android.md) · [Lua 扩展 API](LUA_API.md)
+[Download pico](https://github.com/lu5je0/pico/releases) · [Desktop guide](desktop/README.md) · [Android guide](docs/android.md) · [Lua API](LUA_API.md)
 
-![在 pico 的分屏中用 Neovim 修改 Python 配色脚本、预览色板并运行测试](docs/screenshots/pico.gif)
+![Editing a Python script in Neovim, previewing its color palette, and running tests in adjacent pico panes](docs/screenshots/pico.gif)
 
-## 特性
+## Features
 
-- **高性能渲染** — GPU 加速、SIMD 优化、增量重绘与滚屏复用，兼顾高吞吐量和低输入延迟。[性能测试 →](docs/performance/README.md)
-- **Kitty 协议** — 直接在终端中显示图片。桌面端还支持 Kitty 键盘、剪贴板和桌面通知协议。
-- **原生文件传输** — 内置 ZMODEM，运行 `rz` 选择文件上传，运行 `sz 文件名` 下载文件。
-- **Lua 扩展** — 支持通过 Lua 编程定制桌面端行为。
-- **标签与分屏** — 用标签页管理项目，水平或垂直分屏，随时放大单个分屏或恢复工作区。
-- **内置 SSH** — 支持跳板机、持久化会话和跨设备会话共享。
+- **High-performance rendering** — GPU acceleration, SIMD, incremental redraws, and scroll reuse keep throughput high and input latency low. [Benchmarks →](docs/performance/README.md)
+- **Kitty protocols** — View images inline with the Kitty graphics protocol. The desktop app also supports Kitty keyboard, clipboard, and desktop notification protocols.
+- **Native file transfers** — Built-in ZMODEM support lets you run `rz` to select a file to upload or `sz filename` to download one.
+- **Lua extensions** — Customize the desktop terminal with Lua.
+- **Tabs and splits** — Organize projects in tabs, split panes horizontally or vertically, zoom into a pane, and restore your workspace.
+- **Built-in SSH** — Connect through a jump host, keep sessions running, and share them across devices.
 
-## 开发
+## Development
 
-从仓库根目录运行。构建 Android 前请先[配置 NDK 和 Rust 目标](android/README.md#构建)。默认构建只生成本地文件，发布和安装分别由独立命令执行。
+Run these commands from the repository root. Before building for Android, [set up the NDK and Rust targets](android/README.md#构建). Builds produce local artifacts. Installation and publishing are separate steps.
 
 ```sh
 bash desktop/build.sh
@@ -29,10 +29,10 @@ nix develop ./tools/android -c bash tools/build.sh --max-workers=2 :android:asse
 python3 -B tools/check-artifacts.py
 ```
 
-- [架构与维护指南](docs/architecture.md) 说明代码归属、共享资源、兼容性和测试入口。
-- [发布指南](docs/releasing.md) 说明 Android 签名、静态更新、独立模型发布和回归范围。
-- [服务端](server/) 包含持久化服务的源码、协议说明、两种架构的发布程序和测试。
+- [Architecture and maintenance](docs/architecture.md) covers module boundaries, shared assets, compatibility, and tests.
+- [Release guide](docs/releasing.md) covers Android signing, static updates, independent model releases, and regression testing.
+- [Server](server/) contains the persistence service, protocol documentation, binaries for both architectures, and tests.
 
-## 许可证
+## License
 
-pico 的原创代码采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限第 3 版，`GPL-3.0-only`）。第三方代码、字体和词库等资源保留各自的许可证和版权声明。
+pico’s original code is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). Third-party code, fonts, dictionaries, and other assets retain their respective licenses and copyright notices.
