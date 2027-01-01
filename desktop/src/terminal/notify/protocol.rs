@@ -1,4 +1,5 @@
 //! Kitty OSC 99. Each PTY owns its own decoder and unfinished notifications.
+use super::OscChunk;
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
@@ -78,16 +79,15 @@ pub struct Decoder {
 
 impl Decoder {
     // Observe bytes without removing or rewriting any input for libghostty.
-    pub fn feed(&mut self, mut data: &[u8], mut emit: impl FnMut(Command)) {
-        if self.frame.is_empty() && !data.contains(&b']') {
-            if data.last() == Some(&27) {
-                self.frame.push(27);
-            }
-            return;
-        }
+    pub fn feed(&mut self, chunk: OscChunk<'_>, mut emit: impl FnMut(Command)) {
+        let mut data = if self.frame.is_empty() {
+            chunk.from_osc
+        } else {
+            chunk.bytes
+        };
         while !data.is_empty() {
             if self.frame.is_empty() {
-                let Some(start) = data.iter().position(|&b| b == 27) else {
+                let Some(start) = memchr::memchr(27, data) else {
                     break;
                 };
                 data = &data[start..];
@@ -233,6 +233,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notification_and_ime_share_the_first_osc_but_keep_their_own_partial_frames() {
+        use crate::terminal::ime::Ime;
+
+        let log = "\x1b[36m[终端测试]\x1b[0m [INFO] ]99;;ignored\x07".as_bytes();
+        assert!(OscChunk::new(log).from_osc.is_empty());
+        let input = [
+            log,
+            b"\x1b]1337;SetUserVar=ime_enabled=MA==\x07",
+            log,
+            b"\x1b]99;;build [ok]\x1b\\",
+            log,
+        ]
+        .concat();
+        for cut in 0..=input.len() {
+            let mut ime = Ime::default();
+            let mut decoder = Decoder::default();
+            let mut events = Vec::new();
+            for bytes in [&input[..cut], &input[cut..]] {
+                let chunk = OscChunk::new(bytes);
+                decoder.feed(chunk, |cmd| events.push(cmd));
+                ime.feed(chunk);
+            }
+            assert!(ime.bypass, "split {cut}");
+            assert!(matches!(&events[..], [Command::Show(m)] if m.title == "build [ok]"));
+            // A reset before the next OSC must still reach a bypassed IME.
+            ime.feed(OscChunk::new(b"\x1b[!p\x1b]99;;next\x07"));
+            assert!(!ime.bypass);
+        }
+    }
+
+    #[test]
     fn osc99_is_invisible_and_does_not_swallow_neighboring_text_or_da1() {
         use crate::terminal::vt::Terminal;
         let mut vt = Terminal::new(80, 24);
@@ -240,7 +271,7 @@ mod tests {
         let mut commands = Vec::new();
         let mut replies = Vec::new();
         for byte in b"A\x1b]99;;notify\x1b\\B\x1b]99;i=test:p=?;\x07\x1b[cC" {
-            decoder.feed(&[*byte], |cmd| commands.push(cmd));
+            decoder.feed(OscChunk::new(&[*byte]), |cmd| commands.push(cmd));
             replies.extend(vt.write(&[*byte]));
         }
         assert!(
@@ -259,7 +290,7 @@ mod tests {
             let mut decoder = Decoder::default();
             let mut events = Vec::new();
             for chunk in [&input.as_bytes()[..split], &input.as_bytes()[split..]] {
-                decoder.feed(chunk, |cmd| events.push(cmd));
+                decoder.feed(OscChunk::new(chunk), |cmd| events.push(cmd));
             }
             let [Command::Show(first), Command::Show(second)] = events.as_slice() else {
                 panic!("{split}: {events:?}")
@@ -284,7 +315,7 @@ mod tests {
             STANDARD.encode(&"终".as_bytes()[1..])
         );
         for b in data.as_bytes() {
-            decoder.feed(&[*b], |cmd| events.push(cmd));
+            decoder.feed(OscChunk::new(&[*b]), |cmd| events.push(cmd));
         }
         let [Command::Show(m)] = events.as_slice() else {
             panic!("{events:?}")
@@ -304,7 +335,7 @@ mod tests {
             \x1b]99;i=q:p=?;\x1b\\\x1b]99;i=q:p=alive;\x07\x1b]99;o=invisible:p=body;body\x07",
             "x".repeat(9000)
         );
-        d.feed(data.as_bytes(), |cmd| events.push(cmd));
+        d.feed(OscChunk::new(data.as_bytes()), |cmd| events.push(cmd));
         let [
             Command::Close(a),
             Command::Query(q),

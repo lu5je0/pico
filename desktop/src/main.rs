@@ -14,6 +14,14 @@ fn main() {
     if transport::askpass() {
         return;
     }
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(app::mac_ime::HELPER)) {
+        if let Err(e) = app::mac_ime::run_helper() {
+            eprintln!("pico · {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ssh")) {
         match transport::ssh_cli::run(std::env::args_os().skip(2).collect()) {
             Ok(status) => std::process::exit(status),

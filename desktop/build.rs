@@ -20,6 +20,7 @@ fn main() {
             .flag("-fblocks")
             .compile("pico_window");
         println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=Carbon");
         println!("cargo:rustc-link-lib=framework=UserNotifications");
     }
     let desktop = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());

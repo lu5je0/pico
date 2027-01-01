@@ -28,12 +28,34 @@ use gpui::{prelude::*, *};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 use vt::{CursorKind, Frame, Terminal};
 
 pub const PAPER: u32 = 0x252525;
+
+// Both observers can skip ordinary text up to the first OSC. A trailing
+// ESC may be the first byte of an introducer split across PTY reads.
+#[derive(Clone, Copy)]
+struct OscChunk<'a> {
+    bytes: &'a [u8],
+    from_osc: &'a [u8],
+}
+
+impl<'a> OscChunk<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        static OSC: LazyLock<memchr::memmem::Finder<'static>> =
+            LazyLock::new(|| memchr::memmem::Finder::new(b"\x1b]"));
+        let start = OSC
+            .find(bytes)
+            .unwrap_or_else(|| bytes.len() - usize::from(bytes.ends_with(b"\x1b")));
+        Self {
+            bytes,
+            from_osc: &bytes[start..],
+        }
+    }
+}
 
 // An incomplete synchronized update must not stall a broken terminal forever.
 const HOLD_LIMIT: Duration = Duration::from_millis(250);
@@ -91,6 +113,7 @@ pub enum Notice {
     Control(crate::transport::control::Request),
     Focus,
     ImeChanged,
+    RequestEnglish,
     TitleChanged,
     Changed,
     Closed,
@@ -311,8 +334,9 @@ impl Pane {
                                     if login.as_mut().is_some_and(|auth| !auth.feed(&data)) {
                                         login = None;
                                     }
-                                    p.observe_notifications(&data, cx);
-                                    p.ime_mode.feed(&data);
+                                    let chunk = OscChunk::new(&data);
+                                    p.observe_notifications(chunk, cx);
+                                    p.ime_mode.feed(chunk);
                                     if p.ime_mode.bypass {
                                         p.preedit.clear();
                                     }
@@ -407,6 +431,9 @@ impl Pane {
                         }
                         if p.ime_enabled() != ime_before {
                             cx.emit(Notice::ImeChanged);
+                        }
+                        if p.ime_mode.take_english() && p.ime_enabled() && !p.previewing() {
+                            cx.emit(Notice::RequestEnglish);
                         }
                         if let Some(pty) = p.pty.as_ref() {
                             pty.output_drained();

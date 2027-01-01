@@ -3784,6 +3784,7 @@ dependencies = [
  "anyhow",
  "async-channel 2.5.0",
  "async-io",
+ "async-process",
  "base64",
  "cc",
  "futures-lite 2.7.0",

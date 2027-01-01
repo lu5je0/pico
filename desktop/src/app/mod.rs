@@ -7,12 +7,16 @@ mod extensions;
 use extensions::{Effect, Extensions};
 #[cfg(target_os = "linux")]
 mod dbus_menu;
+#[cfg(target_os = "linux")]
+mod fcitx;
 mod global_menu;
 mod groups;
 mod icons;
 mod layout;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod mac_ime;
 mod menus;
 mod motion;
 mod sessions;
@@ -47,6 +51,7 @@ struct Desktop {
     recovery_menu: menus::RecoveryMenu,
     recovery_inset: std::rc::Rc<std::cell::Cell<f32>>,
     window_ime: Option<bool>,
+    ime_switch: Option<Task<()>>,
     #[cfg(target_os = "linux")]
     _menu: Task<()>,
     window_title: Option<String>,
@@ -168,6 +173,7 @@ impl Desktop {
             recovery_menu: Default::default(),
             recovery_inset: Default::default(),
             window_ime: None,
+            ime_switch: None,
             #[cfg(target_os = "linux")]
             _menu: dbus_menu::install(w, cx),
             window_title: None,
@@ -273,6 +279,7 @@ impl Desktop {
         .detach();
         cx.observe_window_activation(w, |s, w, cx| {
             if !w.is_window_active() {
+                s.ime_switch = None;
                 s.keys.reset();
                 s.prefix = false;
                 s.drag = None;

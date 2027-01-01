@@ -6,10 +6,11 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod protocol;
-use super::{Notice, Pane};
+use super::{Notice, OscChunk, Pane};
 use async_channel::Sender;
 use gpui::{App, Entity, Global, WeakEntity, Window};
-pub(crate) use protocol::{Command, Decoder};
+pub(crate) use protocol::Command;
+pub(super) use protocol::Decoder;
 use protocol::{Message, reply};
 use std::{collections::BTreeMap, time::Instant};
 
@@ -189,10 +190,14 @@ pub(crate) fn dispatch(
 }
 
 impl Pane {
-    pub(super) fn observe_notifications(&mut self, data: &[u8], cx: &mut gpui::Context<Self>) {
+    pub(super) fn observe_notifications(
+        &mut self,
+        chunk: OscChunk<'_>,
+        cx: &mut gpui::Context<Self>,
+    ) {
         let pty = self.pty.as_ref();
         let preview = self.previewing();
-        self.notifications.feed(data, |cmd| {
+        self.notifications.feed(chunk, |cmd| {
             if let Command::Query(id) = cmd {
                 const BASE: &str = "a=focus,report:c=1:o=always,unfocused,invisible:p=title,body,close,alive:s=system,silent";
                 #[cfg(target_os = "linux")]

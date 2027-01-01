@@ -1,6 +1,29 @@
 // AppKit window effects and resizing stay local to pico. No persistent defaults.
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <QuartzCore/QuartzCore.h>
+#include <unistd.h>
+
+// Only the non-UI helper calls TextInputSources, on its own main thread.
+OSStatus pico_select_english_source(void) {
+    @autoreleasepool {
+        TISInputSourceRef target = TISCopyCurrentASCIICapableKeyboardInputSource();
+        if (!target) return paramErr;
+        TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
+        OSStatus status = noErr;
+        if (!current || !CFEqual(current, target)) {
+            // The lookup can outlive the originating pane's focus. The parent
+            // checks again before answering. EOF cancels the switch.
+            char reply;
+            ssize_t n = write(STDOUT_FILENO, "?", 1) == 1 ? read(STDIN_FILENO, &reply, 1) : -1;
+            if (n < 0) status = ioErr;
+            if (n == 1) status = reply == '!' ? TISSelectInputSource(target) : paramErr;
+        }
+        if (current) CFRelease(current);
+        CFRelease(target);
+        return status;
+    }
+}
 
 void pico_window_prepare(void) {
     @autoreleasepool {

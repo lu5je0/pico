@@ -17,11 +17,45 @@ impl Desktop {
     }
     // Called only on focus/overlay transitions and changes to the active pane's mode.
     pub(super) fn sync_ime(&mut self, w: &Window, cx: &App) {
+        // Any pending language request belongs to the previous input context.
+        self.ime_switch = None;
         let enabled = self.overlay != Layer::None || self.active().read(cx).ime_enabled();
         if self.window_ime != Some(enabled) {
             w.set_ime_enabled(enabled);
             self.window_ime = Some(enabled);
         }
+    }
+    fn accepts_language_request(&self, p: &View, w: &Window, cx: &App) -> bool {
+        let pane = p.read(cx);
+        self.overlay == Layer::None
+            && w.is_window_active()
+            && self.active() == *p
+            && pane.focus_handle(cx).is_focused(w)
+            && pane.exit.is_none()
+            && !pane.previewing()
+            && pane.ime_enabled()
+    }
+    fn request_english(&mut self, p: &View, w: &Window, cx: &mut Context<Self>) {
+        if self.ime_switch.is_some() || !self.accepts_language_request(p, w, cx) {
+            return;
+        }
+        let pane = p.clone();
+        #[cfg(target_os = "macos")]
+        let helper = cx.background_executor().spawn(async { mac_ime::launch() });
+        self.ime_switch = Some(cx.spawn_in(w, async move |weak, cx| {
+            let focused = || {
+                weak.update_in(cx, |s, w, cx| s.accepts_language_request(&pane, w, cx))
+                    .unwrap_or(false)
+            };
+            #[cfg(target_os = "linux")]
+            let result = fcitx::switch_english(focused).await;
+            #[cfg(target_os = "macos")]
+            let result = mac_ime::switch_english(helper, focused).await;
+            if let Err(e) = result {
+                eprintln!("无法切换输入法到英文 · {e:#}");
+            }
+            let _ = weak.update(cx, |s, _| s.ime_switch = None);
+        }));
     }
     pub(super) fn watch(&mut self, p: &View, w: &mut Window, cx: &mut Context<Self>) {
         let subscription = cx.subscribe_in(p, w, |s, p, e, w, cx| {
@@ -75,6 +109,10 @@ impl Desktop {
                     if s.overlay == Layer::None && p.read(cx).focus_handle(cx).is_focused(w) {
                         s.sync_ime(w, cx);
                     }
+                    return;
+                }
+                Notice::RequestEnglish => {
+                    s.request_english(p, w, cx);
                     return;
                 }
                 Notice::Focus => {
