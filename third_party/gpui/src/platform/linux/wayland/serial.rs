@@ -6,7 +6,8 @@ pub(crate) enum SerialKind {
     InputMethod,
     MouseEnter,
     MousePress,
-    KeyPress,
+    /// Most recent key or pointer button event for clipboard and primary selection.
+    Selection,
 }
 
 #[derive(Debug)]
