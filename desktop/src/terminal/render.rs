@@ -872,6 +872,14 @@ impl Render for Pane {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::up))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|p, _, _, cx| p.finish_selection(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(|p, _, _, _| p.cancel_middle()),
+            )
             // GPUI models file drags as left-button motion. Keep those events
             // out of mouse-reporting programs until a drop is accepted.
             .on_mouse_move(cx.listener(|p, e, w, cx| {

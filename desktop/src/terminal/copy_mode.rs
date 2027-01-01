@@ -632,7 +632,7 @@ impl Pane {
         self.copy_mode = Some(CopyMode::capture(&mut self.vt));
         self.selection = None;
         self.link_press = None;
-        self.dragging = false;
+        self.mouse_press = Default::default();
         self.preedit.clear();
         cx.emit(Notice::ImeChanged);
         cx.notify()

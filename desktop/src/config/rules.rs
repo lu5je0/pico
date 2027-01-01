@@ -25,6 +25,7 @@ pub struct Preferences {
     pub local_persistence: bool,
     pub padding: f32,
     pub mouse_hide_wait: f64,
+    pub copy_on_select: bool,
     pub adaptive_background: bool,
     pub border: bool,
 }
@@ -43,6 +44,7 @@ impl Default for Preferences {
             local_persistence: true,
             padding: 0.,
             mouse_hide_wait: 3.,
+            copy_on_select: false,
             adaptive_background: true,
             border: true,
         }
@@ -355,6 +357,7 @@ impl Rules {
         }
         for (key, before, after) in [
             ("vsync", old.vsync, new.vsync),
+            ("copy_on_select", old.copy_on_select, new.copy_on_select),
             ("remember_window", old.remember_window, new.remember_window),
             ("step_resize", old.step_resize, new.step_resize),
             ("split_animation", old.split_animation, new.split_animation),
@@ -474,6 +477,23 @@ padding = 3
         rules.save(dir.path(), Some(true), &main)?;
         assert!(fs::read_to_string(path)?.contains("split_animation=false # laptop"));
         assert!(!Rules::load(dir.path())?.resolve(Some(true)).split_animation);
+        Ok(())
+    }
+    #[test]
+    fn copy_on_select_is_opt_in_and_saves_per_rule() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(!Rules::load(dir.path())?.resolve(None).copy_on_select);
+        fs::write(
+            dir.path().join("config.toml"),
+            "copy_on_select=true\n[[rules]]\nwhen={screen='main'}\ncopy_on_select=false\n",
+        )?;
+        let rules = Rules::load(dir.path())?;
+        let mut main = rules.resolve(Some(true));
+        assert!(!main.copy_on_select);
+        assert!(rules.resolve(Some(false)).copy_on_select);
+        main.copy_on_select = true;
+        rules.save(dir.path(), Some(true), &main)?;
+        assert!(Rules::load(dir.path())?.resolve(Some(true)).copy_on_select);
         Ok(())
     }
     #[test]

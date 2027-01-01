@@ -2,6 +2,16 @@
 use super::geometry::mouse_coord;
 use super::*;
 
+// Only a press handled by this pane may publish a selection or paste on release.
+#[derive(Default, PartialEq, Eq)]
+pub(super) enum Press {
+    #[default]
+    Idle,
+    Drag,
+    WordOrLine,
+    Middle,
+}
+
 #[derive(Default)]
 pub(super) enum Pointer {
     #[default]
@@ -131,7 +141,7 @@ impl Pane {
         self.frame.as_ref()?.web_link(self.link_cell(pt)?)
     }
     pub(super) fn hover_cell(&self, pt: Point<Pixels>, shift: bool) -> Option<usize> {
-        if shift || (self.dragging && self.link_press.is_none()) {
+        if shift || (self.mouse_press == Press::Drag && self.link_press.is_none()) {
             return None;
         }
         self.link_cell(pt)
@@ -199,6 +209,7 @@ impl Pane {
     pub(super) fn down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         self.pointer_activity(cx);
         self.link_press = None;
+        self.mouse_press = Press::Idle;
         self.focus.focus(w);
         cx.emit(Notice::Focus);
         if self.copying() {
@@ -214,18 +225,21 @@ impl Pane {
                 cx.emit(Notice::GroupInput);
             }
             self.echo.arm(Instant::now());
-            self.dragging = false;
             return;
         }
-        if code != 0 {
-            cx.emit(Notice::Paste);
+        if e.button == MouseButton::Middle {
+            self.mouse_press = Press::Middle;
+            return;
+        }
+        if e.button == MouseButton::Right {
+            cx.emit(Notice::Paste(PasteSource::System));
             return;
         }
         let idx = self.index(e.position);
         if e.click_count == 1 && !e.modifiers.shift {
             self.link_press = self.link_at(e.position).map(|link| (e.position, link));
         }
-        self.dragging = true;
+        self.mouse_press = Press::Drag;
         self.selection = Some((idx, idx));
         if e.click_count >= 2 {
             let f = self.frame.get_or_insert_with(|| self.vt.frame());
@@ -250,7 +264,7 @@ impl Pane {
                 b = r
             }
             self.selection = Some((a, b));
-            self.dragging = false;
+            self.mouse_press = Press::WordOrLine;
         }
         cx.notify()
     }
@@ -264,7 +278,7 @@ impl Pane {
             self.link_press = None;
         }
         self.update_link_hover(e.position, e.modifiers.shift, cx);
-        if self.dragging && e.dragging() {
+        if self.mouse_press == Press::Drag && e.dragging() {
             if let Some((start, _)) = self.selection {
                 let end = self.index(e.position);
                 if start != end {
@@ -291,29 +305,54 @@ impl Pane {
         if self.copying() {
             return;
         }
-        if let Some((start, link)) = self.link_press.take()
-            && e.button == MouseButton::Left
-            && !e.modifiers.shift
-            && self.dragging
-            && !moved_far(start, e.position)
-            && self.link_at(e.position).as_ref() == Some(&link)
-        {
-            cx.open_url(&link.url);
+        match (&self.mouse_press, e.button) {
+            (Press::Drag | Press::WordOrLine, MouseButton::Left) => {
+                if let Some((start, link)) = self.link_press.take()
+                    && !e.modifiers.shift
+                    && !moved_far(start, e.position)
+                    && self.link_at(e.position).as_ref() == Some(&link)
+                {
+                    cx.open_url(&link.url);
+                }
+                self.finish_selection(cx);
+            }
+            (Press::Middle, MouseButton::Middle) => {
+                self.mouse_press = Press::Idle;
+                cx.emit(Notice::Paste(if cfg!(target_os = "linux") {
+                    PasteSource::Primary
+                } else {
+                    PasteSource::System
+                }));
+            }
+            _ if !e.modifiers.shift => {
+                let code = match e.button {
+                    MouseButton::Left => 0,
+                    MouseButton::Middle => 1,
+                    _ => 2,
+                };
+                self.report(e.position, code, true, e.modifiers);
+            }
+            _ => {}
         }
-        let code = match e.button {
-            MouseButton::Left => 0,
-            MouseButton::Middle => 1,
-            _ => 2,
-        };
-        if !self.dragging && !e.modifiers.shift {
-            self.report(e.position, code, true, e.modifiers);
+    }
+
+    pub(super) fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        match self.mouse_press {
+            Press::Drag if self.selection.is_some_and(|(a, b)| a == b) => self.selection = None,
+            Press::Drag | Press::WordOrLine => self.copy_mouse_selection(cx),
+            _ => return,
         }
-        if self.dragging && self.selection.is_some_and(|(a, b)| a == b) {
-            self.selection = None;
-        }
-        self.dragging = false;
+        self.link_press = None;
+        self.mouse_press = Press::Idle;
         cx.notify()
     }
+
+    pub(super) fn cancel_middle(&mut self) {
+        if self.mouse_press == Press::Middle {
+            self.mouse_press = Press::Idle;
+        }
+    }
+
     pub(super) fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.pointer_activity(cx);
         self.link_press = None;

@@ -306,12 +306,12 @@ static bool no_paste_text(void *ud, GhosttyString mime, GhosttyWriter writer) {
     return false;
 }
 
-bool paw_vt_paste_event(PawVt *v, const uint8_t *name, size_t len) {
+bool paw_vt_paste_event(PawVt *v, const uint8_t *name, size_t len, bool primary) {
     GhosttyString mime = {name, len};
     GhosttyPaste paste = {
         .size = sizeof(paste),
         .source = GHOSTTY_PASTE_SOURCE_CLIPBOARD,
-        .location = GHOSTTY_CLIPBOARD_LOCATION_STANDARD,
+        .location = primary ? GHOSTTY_CLIPBOARD_LOCATION_PRIMARY : GHOSTTY_CLIPBOARD_LOCATION_STANDARD,
         .mimes = &mime, .mimes_len = 1,
         .reader = {.read = no_paste_text},
     };

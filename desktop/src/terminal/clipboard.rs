@@ -6,6 +6,22 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PasteSource {
+    System,
+    Primary,
+}
+
+impl PasteSource {
+    pub(crate) fn read(self, cx: &App) -> Option<ClipboardItem> {
+        #[cfg(target_os = "linux")]
+        if self == Self::Primary {
+            return cx.read_from_primary();
+        }
+        cx.read_from_clipboard()
+    }
+}
+
 pub(super) trait ClipboardAccess {
     fn read(&mut self, primary: bool) -> Option<ClipboardItem>;
     fn write(&mut self, primary: bool, item: ClipboardItem) -> bool;
@@ -260,8 +276,11 @@ mod tests {
         assert!(String::from_utf8(reply).unwrap().contains("5L2g5aW9"));
         vt.write(b"\x1b[?5522h");
         assert!(vt.mode(5522));
-        let event = String::from_utf8(vt.paste_event("image/png")).unwrap();
+        let event = String::from_utf8(vt.paste_event("image/png", false)).unwrap();
         assert!(event.contains("aW1hZ2UvcG5n"), "{event:?}");
+        assert!(!event.contains("loc=p"), "{event:?}");
+        let primary = String::from_utf8(vt.paste_event("text/plain", true)).unwrap();
+        assert!(primary.contains("loc=p"), "{primary:?}");
     }
 
     #[test]

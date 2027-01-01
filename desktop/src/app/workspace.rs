@@ -199,8 +199,8 @@ impl Desktop {
                     }
                     return;
                 }
-                Notice::Paste => {
-                    s.handle_input(Input::Paste, p, w, cx);
+                Notice::Paste(source) => {
+                    s.handle_input(Input::Paste(*source), p, w, cx);
                     return;
                 }
                 Notice::Zoom(d) => s.zoom(s.pt + *d, cx),
@@ -451,6 +451,7 @@ impl Desktop {
             p.pt = self.pt;
             p.adaptive_background = self.settings.adaptive_background;
             p.set_mouse_hide_wait(self.settings.mouse_hide_wait);
+            p.copy_on_select = self.settings.copy_on_select;
             p.fallback_font.clone_from(&self.settings.fallback_font);
             cx.notify()
         })

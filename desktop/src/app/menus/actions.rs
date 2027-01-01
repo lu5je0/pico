@@ -188,7 +188,7 @@ impl Desktop {
             Save(connect) => self.save_host(connect, w, cx)?,
             Font(_) | TabFont(_) | Padding(_) | AdaptiveBackground | Inset(..) | ResetInsets
             | VerticalTabs(_) | CustomGroups(_) | SidebarWidth(_) | RememberWindow | StepResize
-            | SplitAnimation | Vsync | LocalPersistence => {
+            | SplitAnimation | Vsync | LocalPersistence | CopyOnSelect => {
                 let mut s = self.settings.clone();
                 match op {
                     Font(d) => s.font_size = (s.font_size + d).clamp(6., 40.),
@@ -210,6 +210,7 @@ impl Desktop {
                     StepResize => s.step_resize = !s.step_resize,
                     SplitAnimation => s.split_animation = !s.split_animation,
                     Vsync => s.vsync = !s.vsync,
+                    CopyOnSelect => s.copy_on_select = !s.copy_on_select,
                     LocalPersistence => s.local_persistence = !s.local_persistence,
                     _ => unreachable!(),
                 }

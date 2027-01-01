@@ -55,11 +55,10 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let source = input.paste_source();
         let result = match &self.extensions {
             Some(ext) => ext.input(input, v, cx),
-            None if matches!(input, Input::Paste) => {
-                Ok(Effect::NativePaste(cx.read_from_clipboard()))
-            }
+            None if matches!(input, Input::Paste(_)) => Ok(Effect::NativePaste(source.read(cx))),
             None => return false,
         };
         let result = result.and_then(|effect| {
@@ -69,7 +68,7 @@ impl Desktop {
             v.update(cx, |p, cx| -> Result<()> {
                 match effect {
                     Effect::Pass | Effect::Consume | Effect::NativePaste(None) => {}
-                    Effect::NativePaste(Some(item)) => p.paste_item(item, cx),
+                    Effect::NativePaste(Some(item)) => p.paste_item(item, source, cx),
                     Effect::Paste(text) => p.paste_text(&text, cx),
                     Effect::Send(data) => p.send(&data, cx),
                     Effect::Key(k) => {
@@ -80,7 +79,7 @@ impl Desktop {
                         complete,
                         image_filter,
                     } => p.prepare_paste(item, complete, image_filter, cx)?,
-                    Effect::Image(mime) => p.send_paste_event(mime, cx)?,
+                    Effect::Image(mime) => p.send_paste_event(mime, source, cx)?,
                 }
                 Ok(())
             })?;
@@ -216,7 +215,7 @@ impl Desktop {
             }
             Action::Copy => v.update(cx, |p, cx| p.copy(cx)),
             Action::Paste => {
-                self.handle_input(Input::Paste, &v, w, cx);
+                self.handle_input(Input::Paste(terminal::PasteSource::System), &v, w, cx);
             }
             Action::FontIncrease => self.zoom(self.pt + 1., cx),
             Action::FontDecrease => self.zoom(self.pt - 1., cx),

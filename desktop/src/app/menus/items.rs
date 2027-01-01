@@ -102,11 +102,18 @@ impl Desktop {
                     Go(Layer::Sessions),
                 ));
                 rows.push(Item::new("paint", "外观", "", Go(Layer::Appearance)).section());
+                rows.push(Item::new("terminal", "终端行为", "", Go(Layer::Behavior)));
+                rows.push(Item::new("refresh", "重新加载配置", "R", Reload).section());
+            }
+            Layer::Behavior => {
                 rows.push(
                     Item::new("shell", "保留本地会话", "", LocalPersistence)
                         .toggle(self.settings.local_persistence),
                 );
-                rows.push(Item::new("refresh", "重新加载配置", "R", Reload).section());
+                rows.push(
+                    Item::new("copy", "选中自动复制", "", CopyOnSelect)
+                        .toggle(self.settings.copy_on_select),
+                );
             }
             Layer::Sessions => unreachable!("recovery has its own panel"),
             Layer::Hosts | Layer::Servers(_) | Layer::GroupServers(_) => {

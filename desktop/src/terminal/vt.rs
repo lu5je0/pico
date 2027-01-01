@@ -238,7 +238,7 @@ unsafe extern "C" {
     fn paw_vt_seek(v: *mut c_void, row: usize);
     fn paw_vt_scroll(v: *mut c_void, lines: i32, bottom: bool) -> bool;
     fn paw_vt_kitty_keyboard(v: *const c_void) -> bool;
-    fn paw_vt_paste_event(v: *mut c_void, mime: *const u8, len: usize) -> bool;
+    fn paw_vt_paste_event(v: *mut c_void, mime: *const u8, len: usize, primary: bool) -> bool;
     fn paw_vt_mode(v: *const c_void, number: u16) -> bool;
     fn paw_vt_pwd(v: *const c_void, buf: *mut u8, capacity: usize) -> usize;
     fn paw_vt_clear_pwd(v: *mut c_void);
@@ -407,15 +407,15 @@ impl Terminal {
         unsafe { paw_vt_kitty_keyboard(self.native.as_ptr()) }
     }
 
-    /// Query a DEC private mode, e.g. 1 for cursor keys or 2004 for bracketed paste.
-    pub(super) fn paste_event(&mut self, mime: &str) -> Vec<u8> {
+    pub(super) fn paste_event(&mut self, mime: &str, primary: bool) -> Vec<u8> {
         // SAFETY: the MIME name remains borrowed through the synchronous call.
-        if unsafe { paw_vt_paste_event(self.native.as_ptr(), mime.as_ptr(), mime.len()) } {
+        if unsafe { paw_vt_paste_event(self.native.as_ptr(), mime.as_ptr(), mime.len(), primary) } {
             self.drain_replies()
         } else {
             Vec::new()
         }
     }
+    /// Query a DEC private mode, e.g. 1 for cursor keys or 2004 for bracketed paste.
     pub fn mode(&self, n: u16) -> bool {
         // SAFETY: Read-only query on a live terminal.
         unsafe { paw_vt_mode(self.native.as_ptr(), n) }

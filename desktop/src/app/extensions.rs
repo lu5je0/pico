@@ -1,7 +1,10 @@
 //! One LuaJIT state per window. Compile the key index once, and borrow the
 //! clipboard on demand for input events, never on terminal output.
 use super::{Target, View};
-use crate::{keys, terminal::Program};
+use crate::{
+    keys,
+    terminal::{PasteSource, Program},
+};
 use anyhow::{Context, Result, bail};
 use gpui::{App, ClipboardEntry, ClipboardItem, Keystroke};
 use mlua::{Function, Lua, Table, chunk::ChunkMode};
@@ -10,7 +13,16 @@ use std::{collections::HashMap, path::Path};
 #[derive(Clone, Copy)]
 pub(super) enum Input<'a> {
     Key(&'a Keystroke),
-    Paste,
+    Paste(PasteSource),
+}
+
+impl Input<'_> {
+    pub(super) fn paste_source(self) -> PasteSource {
+        match self {
+            Self::Key(_) => PasteSource::System,
+            Self::Paste(source) => source,
+        }
+    }
 }
 
 pub(super) struct Extensions {
@@ -146,13 +158,15 @@ impl Extensions {
                 Some(rules) => Some(rules),
                 None => return Ok(Effect::Pass),
             },
-            Input::Paste => None,
+            Input::Paste(_) => None,
         };
         let pane = view.read(cx);
         if pane.exit.is_some() {
             return Ok(Effect::Pass);
         }
-        let effect = self.invoke(bindings, self.pane(view, cx)?, || cx.read_from_clipboard())?;
+        let effect = self.invoke(bindings, self.pane(view, cx)?, || {
+            input.paste_source().read(cx)
+        })?;
         if let Effect::Paste(text) = &effect
             && !pane.bracketed_paste()
             && text.contains(['\r', '\n'])

@@ -74,6 +74,7 @@ impl Desktop {
             }
             Layer::Service => ("会话服务", 5., 420.),
             Layer::Appearance => ("外观", 5., 350.),
+            Layer::Behavior => ("终端行为", 5., 312.),
             Layer::SafeArea => ("安全区", 5., 350.),
             Layer::Move => ("移到其他标签", 74., 300.),
             Layer::Swap => ("交换分屏", 74., 300.),
@@ -328,6 +329,7 @@ impl Desktop {
                     Layer::Hosts
                         | Layer::Sessions
                         | Layer::Appearance
+                        | Layer::Behavior
                         | Layer::Install(_)
                         | Layer::SafeArea
                         | Layer::MoveGroup(..)

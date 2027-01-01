@@ -47,7 +47,7 @@ impl Pane {
         };
         self.focus.focus(w);
         cx.emit(Notice::Focus);
-        self.dragging = false;
+        self.mouse_press = Default::default();
         self.paste_text(&text, cx);
     }
 }

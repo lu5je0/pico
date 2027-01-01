@@ -43,6 +43,7 @@ pub(super) enum Layer {
     Gateways,
     Service,
     Appearance,
+    Behavior,
     SafeArea,
     Delete(String),
     Install(String),
@@ -65,7 +66,9 @@ impl Layer {
             Self::Grouping(key, anchor) if !vertical_tabs => Some(Self::TabMenu(key, anchor)),
             Self::Gateways | Self::Service | Self::Delete(_) => Some(Self::Host),
             Self::Install(_) => Some(Self::Service),
-            Self::Sessions | Self::Hosts | Self::Appearance => Some(Self::Settings),
+            Self::Sessions | Self::Hosts | Self::Appearance | Self::Behavior => {
+                Some(Self::Settings)
+            }
             Self::Host => Some(Self::Hosts),
             Self::End(..) => Some(Self::Sessions),
             Self::SafeArea => Some(Self::Appearance),
@@ -151,6 +154,7 @@ enum Op {
     SplitAnimation,
     Vsync,
     LocalPersistence,
+    CopyOnSelect,
     Resume(SessionSource, String),
     ResumeGroup(Vec<groups::Member>),
     Stop(SessionSource, String),

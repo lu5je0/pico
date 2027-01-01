@@ -27,10 +27,10 @@ impl Pane {
             cx.notify()
         }
     }
-    pub fn paste_item(&mut self, item: ClipboardItem, cx: &mut Context<Self>) {
+    pub fn paste_item(&mut self, item: ClipboardItem, source: PasteSource, cx: &mut Context<Self>) {
         if self.vt.mode(5522) {
             if let Some(entry) = item.entries().first() {
-                if let Err(e) = self.send_paste_event(clipboard::mime(entry), cx) {
+                if let Err(e) = self.send_paste_event(clipboard::mime(entry), source, cx) {
                     eprintln!("{e}");
                 }
             }
@@ -38,9 +38,14 @@ impl Pane {
             self.paste_text(&text, cx)
         }
     }
-    pub fn send_paste_event(&mut self, mime: &str, cx: &mut Context<Self>) -> anyhow::Result<()> {
+    pub fn send_paste_event(
+        &mut self,
+        mime: &str,
+        source: PasteSource,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(self.paste_events(), "当前程序未开启 OSC 5522 粘贴事件");
-        let event = self.vt.paste_event(mime);
+        let event = self.vt.paste_event(mime, source == PasteSource::Primary);
         anyhow::ensure!(!event.is_empty(), "无法生成 OSC 5522 粘贴事件");
         self.send(&event, cx);
         Ok(())
@@ -61,18 +66,42 @@ impl Pane {
         let f = self.frame.get_or_insert_with(|| self.vt.frame());
         selected(f, 0, f.cells.len().saturating_sub(1))
     }
+    fn selection_item(&mut self) -> Option<ClipboardItem> {
+        let (a, b) = self.selection?;
+        let f = self.frame.get_or_insert_with(|| self.vt.frame());
+        let text = selected(f, a.min(b), a.max(b));
+        (!text.is_empty()).then(|| ClipboardItem::new_string(text))
+    }
     pub fn copy(&mut self, cx: &mut Context<Self>) {
-        if let Some((a, b)) = self.selection {
-            let f = self.frame.get_or_insert_with(|| self.vt.frame());
-            let text = selected(f, a.min(b), a.max(b));
-            if !text.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text))
+        if let Some(item) = self.selection_item() {
+            cx.write_to_clipboard(item);
+        }
+    }
+    pub(super) fn copy_mouse_selection(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(item) = self.selection_item() else {
+                return;
+            };
+            if self.copy_on_select {
+                cx.write_to_clipboard(item.clone());
             }
+            cx.write_to_primary(item);
+        }
+        #[cfg(target_os = "macos")]
+        if self.copy_on_select {
+            self.copy(cx);
         }
     }
 }
 fn selected(f: &Frame, a: usize, b: usize) -> String {
     let cols = f.cols as usize;
+    // A mouse drag can start on the trailing cell of a wide character.
+    let a = if a % cols != 0 && f.cells.get(a - 1).is_some_and(|c| c.glyph_width() == 2) {
+        a - 1
+    } else {
+        a
+    };
     let mut out = String::new();
     for i in a..=b.min(f.cells.len().saturating_sub(1)) {
         let c = &f.cells[i];
@@ -83,7 +112,7 @@ fn selected(f: &Frame, a: usize, b: usize) -> String {
                 out.push_str(&c.text)
             }
         }
-        if (i + 1) % cols == 0 || i == b {
+        if i == b || ((i + 1) % cols == 0 && c.flags & 64 == 0) {
             out.truncate(out.trim_end_matches(' ').len());
             if i != b {
                 out.push('\n')
@@ -192,8 +221,18 @@ fn candidate_bounds(mut caret: Bounds<Pixels>, scale: f32, wayland: bool) -> Bou
 
 #[cfg(test)]
 mod tests {
-    use super::candidate_bounds;
+    use super::{Terminal, candidate_bounds, selected};
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn mouse_selection_preserves_wide_text_and_only_hard_breaks() {
+        let mut vt = Terminal::new(8, 4);
+        vt.write("你好abcdef\r\nnext".as_bytes());
+        let f = vt.frame();
+        assert_eq!(selected(&f, 1, 19), "你好abcdef\nnext");
+        assert_eq!(selected(&f, 2, 2), "好");
+        assert_eq!(selected(&f, 20, 23), "");
+    }
 
     #[test]
     fn candidate_spacing_uses_whole_physical_pixels_only_on_wayland() {

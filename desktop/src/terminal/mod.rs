@@ -1,6 +1,7 @@
 //! A pane owns one VT, its PTY and the latest frame. Session events are
 //! applied on the UI thread in the order emitted by the transport.
 mod clipboard;
+pub(crate) use clipboard::PasteSource;
 mod copy_mode;
 mod echo;
 mod file_drop;
@@ -121,7 +122,7 @@ pub enum Notice {
     Found(Vec<RemoteSession>),
     Zoom(f32),
     Wheel(ScrollWheelEvent),
-    Paste,
+    Paste(PasteSource),
 }
 pub struct Pane {
     pub target: Target,
@@ -161,7 +162,8 @@ pub struct Pane {
     viewport: Option<(u16, u16, bool)>,
     selection: Option<(usize, usize)>,
     copy_mode: Option<copy_mode::CopyMode>,
-    dragging: bool,
+    mouse_press: mouse::Press,
+    pub(crate) copy_on_select: bool,
     link_hover: Option<std::ops::Range<usize>>,
     link_press: Option<(Point<Pixels>, links::WebLink)>,
     wheel: mouse::Wheel,
@@ -236,7 +238,8 @@ impl Pane {
             viewport: None,
             selection: None,
             copy_mode: None,
-            dragging: false,
+            mouse_press: Default::default(),
+            copy_on_select: settings.copy_on_select,
             link_hover: None,
             link_press: None,
             wheel: mouse::Wheel::default(),
@@ -611,7 +614,7 @@ impl Pane {
         self.vt = Terminal::new(cols, rows);
         self.vt.resize(cols, rows, self.grid.2, self.grid.3);
         self.selection = None;
-        self.dragging = false;
+        self.mouse_press = Default::default();
         self.link_press = None;
         self.link_hover = None;
         self.preedit.clear();

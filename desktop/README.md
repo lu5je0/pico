@@ -109,6 +109,10 @@ printf '\033]99;i=build:p=body;测试全部通过\033\\'
 
 ## 剪贴板与 SSH 截图
 
+猫脸菜单 → **终端行为 → 选中自动复制** 对应 `copy_on_select`，默认关闭。开启后，拖选、双击选词或三击选行会在松开左键时将非空选区写入系统剪贴板。终端程序接管鼠标时，按住 Shift 可使用 Pico 的选区。
+
+Linux 在支持主选区（Primary Selection）的 Wayland 桌面上始终将鼠标选区写入主选区，中键粘贴主选区，右键和粘贴快捷键使用系统剪贴板。关闭自动复制时，选中文字不会覆盖系统剪贴板。macOS 的中键和右键均使用系统剪贴板。
+
 桌面端通过 libghostty 处理 [Kitty OSC 5522](https://sw.kovidgoyal.net/kitty/clipboard/index.html) 格式查询、分块读写和 5522 粘贴事件。支持纯文本与 PNG、JPEG、WebP、GIF、BMP、TIFF 图片。一次写入保存首个受支持的表示，无法同时保留 HTML、图片、文本等多种表示。Linux 的主选择区支持文本。OSC 52 仍用于纯文本。
 
 只有当前获得焦点的活动分屏可以读写系统剪贴板，旁观分屏不会回复。前台程序可以主动请求剪贴板数据，读取时没有额外弹窗。请只在可信的远端会话中使用。
@@ -121,7 +125,7 @@ printf '\033]99;i=build:p=body;测试全部通过\033\\'
 
 ## 本地终端持久化
 
-Linux 和 macOS 默认开启。第一次新建本地终端时，pico 按需启动当前用户的本地服务。无需 SSH、管理员权限或额外安装。点击左上角猫脸 → **保留本地会话** 可开关，设置保存在 `config.toml` 的 `local_persistence`，只影响之后新建的本地标签和分屏。
+Linux 和 macOS 默认开启。第一次新建本地终端时，pico 按需启动当前用户的本地服务。无需 SSH、管理员权限或额外安装。点击左上角猫脸 → **终端行为 → 保留本地会话** 可开关，设置保存在 `config.toml` 的 `local_persistence`，只影响之后新建的本地标签和分屏。
 
 - **蓝点**表示本地持久化，**绿点**表示 SSH 持久化。没有持久化标记的本地终端随标签关闭而结束。
 - 右键持久化标签，选择**断开并保留会话**。当前窗口移除这个标签，Shell 和其中的程序继续运行。之后从右上角或侧栏的「恢复会话」重新接入。分屏时仅在所有分屏都可恢复时提供此操作，从「恢复会话」选择「恢复整组」可还原分屏方向、比例和上次焦点。点击名称旁的箭头可展开并单独接入某个分屏。已在当前进程打开的分屏会从列表中排除。
@@ -274,6 +278,7 @@ font_size = 12.5
 tab_font_size = 14
 padding = 0
 mouse_hide_wait = 3.0
+copy_on_select = false
 adaptive_background = true
 remember_window = true
 step_resize = true
@@ -291,7 +296,7 @@ font_size = 13
 vsync = true
 ```
 
-- 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`mouse_hide_wait`、`adaptive_background`、`safe_area`、`border`、`step_resize`、`split_animation`、`vsync` 和 `local_persistence`。
+- 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`mouse_hide_wait`、`copy_on_select`、`adaptive_background`、`safe_area`、`border`、`step_resize`、`split_animation`、`vsync` 和 `local_persistence`。
 - `remember_window` 在创建窗口前生效，此时 Wayland 尚未报告显示器。可在全局或按 `host`、`os` 设置，不能使用 `screen` 条件。
 - `mouse_hide_wait` 只控制终端区域的鼠标指针。正数表示鼠标闲置多少秒后隐藏，默认 `3.0`，打字不会重新计时。设为 `0` 关闭自动隐藏，设为负数（如 `-1`）则在按键或输入法输入时立即隐藏。移动、点击或滚动鼠标都会重新显示指针。
 - 同一条规则的条件需全部满足。省略的条件不限，数组内任意值匹配即可。`host` 匹配本机短主机名，忽略大小写，与 SSH 目标无关。`os` 可选 `linux` 或 `macos`。
