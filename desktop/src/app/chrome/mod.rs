@@ -62,50 +62,6 @@ impl Desktop {
         }
     }
 
-    fn drag_title(&self, cx: &App) -> String {
-        if let Some(Drag::Tab { group: Some(g), .. }) = &self.drag {
-            g.title.clone()
-        } else {
-            self.tabs[self.tab].title(cx)
-        }
-    }
-
-    fn drag_layer(&self, w: &Window, cx: &mut Context<Self>) -> Div {
-        let pos = w.mouse_position();
-        let sz = w.viewport_size();
-        // X11 uses a layer inside the source window. On Wayland the seat
-        // owns the preview so the window's clip cannot pin it to the edge.
-        let detached = !cfg!(target_os = "macos") && !sizing::wayland() && !self.rail.inside(pos);
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .cursor(CursorStyle::ClosedHand)
-            .when(detached, |layer| {
-                layer.child(
-                    div()
-                        .absolute()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .left(px((f32::from(pos.x) - 86.)
-                            .clamp(2., (f32::from(sz.width) - 180.).max(2.))))
-                        .top(px((f32::from(pos.y) - 16.)
-                            .clamp(2., (f32::from(sz.height) - 36.).max(2.))))
-                        .h(px(32.))
-                        .w(px(176.))
-                        .px_3()
-                        .rounded(px(7.))
-                        .bg(rgb(0x515254))
-                        .border_1()
-                        .border_color(rgb(0x848586))
-                        .text_color(rgb(0xeeeeee))
-                        .text_size(px(14.))
-                        .child("↗")
-                        .child(div().truncate().child(self.drag_title(cx))),
-                )
-            })
-    }
     fn finish_drag(&mut self, e: &MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
         let right = matches!(self.drag, Some(Drag::Right(_)));
         if e.button
@@ -223,7 +179,7 @@ impl Desktop {
                             .map_or_else(|| self.tabs[self.tab].title(cx), |g| g.title.clone())
                     };
                     #[cfg(target_os = "linux")]
-                    if sizing::wayland() {
+                    {
                         if preview.is_some() {
                             return;
                         }
@@ -235,8 +191,6 @@ impl Desktop {
                                 self.drag = None;
                             }
                         }
-                        cx.notify();
-                        return;
                     }
                     #[cfg(target_os = "macos")]
                     preview
@@ -344,12 +298,7 @@ impl Render for Desktop {
         let viewport = w.viewport_size();
         let tiled = sizing::tiled(w);
         let floating = !cfg!(target_os = "macos") && !tiled && self.settings.border;
-        let wayland = sizing::wayland();
-        let inset = if floating && wayland {
-            SHADOW_MARGIN
-        } else {
-            0.
-        };
+        let inset = if floating { SHADOW_MARGIN } else { 0. };
         let stroke: f32 = if floating { 1. } else { 0. };
         let radius: f32 = if floating { 10. } else { 0. };
         let steps = self
@@ -361,7 +310,7 @@ impl Render for Desktop {
         // Wayland applies the grid to actual configure events. Painting at
         // a different size would desynchronize the frame and resize grips.
         let grid = steps
-            .filter(|_| wayland && !tiled)
+            .filter(|_| cfg!(target_os = "linux") && !tiled)
             .map(|step| (step, inset));
         if self.resize_grid != grid {
             self.resize_grid = grid;
@@ -593,13 +542,13 @@ impl Render for Desktop {
             })
             .when(
                 !cfg!(target_os = "macos") && !tiled && self.drag.is_none(),
-                |d| d.children(resize::handles(sz, inset, steps.map(|s| s.hints()))),
+                |d| d.children(resize::handles(sz, inset)),
             )
             .map(|d| match self.drag {
                 // Keep the cursor stable even if a fast drag outruns layout
                 // or crosses another divider. Don't send motion to a PTY.
-                Some(Drag::Tab { .. }) => d.child(self.drag_layer(w, cx)),
-                Some(Drag::Right(ref gesture)) if gesture.moving => d.child(
+                Some(Drag::Tab { .. })
+                | Some(Drag::Right(sidebar::RightDrag { moving: true, .. })) => d.child(
                     div()
                         .absolute()
                         .inset_0()

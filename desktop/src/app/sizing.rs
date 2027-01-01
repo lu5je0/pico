@@ -20,14 +20,11 @@ fn axis(n: f32, base: f32, cell: f32, minimum: f32) -> f32 {
     (base + count * cell).ceil()
 }
 
-pub(super) fn wayland() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        gpui::guess_compositor() == "Wayland"
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
+pub(super) fn shadow(settings: &Settings) -> f32 {
+    if cfg!(target_os = "linux") && settings.border {
+        chrome::SHADOW_MARGIN
+    } else {
+        0.
     }
 }
 
@@ -35,7 +32,6 @@ pub(super) fn wayland() -> bool {
 pub(super) struct Steps {
     cell: (f32, f32),
     base: (f32, f32),
-    scale: f32,
 }
 impl Steps {
     pub fn new(pt: f32, settings: &Settings, scale: f32, stroke: f32) -> Self {
@@ -47,17 +43,7 @@ impl Steps {
                 2. * stroke + insets.left + insets.right,
                 2. * stroke + insets.top + insets.bottom + chrome::BAR_HEIGHT,
             ),
-            scale,
         }
-    }
-    pub fn hints(self) -> (i32, i32, i32, i32) {
-        let pixels = |d: f32| (d * self.scale).round() as i32;
-        (
-            pixels(self.cell.0),
-            pixels(self.cell.1),
-            pixels(self.base.0),
-            pixels(self.base.1),
-        )
     }
     #[cfg(target_os = "macos")]
     pub fn step(self) -> (f32, f32) {
@@ -110,14 +96,8 @@ impl Desktop {
                         } else {
                             0.
                         };
-                        let next = Steps::new(s.pt, &s.settings, w.scale_factor(), stroke).nearest(
-                            before,
-                            if wayland() && s.settings.border {
-                                chrome::SHADOW_MARGIN
-                            } else {
-                                0.
-                            },
-                        );
+                        let next = Steps::new(s.pt, &s.settings, w.scale_factor(), stroke)
+                            .nearest(before, shadow(&s.settings));
                         if (next.width - before.width).abs() > px(0.75)
                             || (next.height - before.height).abs() > px(0.75)
                         {
@@ -141,19 +121,16 @@ mod tests {
         let steps = Steps {
             cell: (9., 19.5),
             base: (8., 34.),
-            scale: 2.,
         };
         let next = steps.nearest(size(px(1024.), px(852.)), 0.);
         assert_eq!(next, size(px(1025.), px(853.)));
         assert_eq!(steps.nearest(next, 0.), next);
-        assert_eq!(steps.hints(), (18, 39, 16, 68));
     }
     #[test]
     fn wayland_shadow_is_outside_the_grid() {
         let steps = Steps {
             cell: (10., 22.),
             base: (2., 35.),
-            scale: 1.,
         };
         let outer = steps.nearest(size(px(1149.), px(857.)), 72.);
         assert_eq!(outer, size(px(1146.), px(861.)));
@@ -169,7 +146,6 @@ mod tests {
         let steps = Steps {
             cell: (17. / scale, 37. / scale),
             base: (2., 35.),
-            scale,
         };
         // 91 cells need 928.2 logical pixels plus the two border pixels.
         let visible = steps.nearest(size(px(931.), px(740.)), 0.);

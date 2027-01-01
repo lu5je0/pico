@@ -11,7 +11,7 @@ pico-core = { path = "../shared/pico-core" }
 image = { version = "0.25", default-features = false }
 png = "0.18.1"
 tempfile = "3"
-gpui = { path = "../third_party/gpui", version = "=0.2.2", features = ["runtime_shaders"] }
+gpui = { path = "../third_party/gpui", version = "=0.2.2", default-features = false, features = ["wayland", "runtime_shaders"] }
 anyhow = "1"
 mlua = { version = "0.12", features = ["luajit", "vendored", "async", "error-send"] }
 async-channel = "2"
@@ -32,7 +32,6 @@ url = "2"
 zbus = "5.19"
 async-io = "2.6"
 oo7 = { version = "0.5", default-features = false, features = ["async-std", "native_crypto"] }
-x11rb = "0.13.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 async-process = "2.6"

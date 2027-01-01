@@ -8,7 +8,7 @@ pico 是一款面向 Linux 和 macOS 的原生终端。支持多标签、分屏�
 
 启动 `pico` 打开本地登录 Shell。左键点 **＋** 新建本地标签，滚动标签栏切换会话，横向拖动标签调整顺序。右键标签可以直接分屏、重命名、移动或关闭，当前标签保持不变。分屏后拖动分隔线调整大小。
 
-多标签时拖出标签栏松开会拆成新窗口，拖到同一进程的另一个 pico 窗口可以并入，原分屏和 Shell 一起保留。macOS 上拖到目标窗口出现「并入此窗口」后即可松手，放在标签栏可指定插入位置，放在正文会追加到末尾。最后一个标签也能并入另一窗口。Wayland 下跨窗拖入会追加到末尾。Linux 默认复用同一桌面会话中的实例，使用 `--new-instance` 可单独启动。
+多标签时拖出标签栏松开会拆成新窗口，拖到同一进程的另一个 pico 窗口可以并入，原分屏和 Shell 一起保留。macOS 上拖到目标窗口出现「并入此窗口」后即可松手，放在标签栏可指定插入位置，放在正文会追加到末尾。最后一个标签也能并入另一窗口。Wayland 下跨窗拖入会追加到末尾。Linux 图形界面仅支持 Wayland，默认复用同一桌面会话中的实例，使用 `--new-instance` 可单独启动。
 
 ### 连接 SSH 服务器
 
@@ -244,7 +244,7 @@ macOS 的 pico 菜单提供「设置…」。Shell 菜单按窗口、标签和�
 | New Window / Close Window | `⌘↩` / `⇧⌘D` | 在当前标签左右分屏或关闭当前分屏 |
 | Reset | `⌥⌘R` | 重置当前分屏的本地显示、模式和滚动历史，保留进程和连接 |
 
-Linux 通过会话总线为每个窗口单独导出 `com.canonical.dbusmenu`。X11 使用 AppMenu Registrar 和 KDE 窗口属性，Wayland 使用 KDE AppMenu 协议。菜单需要桌面面板支持，GNOME 默认面板不会显示它。左上角的猫脸菜单仍然可用。
+Linux 通过会话总线为每个窗口单独导出 `com.canonical.dbusmenu`，并通过 Wayland 的 KDE AppMenu 协议注册窗口菜单。菜单需要桌面面板支持，GNOME 默认面板不会显示它。左上角的猫脸菜单仍然可用。
 
 ## 窗口与本机设置
 
@@ -354,7 +354,7 @@ bash desktop/install.sh
 pico --version
 ```
 
-NixOS 构建脚本使用 [dev/flake.nix](dev/flake.nix) 提供的工具链。其他 glibc Linux 环境需要 Rust 2024 工具链、C 编译器、pkg-config、Fontconfig、FreeType、XKB、XCB、Wayland 和 Vulkan 开发库，运行时需要 Vulkan 驱动和 OpenSSH。保存密码需要支持加密会话的 Secret Service。NixOS 编译的二进制依赖这台机器上的 Nix 运行库，在其他发行版上请从源码构建。
+NixOS 构建脚本使用 [dev/flake.nix](dev/flake.nix) 提供的工具链。其他 glibc Linux 环境需要 Rust 2024 工具链、C 编译器、pkg-config、Fontconfig、FreeType、XKB、Wayland 和 Vulkan 开发库，运行时需要 Vulkan 驱动和 OpenSSH。保存密码需要支持加密会话的 Secret Service。NixOS 编译的二进制依赖这台机器上的 Nix 运行库，在其他发行版上请从源码构建。
 
 ```sh
 cd desktop

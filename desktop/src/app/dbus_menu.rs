@@ -5,16 +5,11 @@ use super::{
     global_menu::{Command, MENUS},
 };
 use async_channel::Sender;
-use futures_lite::StreamExt;
 use gpui::{Context, Task, Window};
 use std::collections::HashMap;
-use zbus::{
-    Connection, fdo,
-    zvariant::{ObjectPath, Value},
-};
+use zbus::{fdo, zvariant::Value};
 
 const PATH: &str = "/io/pico/Menu";
-const REGISTRAR: &str = "com.canonical.AppMenu.Registrar";
 type Props = HashMap<String, Value<'static>>;
 type Layout = (i32, Props, Vec<Value<'static>>);
 
@@ -172,33 +167,6 @@ impl Export {
     }
 }
 
-async fn register_x11(conn: Connection, xid: u32) -> zbus::Result<()> {
-    let bus = fdo::DBusProxy::new(&conn).await?;
-    let mut changes = bus
-        .receive_name_owner_changed_with_args(&[(0, REGISTRAR)])
-        .await?;
-    let path = ObjectPath::try_from(PATH)?;
-    let body = (xid, path);
-    let register = || {
-        conn.call_method(
-            Some(REGISTRAR),
-            "/com/canonical/AppMenu/Registrar",
-            Some(REGISTRAR),
-            "RegisterWindow",
-            &body,
-        )
-    };
-    if bus.name_has_owner(REGISTRAR.try_into()?).await? {
-        let _ = register().await;
-    }
-    while let Some(change) = changes.next().await {
-        if change.args()?.new_owner().is_some() {
-            let _ = register().await;
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn install(w: &Window, cx: &mut Context<Desktop>) -> Task<()> {
     let (tx, rx) = async_channel::bounded(32);
     let connection = cx.background_executor().spawn(async move {
@@ -212,13 +180,12 @@ pub(super) fn install(w: &Window, cx: &mut Context<Desktop>) -> Task<()> {
         let Some(service) = conn.unique_name() else {
             return;
         };
-        let Ok(xid) = weak.update_in(cx, |_, w, _| w.set_app_menu(service.as_str(), PATH)) else {
+        if weak
+            .update_in(cx, |_, w, _| w.set_app_menu(service.as_str(), PATH))
+            .is_err()
+        {
             return;
-        };
-        let _watch = xid.map(|id| {
-            cx.background_executor()
-                .spawn(register_x11(conn.clone(), id))
-        });
+        }
         while let Ok(action) = rx.recv().await {
             if weak
                 .update_in(cx, |app, w, cx| app.global_command(&action, w, cx))

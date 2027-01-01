@@ -167,18 +167,17 @@ impl Desktop {
         let Some(source) = w.window_handle().downcast::<Self>() else {
             return;
         };
-        let hit = Pointer::at_release(w, pos);
+        #[cfg(target_os = "linux")]
+        let _ = pos;
+        #[cfg(target_os = "macos")]
+        let hit = mac::target(w, pos);
         #[cfg(target_os = "macos")]
         let display_id = mac::pointer_display(Some((w, pos)), cx);
         #[cfg(not(target_os = "macos"))]
         let display_id = None;
         // A Wayland pointer remains grabbed by the source through button-up.
         // Wait for the compositor's leave/enter pair, without blocking input.
-        let wait = if matches!(hit, Pointer::Compositor) {
-            42
-        } else {
-            0
-        };
+        let wait = if cfg!(target_os = "linux") { 42 } else { 0 };
         cx.spawn(async move |_, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(wait))
@@ -190,10 +189,21 @@ impl Desktop {
                     .filter_map(|h| h.downcast::<Desktop>())
                     .filter(|h| *h != source)
                     .find_map(|h| {
-                        h.update(cx, |_, w, _| hit.over(w))
-                            .ok()
-                            .flatten()
-                            .map(|p| (h, p))
+                        h.update(cx, |_, w, _| {
+                            #[cfg(target_os = "linux")]
+                            {
+                                w.is_window_hovered().then_some(None::<Point<Pixels>>)
+                            }
+                            #[cfg(target_os = "macos")]
+                            {
+                                hit.and_then(|(id, p)| {
+                                    (mac::window_number(w) == Some(id)).then_some(Some(p))
+                                })
+                            }
+                        })
+                        .ok()
+                        .flatten()
+                        .map(|p| (h, p))
                     });
                 let _ = source.update(cx, |s, w, cx| {
                     // Other tabs or a background PTY may have exited during handoff.
@@ -260,98 +270,6 @@ impl Desktop {
         })
         .detach();
     }
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-enum Pointer {
-    Compositor,
-    #[cfg(target_os = "macos")]
-    Mac(Option<(isize, Point<Pixels>)>),
-    #[cfg(target_os = "linux")]
-    Screen(Point<Pixels>),
-    #[cfg(target_os = "linux")]
-    X11(Vec<(Bounds<Pixels>, Point<Pixels>)>),
-}
-
-impl Pointer {
-    fn at_release(w: &Window, pos: Point<Pixels>) -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some()
-                || std::env::var_os("WAYLAND_SOCKET").is_some()
-            {
-                return Self::Compositor;
-            }
-            if let Some(path) = x11_pointer(w.scale_factor()) {
-                return Self::X11(path);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Self::Mac(mac::target(w, pos))
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Self::Screen(w.bounds().origin + pos)
-        }
-    }
-
-    // Wayland has no global window origins. Enter gives us the target but
-    // GPUI only updates its local mouse position on the next motion event.
-    fn over(&self, w: &Window) -> Option<Option<Point<Pixels>>> {
-        match self {
-            Pointer::Compositor => w.is_window_hovered().then_some(None),
-            #[cfg(target_os = "macos")]
-            Pointer::Mac(hit) => {
-                hit.and_then(|(id, p)| (mac::window_number(w) == Some(id)).then_some(Some(p)))
-            }
-            #[cfg(target_os = "linux")]
-            Pointer::Screen(p) => w.bounds().contains(p).then(|| Some(*p - w.bounds().origin)),
-            #[cfg(target_os = "linux")]
-            Pointer::X11(path) => {
-                let b = w.bounds();
-                path.iter()
-                    .find(|(r, _)| {
-                        (r.origin.x - b.origin.x).abs() < px(1.)
-                            && (r.origin.y - b.origin.y).abs() < px(1.)
-                            && (r.size.width - b.size.width).abs() < px(1.)
-                            && (r.size.height - b.size.height).abs() < px(1.)
-                    })
-                    .map(|(_, p)| Some(*p))
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn x11_pointer(scale: f32) -> Option<Vec<(Bounds<Pixels>, Point<Pixels>)>> {
-    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
-    // GPUI 0.2.2's X11 raw handle is unimplemented. Use only the topmost
-    // child chain so an obscured window doesn't receive the tab.
-    let (connection, screen) = x11rb::connect(None).ok()?;
-    let mut current = connection.setup().roots[screen].root;
-    let mut path = Vec::new();
-    for _ in 0..12 {
-        let p = connection.query_pointer(current).ok()?.reply().ok()?;
-        if current != connection.setup().roots[screen].root {
-            let g = connection.get_geometry(current).ok()?.reply().ok()?;
-            let logical = |v: f32| px(v / scale);
-            let local = point(logical(p.win_x as f32), logical(p.win_y as f32));
-            let root = point(logical(p.root_x as f32), logical(p.root_y as f32));
-            path.push((
-                Bounds::new(
-                    root - local,
-                    size(logical(g.width as f32), logical(g.height as f32)),
-                ),
-                local,
-            ));
-        }
-        if p.child == 0 {
-            break;
-        }
-        current = p.child;
-    }
-    Some(path)
 }
 
 #[cfg(test)]

@@ -113,7 +113,7 @@ fn create_window(
     cx: &mut App,
 ) -> Result<WindowHandle<Desktop>> {
     let settings = Settings::load()?;
-    let margin = if sizing::wayland() {
+    let margin = if cfg!(target_os = "linux") {
         2. * chrome::SHADOW_MARGIN
     } else {
         0.

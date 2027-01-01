@@ -6,7 +6,6 @@
   rustc,
   pkg-config,
   writeTextDir,
-  libxcb,
   libxkbcommon,
   freetype,
   fontconfig,
@@ -59,7 +58,6 @@ let
     ++ lib.optionals mac [ rustPlatform.bindgenHook ];
     buildInputs = [ freetype ] ++ lib.optionals linux [
       fontconfig
-      libxcb
       libxkbcommon
       vulkan-loader
       wayland

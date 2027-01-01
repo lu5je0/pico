@@ -7,7 +7,7 @@
       shell = system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          libs = with pkgs; [ fontconfig freetype libxkbcommon libxcb vulkan-loader wayland ];
+          libs = with pkgs; [ fontconfig freetype libxkbcommon vulkan-loader wayland ];
         in {
           default = pkgs.mkShell {
             nativeBuildInputs = with pkgs; [ cargo rustc pkg-config rustfmt ];

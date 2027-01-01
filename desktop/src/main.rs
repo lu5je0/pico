@@ -88,6 +88,11 @@ fn main() {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if gpui::guess_compositor() != "Wayland" {
+        eprintln!("pico · Linux 图形界面需要 Wayland 会话，请检查 WAYLAND_DISPLAY");
+        std::process::exit(1);
+    }
     let cwd = std::env::current_dir().ok();
     // Finder launches bundles at /, whereas the CLI should keep its cwd.
     #[cfg(target_os = "macos")]

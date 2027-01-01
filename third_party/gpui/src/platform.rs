@@ -899,6 +899,7 @@ impl PlatformInputHandler {
         Self { cx, handler }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows", feature = "x11"))]
     fn selected_text_range(&mut self, ignore_disabled_input: bool) -> Option<UTF16Selection> {
         self.cx
             .update(|window, cx| {

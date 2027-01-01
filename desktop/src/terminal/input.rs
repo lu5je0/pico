@@ -167,7 +167,7 @@ impl EntityInputHandler for Pane {
         Some(candidate_bounds(
             self.ime,
             w.scale_factor(),
-            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            cfg!(target_os = "linux"),
         ))
     }
     fn character_index_for_point(

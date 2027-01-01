@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-pico 是一款运行在 Linux、macOS 和 Android 上的原生终端。
+pico 是一款运行在 Linux（Wayland）、macOS 和 Android 上的原生终端。
 
 在桌面上，启动 pico 就能使用本地 Shell。你可以用标签页管理项目，在编辑器旁边开一个分屏跑测试，稍后再回来继续使用原来的 Shell 和分屏布局。
 

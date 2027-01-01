@@ -84,16 +84,13 @@ fn socket_name() -> Option<String> {
     if !dir.is_absolute() || !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
         return None;
     }
-    let (backend, display) = ["WAYLAND_DISPLAY", "DISPLAY"]
-        .into_iter()
-        .find_map(|key| env::var_os(key).filter(|v| !v.is_empty()).map(|v| (key, v)))?;
+    let display = env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty())?;
     let exe = fs::metadata("/proc/self/exe").ok()?;
     Some(name(
         uid,
         (exe.dev(), exe.ino()),
         &[
             &dir,
-            Path::new(backend),
             Path::new(&display),
             &std::path::absolute(crate::config::directory()).ok()?,
             &std::path::absolute(crate::config::servers_path()).ok()?,

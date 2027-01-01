@@ -92,6 +92,7 @@ x11 = [
     "font-kit",
     "as-raw-xcb-connection",
     "x11rb",
+    "xkbcommon/x11",
     "xkbcommon",
     "xim",
     "x11-clipboard",
@@ -450,10 +451,7 @@ package = "zed-xim"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.xkbcommon]
 version = "0.8.0"
-features = [
-    "wayland",
-    "x11",
-]
+features = ["wayland"]
 optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.build-dependencies.naga]

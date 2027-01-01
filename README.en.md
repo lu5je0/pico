@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-pico is a native terminal for Linux, macOS, and Android.
+pico is a native terminal for Linux (Wayland), macOS, and Android.
 
 On the desktop, pico opens a local shell. Organize projects in tabs, run tests next to your editor, and pick up where you left off with your shells and pane layout intact.
 

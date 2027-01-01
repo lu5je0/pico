@@ -1,5 +1,9 @@
 # pico 项目约定
 
+## Linux 桌面支持
+
+- Pico 的 Linux 图形界面只支持原生 Wayland。构建、打包和测试均按 Wayland 处理，不启用 X11 或 XWayland 后端。命令行和无界面服务无需图形会话。
+
 ## 回退机制（fallback）
 
 - 本项目所说的 fallback，特指新功能不可用或执行失败时，自动切回旧功能、旧实现或旧路径。
