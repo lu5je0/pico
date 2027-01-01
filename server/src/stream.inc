@@ -51,7 +51,7 @@ static void reply(int p,char code) {
         return;
     }
     /* A single byte on a fresh socket always precedes the queued viewport.
-     * Local terminal-browser uses the master for foreground PTY checks.
+     * Local clients use the master to identify the shell session.
      * Plain read(2) clients automatically discard the ancillary descriptor. */
     struct iovec iov={.iov_base=&code,.iov_len=1};
     struct msghdr msg={.msg_iov=&iov,.msg_iovlen=1};

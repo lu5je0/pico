@@ -77,23 +77,23 @@ static char pop_history(struct history *h) {
 }
 
 static void discard_line(struct history *h) {
-    // Evict a complete, unstyled line without touching each byte. Wrapped
-    // lines or any possible colour carry still take the original path.
-    const char *start=h->ring+h->off;
-    unsigned span=h->used<KEEP-h->off?h->used:KEEP-h->off;
-    const char *end=memchr(start,'\n',span);
-    if (end && !memchr(start,27,(size_t)(end-start))) {
-        unsigned len=(unsigned)(end-start)+1;
-        h->off=(h->off+len)%KEEP;
-        h->used-=len;
-        return;
-    }
-    // A colour may span thousands of lines. Carry a bounded sequence of style
-    // changes from evicted lines so the oldest retained line still has a style.
+    // Skip printable spans in bulk even on styled lines. An SGR may
+    // straddle the end of the ring, so consume the sequence separately.
     while (h->used) {
-        char c=pop_history(h);
-        if (c=='\n') break;
-        if (c!=27) continue;
+        const char *start=h->ring+h->off;
+        unsigned span=h->used<KEEP-h->off?h->used:KEEP-h->off;
+        // Bound rescans when a long line changes colour every few bytes.
+        if (span>SGR_MAX) span=SGR_MAX;
+        const char *end=memchr(start,'\n',span);
+        if (end) span=(unsigned)(end-start)+1;
+        const char *esc=memchr(start,27,span);
+        unsigned skip=esc?(unsigned)(esc-start)+1:span;
+        h->off=(h->off+skip)%KEEP;
+        h->used-=skip;
+        if (!esc) {
+            if (end) break;
+            continue;
+        }
         char seq[SGR_MAX]={27};
         unsigned n=1;
         while (h->used && n<sizeof(seq) && seq[n-1]!='m') seq[n++]=pop_history(h);
@@ -125,6 +125,22 @@ static void save_line(struct history *h) {
 
 static bool incomplete(const struct history *h) {
     return h->skip!=TEXT || h->utf!=0;
+}
+
+// Check eight bytes at once without alignment or aliasing assumptions.
+// For ASCII, subtracting space flags controls and adding one flags DEL.
+// A non-ASCII byte itself forces the scalar parser to handle the word.
+static size_t ascii_run(const unsigned char *data,size_t limit) {
+    size_t n=0;
+    const uint64_t ones=UINT64_C(0x0101010101010101);
+    while (limit-n>=sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word,data+n,sizeof(word));
+        if ((word | (word-32*ones) | (word+ones)) & (128*ones)) break;
+        n+=sizeof(word);
+    }
+    while (n<limit && (unsigned)(data[n]-32)<95) n++;
+    return n;
 }
 
 /* PTY reads have no framing. A viewer which missed the start of an escape
@@ -167,8 +183,7 @@ static size_t remember(struct history *h,const unsigned char *data,size_t n) {
         // controls, tabs, pending UTF-8 and the first safe splice point.
         if (!h->overflow && !h->utf && data[i]>=32 && data[i]<127) {
             size_t limit=n-i<LINE-h->len?n-i:LINE-h->len;
-            size_t len=1;
-            while (len<limit && (unsigned)(data[i+len]-32)<95) len++;
+            size_t len=ascii_run(data+i,limit);
             memcpy(h->line+h->len,data+i,len);
             h->len+=(unsigned)len;
             i+=len-1;
@@ -197,7 +212,10 @@ static void write_history(int p,struct history *h) {
     struct peer *c=&peers[p];
     memcpy(output[p]+c->queued,h->carry,h->carry_len);
     c->queued+=h->carry_len;
-    for (unsigned i=0;i<h->used;i++) output[p][c->queued++]=h->ring[(h->off+i)%KEEP];
+    unsigned first=h->used<KEEP-h->off?h->used:KEEP-h->off;
+    memcpy(output[p]+c->queued,h->ring+h->off,first);
+    if (first<h->used) memcpy(output[p]+c->queued+first,h->ring,h->used-first);
+    c->queued+=h->used;
     if (!h->utf && replayable(h)) {
         memcpy(output[p]+c->queued,h->line,h->len);
         c->queued+=h->len;
@@ -273,34 +291,54 @@ static bool restore_input_modes(GhosttyTerminal vt,int p) {
     return true;
 }
 
+static void free_screen(struct session *s) {
+    if (s->render) ghostty_render_state_free(s->render);
+    if (s->formatter) ghostty_formatter_free(s->formatter);
+    if (s->vt) ghostty_terminal_free(s->vt);
+    s->render=NULL;
+    s->formatter=NULL;
+    s->vt=NULL;
+}
+
+// Allocate on the first replay only. The formatter references this VT,
+// while the render state is refreshed on every replay, including resize.
+static bool prepare_snapshot(struct session *s) {
+    if (s->formatter) return true;
+    GhosttyFormatter fmt=NULL;
+    GhosttyFormatterFormat format=GHOSTTY_FORMATTER_FORMAT_VT;
+    GhosttyFormatterExtras extras=GHOSTTY_FORMATTER_EXTRA_STYLE;
+    bool trim=false;
+    if (ghostty_formatter_terminal_new(NULL,&fmt,s->vt)!=GHOSTTY_SUCCESS) return false;
+    if (ghostty_formatter_set(fmt,GHOSTTY_FORMATTER_OPT_EMIT,&format)!=GHOSTTY_SUCCESS ||
+        ghostty_formatter_set(fmt,GHOSTTY_FORMATTER_OPT_TRIM,&trim)!=GHOSTTY_SUCCESS ||
+        ghostty_formatter_set(fmt,GHOSTTY_FORMATTER_OPT_EXTRAS,&extras)!=GHOSTTY_SUCCESS ||
+        ghostty_render_state_new(NULL,&s->render)!=GHOSTTY_SUCCESS) {
+        ghostty_formatter_free(fmt);
+        return false;
+    }
+    s->formatter=fmt;
+    return true;
+}
+
 static bool snapshot(struct session *s,int p) {
     struct peer *c=&peers[p];
     GhosttyTerminal vt=s->vt;
-    if (!vt) return false;
-    GhosttyFormatter fmt=NULL;
-    GhosttyRenderState render=NULL;
-    GhosttyFormatterFormat format=GHOSTTY_FORMATTER_FORMAT_VT;
-    GhosttyFormatterExtras extras=GHOSTTY_FORMATTER_EXTRA_STYLE;
+    if (!vt || !prepare_snapshot(s)) return false;
     GhosttyRenderStateCursor cursor=GHOSTTY_INIT_SIZED(GhosttyRenderStateCursor);
     GhosttyTerminalScreen screen;
-    bool trim=false,ok=false,visible;
+    bool visible;
     uint16_t x,y;
     size_t count=0;
     // Shared scratch space: the daemon processes one replay at a time.
     static uint8_t buf[2*1024*1024];
     static struct history filtered;
-    if (ghostty_formatter_terminal_new(NULL,&fmt,vt)!=GHOSTTY_SUCCESS ||
-        ghostty_formatter_set(fmt,GHOSTTY_FORMATTER_OPT_EMIT,&format)!=GHOSTTY_SUCCESS ||
-        ghostty_formatter_set(fmt,GHOSTTY_FORMATTER_OPT_TRIM,&trim)!=GHOSTTY_SUCCESS ||
-        ghostty_formatter_set(fmt,GHOSTTY_FORMATTER_OPT_EXTRAS,&extras)!=GHOSTTY_SUCCESS ||
-        ghostty_formatter_format_buf(fmt,buf,sizeof(buf),&count)!=GHOSTTY_SUCCESS ||
+    if (ghostty_formatter_format_buf(s->formatter,buf,sizeof(buf),&count)!=GHOSTTY_SUCCESS ||
         ghostty_terminal_get(vt,GHOSTTY_TERMINAL_DATA_CURSOR_X,&x)!=GHOSTTY_SUCCESS ||
         ghostty_terminal_get(vt,GHOSTTY_TERMINAL_DATA_CURSOR_Y,&y)!=GHOSTTY_SUCCESS ||
         ghostty_terminal_get(vt,GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE,&visible)!=GHOSTTY_SUCCESS ||
         ghostty_terminal_get(vt,GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,&screen)!=GHOSTTY_SUCCESS ||
-        ghostty_render_state_new(NULL,&render)!=GHOSTTY_SUCCESS ||
-        ghostty_render_state_update(render,vt)!=GHOSTTY_SUCCESS ||
-        ghostty_render_state_get(render,GHOSTTY_RENDER_STATE_DATA_CURSOR,&cursor)!=GHOSTTY_SUCCESS) goto done;
+        ghostty_render_state_update(s->render,vt)!=GHOSTTY_SUCCESS ||
+        ghostty_render_state_get(s->render,GHOSTTY_RENDER_STATE_DATA_CURSOR,&cursor)!=GHOSTTY_SUCCESS) return false;
     // Keep the same allowlist as the text fallback. Generate all non-SGR
     // controls ourselves from state, never from an untrusted escape sequence.
     memset(&filtered,0,sizeof(filtered));
@@ -311,20 +349,18 @@ static bool snapshot(struct session *s,int p) {
         c->queued+=8;
     }
     write_history(p,&filtered);
-    if (!restore_input_modes(vt,p)) goto done;
+    if (!restore_input_modes(vt,p)) return false;
     size_t program_len=strlen(s->program);
-    if (program_len>=OUTPUT-c->queued) goto done;
+    if (program_len>=OUTPUT-c->queued) return false;
     memcpy(output[p]+c->queued,s->program,program_len);
     c->queued+=(unsigned)program_len;
     unsigned shape=cursor.visual_style==GHOSTTY_CURSOR_STYLE_BAR?5:
                    cursor.visual_style==GHOSTTY_CURSOR_STYLE_UNDERLINE?3:1;
     int n=snprintf((char*)output[p]+c->queued,OUTPUT-c->queued,
                    "\033[%u;%uH\033[%u q\033[?25%c",y+1u,x+1u,shape+!cursor.blinking,visible?'h':'l');
-    if (n>0 && (size_t)n<OUTPUT-c->queued) { c->queued+=(unsigned)n; ok=true; }
-done:
-    if (render) ghostty_render_state_free(render);
-    if (fmt) ghostty_formatter_free(fmt);
-    return ok;
+    if (n<=0 || (size_t)n>=OUTPUT-c->queued) return false;
+    c->queued+=(unsigned)n;
+    return true;
 }
 
 static void queue_bytes(int p,const unsigned char *data,unsigned len) {

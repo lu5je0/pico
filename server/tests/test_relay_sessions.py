@@ -115,7 +115,7 @@ class RelayTests(unittest.TestCase):
         self.p.wait(timeout=4)
 
     def test_host_isolation(self):
-        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.13\n')
+        self.assertEqual(self.command('version').stdout, b'pico-server 1.3.14\n')
         help_text=self.command('--help')
         self.assertEqual(help_text.returncode,0)
         for token in (b'list',b'--json',b'stop --all',b'resume',b'jump ID HOST PORT USER'):
@@ -363,6 +363,84 @@ os.write(1,('COUNTS=%d,%d' % (data.count(b'a'),data.count(b'b'))).encode())
         finally:
             one.detach()
             if two: two.detach()
+
+    def test_idle_handshake_expires_without_other_io(self):
+        self.start()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as idle:
+            idle.settimeout(6)
+            idle.connect(str(self.sock))
+            # No other client or PTY should be needed to wake the timer.
+            self.assertFalse(select.select([idle], [], [], .1)[0])
+            self.assertEqual(idle.recv(1), b'')
+        self.assertEqual(self.command('status').returncode, 0)
+
+    def test_fanout_keeps_snapshot_and_live_bytes_in_order(self):
+        # A viewer can receive its snapshot and the first live packet in
+        # adjacent turns. Both readers must then see the exact same stream.
+        script = self.base/'fanout'
+        script.write_text(r"""#!/usr/bin/env python3
+import os, tty
+tty.setraw(0)
+os.write(1, b'START')
+os.read(0, 1)
+data = memoryview(bytes(range(256))*256 + b'FANOUT-END')
+while data:
+    data = data[os.write(1, data):]
+os.read(0, 1)
+""")
+        script.chmod(0o700)
+        self.env['SHELL'] = str(script)
+        self.start()
+        primary = Terminal(self.env)
+        self.addCleanup(primary.detach)
+        primary.until(b'START')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as viewer:
+            viewer.settimeout(3)
+            viewer.connect(str(self.sock))
+            viewer.sendall(b'R'+SESSION.encode()+struct.pack('HHHH', 24, 80, 960, 480))
+            self.assertEqual(viewer.recv(1), b'K')
+            os.write(primary.master, b'x')
+            expected = bytes(range(256))*256 + b'FANOUT-END'
+            self.assertEqual(primary.until(b'FANOUT-END'), expected)
+            data = bytearray()
+            while not data.endswith(b'FANOUT-END'):
+                packet = viewer.recv(16384)
+                self.assertTrue(packet)
+                data.extend(packet)
+            snapshot, marker, live = data.partition(b'\x1b[?25h')
+            self.assertIn(b'START', snapshot)
+            self.assertTrue(marker)
+            self.assertEqual(live, expected)
+
+    def test_wrapped_history_preserves_style_and_control_boundaries(self):
+        # A grid wider than the mirror limit exercises the text ring directly.
+        script = self.base/'history'
+        script.write_text(r"""#!/usr/bin/env python3
+import os, tty
+tty.setraw(0)
+data = memoryview(b'\x1b[36m' + (b'a'*77 + b'\r\n')*950 +
+                  b'\x1b[31m' + (b'b'*41 + b'\x1b[1mC\x1b[22m\r\n')*18 +
+                  b'abcdefgh\x1b]52;c;PRIVATE\x07ijklmnop\r\n' +
+                  b'1234567#DA\x1b[33mTA:TRANSFER\r\n' + '完成'.encode() + b'END')
+while data:
+    data = data[os.write(1, data):]
+os.read(0, 1)
+""")
+        script.chmod(0o700)
+        self.env['SHELL'] = str(script)
+        self.start()
+        geometry = (24, 513, 0, 0)
+        primary = Terminal(self.env, geometry=geometry)
+        self.addCleanup(primary.detach)
+        primary.until(b'END')
+        peer = Terminal(self.env, geometry=geometry, op='resume')
+        self.addCleanup(peer.detach)
+        data = peer.until(b'END')
+        self.assertTrue(data.startswith(b'\x1b[36m' + b'a'*77 + b'\r\n'))
+        self.assertIn(b'\x1b[31m'+(b'b'*41+b'\x1b[1mC\x1b[22m\r\n')*18, data)
+        self.assertTrue(data.endswith(b'abcdefghijklmnop\r\n' + '完成END'.encode()))
+        self.assertNotIn(b'PRIVATE', data)
+        self.assertNotIn(b'TRANSFER', data)
 
     def test_slow_viewer_catches_up_without_blocking_primary(self):
         self.start()

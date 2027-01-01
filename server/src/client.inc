@@ -18,9 +18,10 @@ static int proxy(int sock) {
             resized=0; buf[0]='W';
             if (get_size(buf+1) && send(sock,buf,1+sizeof(struct winsize),MSG_NOSIGNAL)<0) return 1;
         }
-        struct pollfd fds[2]={{0,POLLIN,0},{sock,POLLIN,0}};
-        int rc=poll(fds,2,500);
+        struct pollfd fds[3]={{0,POLLIN,0},{sock,POLLIN,0},{wake_pipe[0],POLLIN,0}};
+        int rc=poll(fds,3,-1);
         if (rc<0) { if (errno==EINTR) continue; return 1; }
+        if (fds[2].revents) drain_wakeup();
         if (fds[1].revents&POLLIN) {
             ssize_t n=recv(sock,buf,BLOCK,0);
             if (n<0 && errno==EINTR) continue;
@@ -70,6 +71,7 @@ static int client_with_parent(char op,const char *id,const struct destination *t
     if (terminal) {
         on(SIGINT,stop); on(SIGTERM,stop); on(SIGHUP,stop); on(SIGWINCH,winch);
         if (tcgetattr(0,&cooked) || !get_size(command+len)) return 1;
+        if (!open_wakeup()) return 1;
         raw=cooked; cfmakeraw(&raw);
         if (tcsetattr(0,TCSANOW,&raw)) return 1;
         len+=sizeof(struct winsize);
@@ -120,7 +122,7 @@ static int client_with_parent(char op,const char *id,const struct destination *t
         else if (n==1 && response[0]=='E' && (listing || op=='T' || op=='X' || op=='R'))
             fputs("Command unsupported by the running server. An update takes effect at its next start.\r\n",stderr);
     }
-    if (terminal) tcsetattr(0,TCSANOW,&cooked);
+    if (terminal) { close_wakeup(); tcsetattr(0,TCSANOW,&cooked); }
     close(fd);
     return result;
 }

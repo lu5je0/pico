@@ -26,7 +26,7 @@ int main(int argc,char **argv) {
         close(dir);
         return result;
     }
-    if (argc==2 && !strcmp(argv[1],"version")) { puts("pico-server 1.3.13"); return 0; }
+    if (argc==2 && !strcmp(argv[1],"version")) { puts("pico-server 1.3.14"); return 0; }
     if (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) { usage(stdout); return 0; }
     bool serving=argc==2 && !strcmp(argv[1],"serve");
     char op=0;

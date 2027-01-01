@@ -1,7 +1,7 @@
 /* Process signals, command-line validation and same-UID Unix sockets. */
-static void stop(int sig) { (void)sig; stopping=1; }
+static void stop(int sig) { (void)sig; stopping=1; wake_dispatcher(); }
 #ifndef PICO_LOCAL
-static void winch(int sig) { (void)sig; resized=1; }
+static void winch(int sig) { (void)sig; resized=1; wake_dispatcher(); }
 #endif
 static void on(int sig, void (*fn)(int)) {
     struct sigaction sa={.sa_handler=fn};

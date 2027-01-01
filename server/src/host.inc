@@ -1,4 +1,4 @@
-/* Common, single-threaded PTY host. Each binary selects its own transport
+/* Common PTY host. Each binary selects its own transport
  * and child launch policy at compile time. */
 #include "relay.h"
 
@@ -19,6 +19,7 @@ static uint64_t focus;
 static void detach(int p);
 static void reply(int p,char code);
 
+#include "events.inc"
 #include "runtime.inc"
 #ifndef PICO_LOCAL
 #include "credentials.inc"

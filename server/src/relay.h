@@ -28,6 +28,7 @@
 #include <sys/resource.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/epoll.h>
 #endif
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -39,6 +40,7 @@
 enum { SLOTS=24, PEERS=48, IDLEN=32, PREFIX=8, BLOCK=16384, KEEP=32768, LINE=4096,
        ORIGIN_HEX=128, LIST_SIZE=(SLOTS+1)*896, DETACHED=3, MAX_CLIENTS=16,
        OUTPUT=256*1024, VIEW_NOTICE=64, DRAINING=-2,
+       PTY_READ=4096,
        SECRET_MAX=4096, PREPARE_TTL=60000 };
 
 /* Only these three public fields follow the winsize in a J request.
@@ -98,6 +100,8 @@ struct session {
     char master[sizeof(((struct sockaddr_un *)0)->sun_path)];
 #endif
     GhosttyTerminal vt;
+    GhosttyFormatter formatter;
+    GhosttyRenderState render;
     char program[160]; // Canonical root status only, never raw PTY bytes.
     struct history history;
     struct winsize size;

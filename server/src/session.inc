@@ -8,6 +8,7 @@ static unsigned clients(int slot) {
 static void resize_session(struct session *s,struct winsize *ws,bool redraw);
 static void detach(int p) {
     int slot=peers[p].slot;
+    unwatch(VIEWERS+p);
     close(peers[p].fd);
     peers[p]=(struct peer){.fd=-1,.slot=-1};
     if (slot<0 || sessions[slot].owner!=p) return;
@@ -27,12 +28,13 @@ static void close_session(struct session *s) {
 #ifndef PICO_LOCAL
     forget(lookup_ticket(s->id));
 #endif
-    if (s->vt) { ghostty_terminal_free(s->vt); s->vt=NULL; }
+    free_screen(s);
     s->owner=-1;
     for (int p=0;p<PEERS;p++) if (peers[p].slot==s-sessions) detach(p);
     if (s->fd>=0) {
         pid_t fg=tcgetpgrp(s->fd);
         if (fg>1 && fg!=s->pid && getsid(fg)==s->pid) kill(-fg,SIGHUP);
+        unwatch(PTYS+(int)(s-sessions));
         close(s->fd);
         s->fd=-1;
     }
@@ -43,8 +45,10 @@ static void close_session(struct session *s) {
 }
 
 static void reap(void) {
-    pid_t pid;
-    while ((pid=waitpid(-1,NULL,WNOHANG))>0) {
+    for (;;) {
+        pid_t pid=waitpid(-1,NULL,WNOHANG);
+        if (pid<0 && errno==EINTR) continue;
+        if (pid<=0) return;
         for (int i=0;i<SLOTS;i++) if (sessions[i].pid==pid) {
             struct session *s=&sessions[i];
 #ifndef PICO_LOCAL
@@ -88,6 +92,7 @@ static void exec_child(const char *cwd,const char *id) {
 #else
 static void exec_child(struct destination *to,struct ticket *ticket,char *mux,const char *cwd,bool split) {
 #endif
+    on(SIGCHLD,SIG_DFL);
     const char *shell=getenv("SHELL"), *home=getenv("HOME");
     struct passwd pw,*found=NULL;
     char storage[16384],arg[256];
@@ -250,8 +255,7 @@ static void resize_session(struct session *s,struct winsize *ws,bool redraw) {
     if (!same && s->vt && (!screen_size(ws) ||
             ghostty_terminal_resize(s->vt,ws->ws_col,ws->ws_row,
                 ws->ws_xpixel/ws->ws_col,ws->ws_ypixel/ws->ws_row)!=GHOSTTY_SUCCESS)) {
-        ghostty_terminal_free(s->vt);
-        s->vt=NULL;
+        free_screen(s);
     }
     if (same && redraw) {
         pid_t fg=tcgetpgrp(s->fd);
