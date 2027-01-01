@@ -230,10 +230,11 @@ impl Desktop {
                 };
                 rows.push(Item::new("", "安全区", insets, Go(Layer::SafeArea)));
                 rows.push(
-                    Item::new("", "步进缩放", "", StepResize)
-                        .toggle(s.step_resize)
+                    Item::new("", "记住窗口状态", "", RememberWindow)
+                        .toggle(s.remember_window)
                         .section(),
                 );
+                rows.push(Item::new("", "步进缩放", "", StepResize).toggle(s.step_resize));
                 rows.push(Item::new("", "分屏动画", "", SplitAnimation).toggle(s.split_animation));
                 rows.push(Item::new("", "垂直同步", "", Vsync).toggle(s.vsync));
             }

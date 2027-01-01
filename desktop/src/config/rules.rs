@@ -18,6 +18,7 @@ pub struct Preferences {
     pub fallback_font: Option<String>,
     pub tab_font_size: f32,
     pub safe_area: Insets,
+    pub remember_window: bool,
     pub step_resize: bool,
     pub split_animation: bool,
     pub vsync: bool,
@@ -34,6 +35,7 @@ impl Default for Preferences {
             fallback_font: None,
             tab_font_size: if cfg!(target_os = "macos") { 12. } else { 14. },
             safe_area: Insets::default(),
+            remember_window: true,
             step_resize: true,
             split_animation: true,
             vsync: cfg!(target_os = "macos")
@@ -261,6 +263,12 @@ impl Rules {
                 );
                 let when = decode::<Condition>(condition)?.when;
                 when.validate().with_context(|| format!("规则 {}", i + 1))?;
+                // Wayland reports the screen only after creating the window.
+                ensure!(
+                    when.screen.is_none() || !values.contains_key("remember_window"),
+                    "规则 {} 的 remember_window 在打开窗口前生效，请使用全局、host 或 os 条件",
+                    i + 1
+                );
                 ensure!(!values.is_empty(), "规则 {} 没有配置项", i + 1);
                 // Reject invalid rules on other machines too.
                 preferences(values.clone())?;
@@ -347,6 +355,7 @@ impl Rules {
         }
         for (key, before, after) in [
             ("vsync", old.vsync, new.vsync),
+            ("remember_window", old.remember_window, new.remember_window),
             ("step_resize", old.step_resize, new.step_resize),
             ("split_animation", old.split_animation, new.split_animation),
             (
@@ -418,6 +427,32 @@ padding = 3
         assert_eq!(rules.resolve(Some(true)), main);
         Ok(())
     }
+    #[test]
+    fn remember_window_defaults_on_and_round_trips_before_screen_selection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rules = Rules::load(dir.path())?;
+        let mut prefs = rules.resolve(None);
+        assert!(prefs.remember_window);
+        prefs.remember_window = false;
+        rules.save(dir.path(), Some(false), &prefs)?;
+        assert!(!Rules::load(dir.path())?.resolve(None).remember_window);
+        let by_host = Rules::parse(
+            "[[rules]]\nwhen={host='laptop'}\nremember_window=false".into(),
+            "laptop",
+            "linux",
+        )?;
+        assert!(!by_host.resolve(None).remember_window);
+        assert!(
+            Rules::parse(
+                "[[rules]]\nwhen={screen='main'}\nremember_window=false".into(),
+                "laptop",
+                "linux"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn split_animation_saves_to_the_matching_rule_or_global_default() -> Result<()> {
         let dir = tempfile::tempdir()?;

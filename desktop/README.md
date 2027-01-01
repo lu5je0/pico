@@ -201,7 +201,10 @@ clear_defaults = false
 | 服务器与凭据引用 | ~/.local/share/pico/servers.json | XDG_DATA_HOME |
 | 加密密码 | ~/.local/share/pico/credentials-v1.json | XDG_DATA_HOME |
 | 标签布局、分组方式和侧栏宽度 | ~/.local/state/pico/tabs.json | XDG_STATE_HOME |
+| 窗口大小、位置和最大化状态 | ~/.local/state/pico/window.json | XDG_STATE_HOME |
 | 本机恢复记录 | ~/.local/state/pico/sessions.json | XDG_STATE_HOME |
+
+「外观 → 记住窗口状态」对应 `remember_window`，默认开启。桌面端按显示器记住窗口大小和最大化状态，关窗时写入本机。全屏和平铺不会覆盖普通窗口尺寸。macOS 还会恢复窗口位置，并将窗口限制在屏幕可用区域内。Wayland 由合成器决定窗口位置。关闭后，新窗口使用默认尺寸，已有窗口保持原样，`window.json` 保留且不再读写。
 
 可以将整个配置目录链接到自己的 dotfiles 仓库。服务器资料、密码和会话记录独立存放。使用 PICO_CONFIG_DIR 指定临时测试根目录时，三类文件都会留在该目录。
 
@@ -272,6 +275,7 @@ tab_font_size = 14
 padding = 0
 mouse_hide_wait = 3.0
 adaptive_background = true
+remember_window = true
 step_resize = true
 split_animation = true
 safe_area = { top = 0, right = 0, bottom = 0, left = 0 }
@@ -288,6 +292,7 @@ vsync = true
 ```
 
 - 全局外观项放在所有表头之前。每条规则使用 `when` 指定条件，其他行写需要覆盖的配置项。可配置 `font_size`、`fallback_font`、`tab_font_size`、`padding`、`mouse_hide_wait`、`adaptive_background`、`safe_area`、`border`、`step_resize`、`split_animation`、`vsync` 和 `local_persistence`。
+- `remember_window` 在创建窗口前生效，此时 Wayland 尚未报告显示器。可在全局或按 `host`、`os` 设置，不能使用 `screen` 条件。
 - `mouse_hide_wait` 只控制终端区域的鼠标指针。正数表示鼠标闲置多少秒后隐藏，默认 `3.0`，打字不会重新计时。设为 `0` 关闭自动隐藏，设为负数（如 `-1`）则在按键或输入法输入时立即隐藏。移动、点击或滚动鼠标都会重新显示指针。
 - 同一条规则的条件需全部满足。省略的条件不限，数组内任意值匹配即可。`host` 匹配本机短主机名，忽略大小写，与 SSH 目标无关。`os` 可选 `linux` 或 `macos`。
 - `screen = "main"` 指内置屏，`"external"` 指外接屏，和主屏幕设置无关。macOS 使用系统的内置标记，Linux 将 eDP、LVDS、DSI 接口识别为内置屏。无法获得屏幕信息时仅匹配不限制屏幕的规则。Wayland 跨屏时，在窗口完全离开原屏幕后切换。

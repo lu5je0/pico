@@ -327,7 +327,15 @@ impl Render for Desktop {
         let sz = viewport;
         let width = (f32::from(sz.width) - 2. * (inset + stroke)).max(100.);
         let height = (f32::from(sz.height) - 2. * (inset + stroke) - BAR_HEIGHT).max(1.);
-        w.set_client_inset(px(inset));
+        // Wayland masks all four shadow edges while maximized or fullscreen.
+        // Keep the normal inset ready for the first configure on restore,
+        // which arrives before the next render.
+        let client_inset = if w.is_maximized() || w.is_fullscreen() {
+            sizing::shadow(&self.settings)
+        } else {
+            inset
+        };
+        w.set_client_inset(px(client_inset));
         if self.tabs.is_empty() {
             return div().id("desktop");
         }

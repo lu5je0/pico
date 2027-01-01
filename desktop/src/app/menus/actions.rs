@@ -187,8 +187,8 @@ impl Desktop {
             }
             Save(connect) => self.save_host(connect, w, cx)?,
             Font(_) | TabFont(_) | Padding(_) | AdaptiveBackground | Inset(..) | ResetInsets
-            | VerticalTabs(_) | CustomGroups(_) | SidebarWidth(_) | StepResize | SplitAnimation
-            | Vsync | LocalPersistence => {
+            | VerticalTabs(_) | CustomGroups(_) | SidebarWidth(_) | RememberWindow | StepResize
+            | SplitAnimation | Vsync | LocalPersistence => {
                 let mut s = self.settings.clone();
                 match op {
                     Font(d) => s.font_size = (s.font_size + d).clamp(6., 40.),
@@ -203,6 +203,10 @@ impl Desktop {
                     CustomGroups(custom) => s.tabs.custom_tab_groups = custom,
                     VerticalTabs(vertical) => s.tabs.vertical_tabs = vertical,
                     SidebarWidth(cols) => s.tabs.sidebar_columns = cols,
+                    RememberWindow => {
+                        s.remember_window = !s.remember_window;
+                        placement::prepare(&s, cx)?;
+                    }
                     StepResize => s.step_resize = !s.step_resize,
                     SplitAnimation => s.split_animation = !s.split_animation,
                     Vsync => s.vsync = !s.vsync,
@@ -220,6 +224,9 @@ impl Desktop {
                     self.pt - self.settings.font_size
                 };
                 self.settings = s;
+                if matches!(op, RememberWindow) {
+                    self.placement.update(&self.settings, w, cx);
+                }
                 w.set_vsync(self.settings.vsync);
                 self.zoom(self.settings.font_size + delta, cx);
                 self.sync_layout(cx);

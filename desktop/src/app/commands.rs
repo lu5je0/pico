@@ -32,10 +32,12 @@ impl Desktop {
     pub(super) fn reload(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let mut next = Settings::load()?;
         next.select_display(w);
+        placement::prepare(&next, cx)?;
         self.extensions = Extensions::load(&config::directory())?;
         self.keys = next.layout.keys.clone();
         self.prefix = false;
         self.settings = next;
+        self.placement.update(&self.settings, w, cx);
         w.set_vsync(self.settings.vsync);
         self.sync_layout(cx);
         self.zoom(self.settings.font_size, cx);
@@ -177,7 +179,12 @@ impl Desktop {
             }
             Action::DetachWindow => {
                 if n > 1 || self.tabs[self.tab].root.leaves().len() > 1 {
-                    match create_window(First::Pane(v.clone()), opening_display(Some(w), cx), cx) {
+                    match create_window(
+                        First::Pane(v.clone()),
+                        Some(w),
+                        opening_display(Some(w), cx),
+                        cx,
+                    ) {
                         Ok(_) => self.remove_at(self.tab, &v, w, cx),
                         Err(e) => {
                             self.popup(Layer::Settings, w, cx);

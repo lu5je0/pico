@@ -19,6 +19,7 @@ pub(crate) mod mac;
 pub(crate) mod mac_ime;
 mod menus;
 mod motion;
+mod placement;
 mod sessions;
 mod sizing;
 mod tab_drop;
@@ -44,6 +45,7 @@ struct Desktop {
     tab: usize,
     subscriptions: HashMap<EntityId, Subscription>,
     settings: Settings,
+    placement: placement::Placement,
     keys: KeyMap,
     extensions: Option<Extensions>,
     pt: f32,
@@ -100,7 +102,7 @@ fn opening_display(_source: Option<&Window>, _cx: &App) -> Option<DisplayId> {
     None
 }
 pub(crate) fn open(first: First, source: Option<&Window>, cx: &mut App) {
-    if let Err(err) = create_window(first, opening_display(source, cx), cx) {
+    if let Err(err) = create_window(first, source, opening_display(source, cx), cx) {
         eprintln!("无法打开 pico 窗口 · {err:#}");
         if cx.windows().is_empty() {
             std::process::exit(1)
@@ -109,27 +111,12 @@ pub(crate) fn open(first: First, source: Option<&Window>, cx: &mut App) {
 }
 fn create_window(
     first: First,
+    source: Option<&Window>,
     display_id: Option<DisplayId>,
     cx: &mut App,
 ) -> Result<WindowHandle<Desktop>> {
     let settings = Settings::load()?;
-    let margin = if cfg!(target_os = "linux") {
-        2. * chrome::SHADOW_MARGIN
-    } else {
-        0.
-    };
-    let bounds = if cfg!(target_os = "macos") {
-        // Integral origins prevent NSWindow from rounding both outer edges outwards.
-        let mut b = Bounds::centered(
-            display_id,
-            size(px(1021.), px(816. + chrome::BAR_HEIGHT)),
-            cx,
-        );
-        b.origin = b.origin.map(|v| v.floor());
-        b
-    } else {
-        Bounds::centered(None, size(px(1113. + margin), px(883. + margin)), cx)
-    };
+    let (bounds, placement) = placement::Placement::new(source, display_id, &settings, cx)?;
     let options = WindowOptions {
         display_id,
         titlebar: cfg!(target_os = "macos").then(|| TitlebarOptions {
@@ -137,7 +124,7 @@ fn create_window(
             appears_transparent: true,
             traffic_light_position: None,
         }),
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(bounds),
         window_min_size: Some(size(px(480.), px(360.))),
         window_decorations: Some(WindowDecorations::Client),
         window_background: if cfg!(target_os = "macos") {
@@ -149,12 +136,18 @@ fn create_window(
         ..Default::default()
     };
     cx.open_window(options, move |w, cx| {
-        cx.new(|cx| Desktop::new(first, settings, w, cx))
+        cx.new(|cx| Desktop::new(first, settings, placement, w, cx))
     })
 }
 
 impl Desktop {
-    fn new(first: First, mut settings: Settings, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        first: First,
+        mut settings: Settings,
+        placement: placement::Placement,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut message = String::new();
         settings.select_display(w);
         w.set_vsync(settings.vsync);
@@ -169,6 +162,7 @@ impl Desktop {
             pt: settings.font_size,
             keys: settings.layout.keys.clone(),
             settings,
+            placement,
             extensions,
             overlay: Layer::None,
             recovery_menu: Default::default(),
@@ -236,6 +230,13 @@ impl Desktop {
             s.message = message
         }
         s.refresh_sessions(cx);
+        s.placement.update(&s.settings, w, cx);
+        cx.on_release(|s, cx| {
+            if s.settings.remember_window {
+                placement::save(cx);
+            }
+        })
+        .detach();
         // A stationary terminal might not emit output for hours. Invalidate
         // its visible panes on compositor configure, including scale changes.
         let mut last = (
@@ -257,6 +258,7 @@ impl Desktop {
                 w.set_vsync(s.settings.vsync);
                 s.zoom(s.settings.font_size + zoom_delta, cx);
             }
+            s.placement.update(&s.settings, w, cx);
             if bounds == last && !moved {
                 return;
             }
@@ -280,7 +282,9 @@ impl Desktop {
         })
         .detach();
         cx.observe_window_activation(w, |s, w, cx| {
-            if !w.is_window_active() {
+            if w.is_window_active() {
+                s.placement.update(&s.settings, w, cx);
+            } else {
                 s.ime_switch = None;
                 s.keys.reset();
                 s.prefix = false;

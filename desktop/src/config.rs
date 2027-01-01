@@ -146,11 +146,14 @@ pub fn servers_path() -> PathBuf {
 pub fn tab_state_path() -> PathBuf {
     root_for("XDG_STATE_HOME", ".local/state").join("tabs.json")
 }
+pub fn window_state_path() -> PathBuf {
+    root_for("XDG_STATE_HOME", ".local/state").join("window.json")
+}
 pub fn state_path() -> PathBuf {
     root_for("XDG_STATE_HOME", ".local/state").join("sessions.json")
 }
 
-fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("无效配置路径")?;
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(

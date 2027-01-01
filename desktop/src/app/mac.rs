@@ -16,7 +16,7 @@ unsafe extern "C" {
     fn pico_window_resizing(view: *mut c_void) -> bool;
     fn pico_tab_target(view: *mut c_void, x: *mut f64, y: *mut f64) -> isize;
     fn pico_window_number(view: *mut c_void) -> isize;
-    fn pico_offset_window(source: *mut c_void, destination: *mut c_void);
+    fn pico_visible_area(display: u32, rect: *mut f64) -> bool;
     fn pico_tab_preview(title: *const std::ffi::c_char) -> *mut c_void;
     fn pico_move_preview(preview: *mut c_void, view: *mut c_void, x: f64, y: f64);
     fn pico_close_preview(preview: *mut c_void);
@@ -146,10 +146,13 @@ pub(super) fn window_number(w: &Window) -> Option<isize> {
     Some(unsafe { pico_window_number(view(w)?) })
 }
 
-pub(super) fn offset_window(source: &Window, destination: &Window) {
-    if let (Some(a), Some(b)) = (view(source), view(destination)) {
-        unsafe { pico_offset_window(a, b) }
-    }
+pub(super) fn visible_area(display: gpui::DisplayId) -> Option<gpui::Bounds<Pixels>> {
+    let mut rect = [0.; 4];
+    // SAFETY: AppKit writes four doubles synchronously on the UI thread.
+    unsafe { pico_visible_area(display.into(), rect.as_mut_ptr()) }.then(|| {
+        let [x, y, width, height] = rect.map(|v| px(v as f32));
+        gpui::Bounds::new(point(x, y), gpui::size(width, height))
+    })
 }
 
 pub(super) struct TabPreview(*mut c_void);

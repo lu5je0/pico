@@ -250,13 +250,11 @@ impl Desktop {
                     } else if whole_group || s.tabs.len() > 1 {
                         create_window(
                             First::Detached(tabs, active, s.pt - s.settings.font_size),
+                            Some(w),
                             display_id,
                             cx,
                         )
-                        .map(|_new| {
-                            #[cfg(target_os = "macos")]
-                            let _ = _new.update(cx, |_, target, _| mac::offset_window(w, target));
-                        })
+                        .map(|_| ())
                     } else {
                         return;
                     };

@@ -146,20 +146,18 @@ NSInteger pico_window_number(void *view) {
     return ((__bridge NSView *)view).window.windowNumber;
 }
 
-void pico_offset_window(void *source, void *destination) {
-    NSWindow *from = ((__bridge NSView *)source).window;
-    NSWindow *to = ((__bridge NSView *)destination).window;
-    // Cascade only on the same display. A cross-screen drop already
-    // created the new window on its destination display.
-    if (!from.screen || from.screen != to.screen) return;
-    NSRect area = from.screen.visibleFrame;
-    CGFloat x = MIN(MAX(NSMinX(from.frame) + 40, NSMinX(area)), NSMaxX(area) - 128);
-    CGFloat y = MAX(MIN(NSMaxY(from.frame) - 40, NSMaxY(area)), NSMinY(area) + 128);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (to.isVisible && NSEqualRects(to.screen.visibleFrame, area)) {
-            [to setFrameTopLeftPoint:NSMakePoint(x, y)];
-        }
-    });
+// GPUI uses a top-left origin relative to the selected screen on macOS.
+bool pico_visible_area(uint32_t display, double *rect) {
+    for (NSScreen *screen in NSScreen.screens) {
+        if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] != display) continue;
+        NSRect area = screen.visibleFrame;
+        rect[0] = NSMinX(area) - NSMinX(screen.frame);
+        rect[1] = NSMaxY(screen.frame) - NSMaxY(area);
+        rect[2] = NSWidth(area);
+        rect[3] = NSHeight(area);
+        return true;
+    }
+    return false;
 }
 
 // A non-activating preview can follow the grabbed pointer outside its window.

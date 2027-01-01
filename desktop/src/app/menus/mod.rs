@@ -146,6 +146,7 @@ enum Op {
     DissolveGroup(chrome::Host),
     SaveName,
     SidebarWidth(u16),
+    RememberWindow,
     StepResize,
     SplitAnimation,
     Vsync,
