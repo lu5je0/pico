@@ -182,15 +182,20 @@ static void exec_child(struct destination *to,struct ticket *ticket,char *mux,co
     if (!shell || *shell!='/' || access(shell,X_OK)) shell="/bin/sh";
     if (setenv("SHELL",shell,1)) _exit(126);
     shell=getenv("SHELL");
-#ifndef PICO_LOCAL
-    if (split && chdir(cwd)) { perror("pico: cd"); _exit(1); }
     const char *base=strrchr(shell,'/')+1;
+#ifdef PICO_LOCAL
+    if (!strcmp(base,"zsh")) {
+        execl("/bin/sh","sh","-c",shell_login,"pico","",(char*)NULL);
+        _exit(127);
+    }
+#else
+    if (split && chdir(cwd)) { perror("pico: cd"); _exit(1); }
     if (!strcmp(base,"zsh") || !strcmp(base,"bash")) {
         execl("/bin/sh","sh","-c",PICO_SHELL_LOGIN,"pico",cwd,(char*)NULL);
         _exit(127);
     }
 #endif
-    snprintf(arg,sizeof(arg),"-%s",strrchr(shell,'/')+1);
+    snprintf(arg,sizeof(arg),"-%s",base);
     execl(shell,arg,(char*)NULL);
     _exit(127);
 }

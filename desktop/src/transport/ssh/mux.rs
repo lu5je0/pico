@@ -1,14 +1,12 @@
 //! Local capability for a single authenticated SSH connection. A remote
 //! application can report a path, never a host, socket, or SSH option.
 use super::{channel_command, linux};
-use crate::transport::control;
+use crate::transport::{SHELL_LOGIN, control};
 use anyhow::{Result, ensure};
 use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-
-const LOGIN: &str = include_str!("../../../../server/assets/relay/login.sh");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mux {
@@ -59,7 +57,11 @@ pub(super) fn login(cwd: Option<&Path>) -> Result<String> {
         }
         None => "",
     };
-    Ok(format!("exec sh -c {} pico {}", quote(LOGIN), quote(path)))
+    Ok(format!(
+        "exec sh -c {} pico {}",
+        quote(SHELL_LOGIN),
+        quote(path)
+    ))
 }
 
 #[cfg(test)]

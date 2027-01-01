@@ -1220,6 +1220,49 @@ os.read(0, 1)
         finally:
             term.detach()
 
+    @unittest.skipUnless(shutil.which("zsh"), "Zsh required for prompt integration")
+    def test_zsh_prompt_boundaries_follow_zle_redraws(self):
+        self.env['SHELL'] = shutil.which('zsh')
+        (self.base/'.zshrc').write_text(r"""
+setopt promptsubst
+branch=before
+theme() { PS1='path $branch'$'\n> ' }
+precmd_functions+=(theme)
+refresh() { branch=after; zle reset-prompt }
+zle -N refresh
+bindkey '^G' refresh
+""")
+        self.start()
+        term = Terminal(self.env)
+        self.addCleanup(term.detach)
+        idle = b'\x1b]7501;state=idle:app=zsh\x07'
+        start = b'\x1b]133;A;redraw=1\x07'
+        end = b'\x1b]133;B\x07'+idle
+        self.assertIn(start+b'path before', term.until(end))
+        term.send(b'false')
+        result = term.until(end)
+        for marker in (b'\x1b]133;C\x07', b'\x1b]7501;state=clear\x07',
+                       b'\x1b]2;false\x07', b'\x1b]133;D;1\x07', start):
+            self.assertEqual(result.count(marker), 1, result)
+        os.write(term.master, b'\x07')
+        self.assertIn(start+b'path after', term.until(end))
+        for width in [170, 85, 40, 170]:
+            term.set_size((20, width, width*8, 320))
+            self.assertIn(start+b'path after', term.until(end))
+
+    @unittest.skipUnless(shutil.which("zsh"), "Zsh required for prompt integration")
+    def test_zsh_keeps_existing_prompt_policy(self):
+        self.env['SHELL'] = shutil.which('zsh')
+        (self.base/'.zshrc').write_text(r"PS1=$'%{\e]133;A;redraw=0\a%}custom> %{\e]133;B\a%}'" + "\n")
+        self.start()
+        term = Terminal(self.env)
+        self.addCleanup(term.detach)
+        for _ in range(2):
+            prompt = term.until(b'\x1b]7501;state=idle:app=zsh\x07')
+            self.assertIn(b'\x1b]133;A;redraw=0\x07custom> \x1b]133;B\x07', prompt)
+            self.assertEqual(prompt.count(b'\x1b]133;'), 2)
+            term.send(b'true')
+
     @unittest.skipUnless(shutil.which("zsh"), "Zsh required for saved-host integration")
     def test_zsh_reports_only_its_own_state_on_attach_and_resume(self):
         # A command named codex must report its own state, just like any other program.

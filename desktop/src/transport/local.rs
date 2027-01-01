@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn pico_local_serve(
         path: *const libc::c_char,
         control: *const libc::c_char,
+        login: *const libc::c_char,
         notify: bool,
     ) -> libc::c_int;
 }
@@ -107,8 +108,9 @@ fn serve(notify: bool) -> Result<()> {
     }
     let path = CString::new(dir.join(SOCKET).as_os_str().as_bytes())?;
     let control = CString::new(super::control::directory().as_os_str().as_bytes())?;
+    let login = CString::new(super::SHELL_LOGIN)?;
     // SAFETY: the C event loop runs in a fresh process before GPUI or workers start.
-    let rc = unsafe { pico_local_serve(path.as_ptr(), control.as_ptr(), notify) };
+    let rc = unsafe { pico_local_serve(path.as_ptr(), control.as_ptr(), login.as_ptr(), notify) };
     ensure!(rc == 0, "本机持久化服务异常退出");
     Ok(())
 }

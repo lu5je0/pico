@@ -761,6 +761,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resize_respects_the_shells_multiline_prompt_redraw_policy() {
+        for redraw in [0, 1] {
+            let mut vt = Terminal::new(40, 12);
+            vt.write(b"history\r\n");
+            vt.write(format!("\x1b]133;A;redraw={redraw}\x07").as_bytes());
+            vt.write(b"path............................clock\r\n> \x1b]133;B\x07input");
+            assert!(vt.resize(20, 12, 8, 16));
+            let text: String = vt.frame().cells.iter().map(|c| c.text.as_str()).collect();
+            assert!(text.contains("history"));
+            for part in ["path", "clock", "input"] {
+                assert_eq!(text.contains(part), redraw == 0, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
     fn cwd_is_per_terminal_and_only_changes_on_complete_osc7() {
         let mut left = Terminal::new(80, 24);
         let right = Terminal::new(80, 24);

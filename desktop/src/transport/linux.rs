@@ -263,6 +263,21 @@ pub(super) struct Worker {
     parent: Option<control::Response>,
 }
 
+fn login_command(shell: &Path) -> Result<Command> {
+    let name = shell.file_name().context("本地登录 shell 路径无效")?;
+    if name == "zsh" {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", super::SHELL_LOGIN, "pico", ""])
+            .env("SHELL", shell);
+        return Ok(cmd);
+    }
+    let mut login = OsString::from("-");
+    login.push(name);
+    let mut cmd = Command::new(shell);
+    cmd.arg0(login);
+    Ok(cmd)
+}
+
 pub(crate) fn login_shell() -> PathBuf {
     if let Some(shell) = env::var_os("SHELL")
         .map(PathBuf::from)
@@ -605,12 +620,7 @@ impl Worker {
             }
             return self.direct(cmd, cwd, true);
         }
-        let shell = login_shell();
-        let mut login = OsString::from("-");
-        login.push(shell.file_name().context("本地登录 shell 路径无效")?);
-        let mut cmd = Command::new(&shell);
-        cmd.arg0(login);
-        self.direct(cmd, cwd, false)
+        self.direct(login_command(&login_shell())?, cwd, false)
     }
 
     fn direct(

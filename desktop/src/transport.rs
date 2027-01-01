@@ -130,6 +130,7 @@ pub enum Transfer {
 }
 
 pub(crate) mod control;
+const SHELL_LOGIN: &str = include_str!("../../server/assets/relay/login.sh");
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod transfer;
 
