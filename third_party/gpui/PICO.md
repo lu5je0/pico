@@ -19,6 +19,10 @@ archive when updating.
 - On Linux, a focus change publishes the incoming input handler's caret in
   the same frame. Deferred updates skip the outgoing handler. Wayland treats
   an empty preedit as the end of composition so it can accept the new caret.
+  Each Wayland window tracks its caret even while input is disabled. Every
+  text-input-v3 enable republishes it before commit, including when the
+  caret stayed still. Run `python3 desktop/tests/ime_wayland.py path/to/pico`
+  on a Wayland desktop to check the requests.
 - On Linux Wayland, `Window::show_drag_cursor` gives the compositor a
   scaled preview for the active pointer grab. The subscription scopes it
   to the drag and restores the requested pointer style on release.

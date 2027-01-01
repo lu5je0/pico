@@ -204,6 +204,8 @@ pub(crate) struct WaylandClientState {
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    // Keyboard and text-input enter/leave events arrive independently.
+    text_input_surface: Option<ObjectId>,
     pre_edit_text: Option<String>,
     ime_pre_edit: Option<String>,
     composing: bool,
@@ -362,10 +364,9 @@ impl WaylandClientStatePtr {
             Some(PendingActivation::Window(window));
     }
 
-    pub(super) fn sync_ime(&self, window: &WaylandWindowStatePtr, enabled: bool) {
+    pub(super) fn sync_ime(&self, surface: ObjectId, enabled: bool) {
         let client = self.get_client();
-        let focused = client.borrow().keyboard_focused_window.clone();
-        if focused.as_ref().is_some_and(|w| w.ptr_eq(window)) {
+        if client.borrow().text_input_surface == Some(surface) {
             if enabled {
                 self.enable_ime();
             } else {
@@ -374,32 +375,31 @@ impl WaylandClientStatePtr {
         }
     }
 
-    pub fn enable_ime(&self) {
+    fn enable_ime(&self) {
         let client = self.get_client();
-        let mut state = client.borrow_mut();
-        if state.keyboard_focused_window.as_ref().is_some_and(|w| !w.ime_enabled()) {
+        let state = client.borrow();
+        let Some(window) = state
+            .text_input_surface
+            .as_ref()
+            .and_then(|id| state.windows.get(id))
+        else {
+            return;
+        };
+        if !window.ime_enabled() {
             return;
         }
-        let Some(mut text_input) = state.text_input.take() else {
+        let Some(text_input) = &state.text_input else {
             return;
         };
 
         text_input.enable();
         text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
-        if let Some(window) = state.keyboard_focused_window.clone() {
-            drop(state);
-            if let Some(area) = window.get_ime_area() {
-                text_input.set_cursor_rectangle(
-                    area.origin.x.0 as i32,
-                    area.origin.y.0 as i32,
-                    area.size.width.0 as i32,
-                    area.size.height.0 as i32,
-                );
-            }
-            state = client.borrow_mut();
+        // enable resets text-input-v3 state. Restore the caret in this commit,
+        // before the first preedit, even when layout hasn't changed.
+        if let Some(area) = window.ime_caret() {
+            set_ime_rectangle(text_input, area);
         }
         text_input.commit();
-        state.text_input = Some(text_input);
     }
 
     pub fn disable_ime(&self) {
@@ -414,21 +414,18 @@ impl WaylandClientStatePtr {
         }
     }
 
-    pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+    pub(super) fn update_ime_position(&self, surface: ObjectId, bounds: Bounds<Pixels>) {
         let client = self.get_client();
-        let mut state = client.borrow_mut();
-        if state.composing || state.text_input.is_none() || state.pre_edit_text.is_some() {
+        let state = client.borrow();
+        if state.composing || state.pre_edit_text.is_some() {
             return;
         }
-
-        let text_input = state.text_input.as_ref().unwrap();
-        text_input.set_cursor_rectangle(
-            bounds.origin.x.0 as i32,
-            bounds.origin.y.0 as i32,
-            bounds.size.width.0 as i32,
-            bounds.size.height.0 as i32,
-        );
-        text_input.commit();
+        if state.text_input_surface == Some(surface)
+            && let Some(text_input) = &state.text_input
+        {
+            set_ime_rectangle(text_input, bounds);
+            text_input.commit();
+        }
     }
 
     pub fn handle_keyboard_layout_change(&self) {
@@ -464,6 +461,9 @@ impl WaylandClientStatePtr {
         let mut client = self.get_client();
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
+        if state.text_input_surface.as_ref() == Some(surface_id) {
+            state.text_input_surface = None;
+        }
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
         {
@@ -651,6 +651,7 @@ impl WaylandClient {
             data_device,
             primary_selection,
             text_input: None,
+            text_input_surface: None,
             pre_edit_text: None,
             ime_pre_edit: None,
             composing: false,
@@ -1232,6 +1233,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             if capabilities.contains(wl_seat::Capability::Keyboard) {
                 let keyboard = seat.get_keyboard(qh, ());
 
+                state.text_input_surface = None;
                 state.text_input = state
                     .globals
                     .text_input_manager
@@ -1493,6 +1495,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     }
 }
 
+fn set_ime_rectangle(input: &zwp_text_input_v3::ZwpTextInputV3, bounds: Bounds<Pixels>) {
+    input.set_cursor_rectangle(
+        bounds.origin.x.0 as i32,
+        bounds.origin.y.0 as i32,
+        bounds.size.width.0 as i32,
+        bounds.size.height.0 as i32,
+    );
+}
+
 impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -1505,11 +1516,13 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         let client = this.get_client();
         let mut state = client.borrow_mut();
         match event {
-            zwp_text_input_v3::Event::Enter { .. } => {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                state.text_input_surface = Some(surface.id());
                 drop(state);
                 this.enable_ime();
             }
             zwp_text_input_v3::Event::Leave { .. } => {
+                state.text_input_surface = None;
                 drop(state);
                 this.disable_ime();
             }
@@ -1554,12 +1567,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     drop(state);
                     window.handle_ime(ImeInput::SetMarkedText(text));
                     if let Some(area) = window.get_ime_area() {
-                        text_input.set_cursor_rectangle(
-                            area.origin.x.0 as i32,
-                            area.origin.y.0 as i32,
-                            area.size.width.0 as i32,
-                            area.size.height.0 as i32,
-                        );
+                        set_ime_rectangle(text_input, area);
                         if last_serial == serial {
                             text_input.commit();
                         }

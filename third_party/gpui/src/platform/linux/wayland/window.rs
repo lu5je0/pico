@@ -101,6 +101,7 @@ pub struct WaylandWindowState {
     bounds: Bounds<Pixels>,
     scale: f32,
     ime_enabled: bool,
+    ime_caret: Option<Bounds<Pixels>>,
     input_handler: Option<PlatformInputHandler>,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
@@ -179,6 +180,7 @@ impl WaylandWindowState {
             bounds: options.bounds,
             scale: 1.0,
             ime_enabled: true,
+            ime_caret: None,
             input_handler: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
@@ -343,6 +345,10 @@ impl WaylandWindow {
 impl WaylandWindowStatePtr {
     pub(super) fn ime_enabled(&self) -> bool {
         self.state.borrow().ime_enabled
+    }
+
+    pub(super) fn ime_caret(&self) -> Option<Bounds<Pixels>> {
+        self.state.borrow().ime_caret
     }
 
     pub fn handle(&self) -> AnyWindowHandle {
@@ -916,8 +922,9 @@ impl PlatformWindow for WaylandWindow {
         }
         state.ime_enabled = enabled;
         let client = state.client.clone();
+        let surface = state.surface.id();
         drop(state);
-        client.sync_ime(&self.0, enabled);
+        client.sync_ime(surface, enabled);
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
@@ -1143,8 +1150,12 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        let state = self.borrow();
-        state.client.update_ime_position(bounds);
+        let mut state = self.borrow_mut();
+        // The caret can move while an application has disabled composition.
+        state.ime_caret = Some(bounds);
+        if state.ime_enabled {
+            state.client.update_ime_position(state.surface.id(), bounds);
+        }
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
