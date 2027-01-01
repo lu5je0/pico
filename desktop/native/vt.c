@@ -24,6 +24,7 @@ typedef struct {
     uint16_t cols, rows, x, y, ime_x, ime_y;
     uint8_t shape;
     bool pending_wrap;
+    uint16_t scroll_lines;
     // dimensions() caps the grid at 1024 rows.
     uint64_t dirty[16], from_below[16], ink_only[16], image_generation;
     const PicoExtra *extras;
@@ -412,21 +413,20 @@ static bool copy_text(GhosttyRenderStateRowCells cells, RenderCell *out) {
     return true;
 }
 
-typedef enum { ROW_ERROR, ROW_INLINE, ROW_OVERFLOW, ROW_MOVED } RowResult;
+typedef enum { ROW_ERROR, ROW_INLINE, ROW_OVERFLOW, ROW_MOVED, ROW_UNCHANGED } RowResult;
 
 static RowResult render_row(PawVt *v, RenderCell *out, const GhosttyRenderStateColors *colors,
-                            uint16_t y, bool can_move) {
+                            uint16_t y, uint16_t offset, void *previous) {
     GhosttyRow row;
     bool wrapped;
     if (ghostty_render_state_row_get(v->row, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &row) != GHOSTTY_SUCCESS ||
         ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, &wrapped) != GHOSTTY_SUCCESS) return ROW_ERROR;
     PicoRow line;
     if (!pico_row_begin(&line, &v->decoded, v->row, v->cells, colors, v->size.columns) ||
-        !pico_scroll_row(&v->scroll, &line, y, can_move, wrapped)) return ROW_ERROR;
-    if (line.moved) {
-        memcpy(out, out + v->size.columns, v->size.columns * sizeof(*out));
-        return ROW_MOVED;
-    }
+        !pico_scroll_row(&v->scroll, &line, y, offset, wrapped, previous != NULL)) return ROW_ERROR;
+    if (line.unchanged) return ROW_UNCHANGED;
+    if (line.moved) return ROW_MOVED;
+    if (previous) memcpy(previous, out, v->size.columns * sizeof(*out));
     RowResult result = ROW_INLINE;
     for (uint16_t x = 0; x < v->size.columns; x++, out++) {
         const PicoCell *cell = pico_row_cell(&line, x);
@@ -463,7 +463,7 @@ static PicoSample mc_sample(const void *cells, size_t i) {
 
 const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
     uint16_t cols = v->size.columns, rows = v->size.rows;
-    *info = (FrameInfo){.cols=cols, .rows=rows, .spans=v->spans};
+    *info = (FrameInfo){.cols=cols, .rows=rows, .scroll_lines=1, .spans=v->spans};
     if (rows > sizeof(info->dirty) * 8 || cols > 1024) return NULL;
     size_t count = (size_t)cols * rows;
     if (count != v->count) {
@@ -513,28 +513,35 @@ const RenderCell *paw_vt_frame(PawVt *v, FrameInfo *info) {
     while (ghostty_render_state_row_iterator_next_dirty(v->row, &y)) {
         if (y >= rows) return NULL;
         RenderCell *row = v->cache + (size_t)y * cols;
+        if (!pico_scroll_offset(&v->scroll, v->row, y, rows, &info->scroll_lines)) return NULL;
+        size_t below = y + info->scroll_lines;
+        size_t delta = (size_t)info->scroll_lines * cols;
         // A nonempty span proves this row changed. Without a span check,
-        // rule out identical adjacent rows before overwriting this one.
-        size_t below = y + 1;
+        // rule out identical rows before overwriting the destination.
         bool can_move = !redraw && below < rows &&
             !(info->dirty[below / 64] & (UINT64_C(1) << (below % 64))) &&
-            (compare || memcmp(row, row + cols, cols * sizeof(*row)) != 0);
-        if (compare) memcpy(previous, row, cols * sizeof(*row));
-        RowResult result = render_row(v, row, &colors, y, can_move);
+            (compare || memcmp(row, row + delta, cols * sizeof(*row)) != 0);
+        RowResult result = render_row(v, row, &colors, y, can_move ? info->scroll_lines : 0,
+                                      compare ? previous : NULL);
         if (result == ROW_ERROR) return NULL;
+        if (result == ROW_UNCHANGED) continue;
         // Compare resolved cells, not page-local style IDs.
         uint16_t *span = v->spans[y];
         span[0] = 0;
         span[1] = cols;
         if (compare && result != ROW_OVERFLOW) {
-            pico_row_span(previous, row, sizeof(*row), cols, span);
+            if (result == ROW_MOVED)
+                pico_row_span(row, row + delta, sizeof(*row), cols, span);
+            else
+                pico_row_span(previous, row, sizeof(*row), cols, span);
             if (span[1] - span[0] > cols * 3 / 4 && ++broad == 2) compare = false;
         }
+        if (result == ROW_MOVED) memcpy(row, row + delta, cols * sizeof(*row));
         if (can_move && span[0] != span[1] && result != ROW_OVERFLOW) {
             uint64_t bit = UINT64_C(1) << (y % 64);
-            if (result == ROW_MOVED || memcmp(row, row + cols, cols * sizeof(*row)) == 0) {
+            if (result == ROW_MOVED || memcmp(row, row + delta, cols * sizeof(*row)) == 0) {
                 info->from_below[y / 64] |= bit;
-            } else if (v->scroll.track && pico_same_ink(row, row + cols, cols)) {
+            } else if (v->scroll.full_update && pico_same_ink(row, row + delta, cols)) {
                 info->ink_only[y / 64] |= bit;
             }
         }

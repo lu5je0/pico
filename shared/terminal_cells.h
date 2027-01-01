@@ -65,7 +65,7 @@ typedef struct {
     bool hidden;
 } PicoPaint;
 
-// A moved row needs an exact match of its raw cells and the current paint
+// Reusing a row needs an exact match of its raw cells and the current paint
 // of each style run. Keep the index small for ordinary text. Rows with
 // graphemes, inline backgrounds or more runs use the resolved comparison.
 enum { PICO_ROW_RUNS = 8 };
@@ -78,35 +78,38 @@ typedef struct {
 typedef struct {
     GhosttyCell *raw;
     PicoRowKey *keys;
-    bool track;
+    GhosttyRenderStateRowId *ids;
+    bool full_update;
 } PicoScroll;
 
 static inline void pico_scroll_clear(PicoScroll *s) {
     free(s->raw);
     free(s->keys);
+    free(s->ids);
     *s = (PicoScroll){0};
 }
 
-// libghostty marks the whole viewport dirty when it advances. Only retain
-// raw cells for such frames. Partial updates invalidate just the rows edited.
+// Retain the last raw rows independently of libghostty's dirty bits. A
+// program may overwrite an entire row with exactly the same styled text.
 static inline bool pico_scroll_begin(PicoScroll *s, GhosttyRenderState render,
         uint16_t cols, uint16_t rows, bool redraw) {
-    s->track = false;
+    s->full_update = false;
     if (redraw) pico_scroll_clear(s);
-    if (redraw || rows < 2 || cols < 24) return true;
+    if (rows < 2 || cols < 24) return true;
     GhosttyRenderStateDirty dirty;
     if (ghostty_render_state_get(render, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty)
             != GHOSTTY_SUCCESS) return false;
-    if (dirty != GHOSTTY_RENDER_STATE_DIRTY_FULL) return true;
+    if (dirty == GHOSTTY_RENDER_STATE_DIRTY_FALSE) return true;
     if (!s->keys) {
         s->raw = malloc((size_t)cols * rows * sizeof(*s->raw));
         s->keys = calloc(rows, sizeof(*s->keys));
-        if (!s->raw || !s->keys) {
+        s->ids = calloc(rows, sizeof(*s->ids));
+        if (!s->raw || !s->keys || !s->ids) {
             pico_scroll_clear(s);
             return false;
         }
     }
-    s->track = true;
+    s->full_update = dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL;
     return true;
 }
 
@@ -119,7 +122,7 @@ typedef struct {
     int style;
     PicoPaint paint;
     PicoRowKey *capture;
-    bool moved;
+    bool moved, unchanged;
 } PicoRow;
 
 static inline bool pico_row_begin(PicoRow *row, PicoCells *cache,
@@ -165,41 +168,68 @@ static inline bool pico_load_paint(PicoRow *row, uint16_t x) {
     return true;
 }
 
-// Iterate top to bottom, before the next row has been overwritten. Nonzero
-// counts on both rows also prove neither owns an out-of-line grapheme.
-static inline bool pico_scroll_row(PicoScroll *s, PicoRow *row, uint16_t y,
-        bool can_move, bool wrapped) {
-    if (!s->keys) return true;
-    PicoRowKey *key = &s->keys[y];
-    if (!s->track) {
-        key->count = 0;
-        return true;
-    }
-    size_t cols = row->raw.len;
-    size_t bytes = cols * sizeof(GhosttyCell);
-    GhosttyCell *raw = s->raw + y * cols;
-    memcpy(raw, row->raw.ptr, bytes);
-    const PicoRowKey *below = key + 1;
-    if (can_move && key->count && below->count && below->wrapped == wrapped &&
-        !memcmp(raw, raw + cols, bytes)) {
-        row->moved = true;
-        for (uint16_t i = 0; i < below->count; i++) {
-            if (!pico_load_paint(row, below->start[i])) return false;
-            PicoPaint old = below->paint[i];
-            if (old.fg != row->paint.fg || old.bg != row->paint.bg ||
-                old.flags != row->paint.flags || old.hidden != row->paint.hidden) {
-                row->moved = false;
+// An identity match suggests an offset, never equality of contents. On
+// full viewport updates the first row is visited before any old ID is lost.
+static inline bool pico_scroll_offset(PicoScroll *s, GhosttyRenderStateRowIterator it,
+        uint16_t y, uint16_t rows, uint16_t *offset) {
+    if (!s->full_update) return true;
+    GhosttyRenderStateRowId id;
+    if (ghostty_render_state_row_get(it, GHOSTTY_RENDER_STATE_ROW_DATA_ID, &id)
+            != GHOSTTY_SUCCESS) return false;
+    if (y == 0) {
+        for (uint16_t n = 1; n < rows; n++) {
+            if (!memcmp(&id, &s->ids[n], sizeof(id))) {
+                *offset = n;
                 break;
             }
         }
     }
+    s->ids[y] = id;
+    return true;
+}
+
+static inline bool pico_match_row(PicoRow *row, const PicoRowKey *key,
+        const GhosttyCell *raw, bool wrapped, bool *match) {
+    if (!key->count || key->wrapped != wrapped ||
+        memcmp(row->raw.ptr, raw, row->raw.len * sizeof(*raw))) return true;
+    // Style IDs are page-local and palettes can change without changing IDs.
+    for (uint16_t i = 0; i < key->count; i++) {
+        if (!pico_load_paint(row, key->start[i])) return false;
+        PicoPaint old = key->paint[i];
+        if (old.fg != row->paint.fg || old.bg != row->paint.bg ||
+            old.flags != row->paint.flags || old.hidden != row->paint.hidden) return true;
+    }
+    *match = true;
+    return true;
+}
+
+// Ascending iteration keeps the source intact. A valid destination key
+// also proves that overwriting it cannot leak an out-of-line cluster.
+static inline bool pico_scroll_row(PicoScroll *s, PicoRow *row, uint16_t y,
+        uint16_t offset, bool wrapped, bool compare) {
+    if (!s->keys) return true;
+    PicoRowKey *key = &s->keys[y];
+    // Broad partial rewrites stopped comparing spans. Don't copy every
+    // raw cell as well when this frame cannot contain a viewport scroll.
+    if (!s->full_update && !compare) {
+        key->count = 0;
+        return true;
+    }
+    size_t cols = row->raw.len;
+    GhosttyCell *raw = s->raw + y * cols;
+    if (key->count && offset && s->full_update &&
+        !pico_match_row(row, key + offset, raw + offset * cols, wrapped, &row->moved))
+        return false;
     if (row->moved) {
-        *key = *below;
+        *key = key[offset];
     } else {
+        if (!pico_match_row(row, key, raw, wrapped, &row->unchanged)) return false;
+        if (row->unchanged) return true;
         key->count = 0;
         key->wrapped = wrapped;
         row->capture = key;
     }
+    memcpy(raw, row->raw.ptr, cols * sizeof(*raw));
     return true;
 }
 

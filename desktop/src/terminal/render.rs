@@ -691,6 +691,9 @@ impl GridPaint<'_> {
             self.glyphs
                 .rows
                 .resize_with(frame.rows as usize, CachedRow::default);
+            // Moving toward the top edge is safe when the source is fully
+            // visible. The GPU clips against the translated destination.
+            let can_shift = fit == 1. && area.intersect(&w.content_mask().bounds) == area;
             // The foreground grid shares one draw order. Keep the cursor
             // underneath it and positive-z Kitty graphics above it.
             w.paint_layer(area, |w| {
@@ -698,7 +701,7 @@ impl GridPaint<'_> {
                     let (damage, shifted) = self
                         .vt
                         .as_deref_mut()
-                        .map_or((RowDamage::ALL, false), |vt| vt.take_damage(y));
+                        .map_or((RowDamage::ALL, 0), |vt| vt.take_damage(y));
                     // Do not replay a selection, cursor or hovered link as plain text.
                     let link = self
                         .link_hover
@@ -709,12 +712,14 @@ impl GridPaint<'_> {
                         || sel
                             .as_ref()
                             .is_some_and(|s| *s.start() < (y + 1) * cols && *s.end() >= y * cols);
-                    // Only move interior rows in a native grid. Partial edges
-                    // and scaled previews can have different clips.
-                    let scroll =
-                        !transient && shifted && fit == 1. && y > 0 && y + 2 < frame.rows as usize;
-                    let dy = if scroll { -i32::from(self.grid.3) } else { 0 };
-                    let source = y + usize::from(scroll);
+                    // The bottom row may have clipped overhanging glyphs.
+                    let scroll = shifted != 0
+                        && !transient
+                        && can_shift
+                        && y + shifted + 1 < frame.rows as usize;
+                    let delta = if scroll { shifted } else { 0 };
+                    let dy = -(delta as i32) * i32::from(self.grid.3);
+                    let source = y + delta;
                     let mut row = std::mem::take(&mut self.glyphs.rows[source]);
                     // Keep the original single run for full rewrites, static
                     // rows and scrolling. Split only on sparse edits.

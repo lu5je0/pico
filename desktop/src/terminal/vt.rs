@@ -114,6 +114,7 @@ struct FrameInfo {
     ime_y: u16,
     shape: u8,
     pending_wrap: bool,
+    scroll_lines: u16,
     dirty: [u64; 16],
     from_below: [u64; 16],
     ink_only: [u64; 16],
@@ -261,6 +262,7 @@ pub struct Terminal {
     native: NonNull<c_void>,
     pub(super) programs: super::program::Programs,
     pending_paint: Vec<RowDamage>,
+    scroll_lines: usize,
     from_below: [u64; 16],
     cells: Arc<[Cell]>,
     cell_cols: u16,
@@ -303,6 +305,7 @@ impl Terminal {
             programs: Default::default(),
             native: NonNull::new(ptr).expect("unable to allocate libghostty terminal"),
             pending_paint: Vec::new(),
+            scroll_lines: 0,
             from_below: [0; 16],
             cells: Arc::default(),
             cell_cols: 0,
@@ -577,14 +580,15 @@ impl Terminal {
         // SAFETY: the native snapshot owns one span per row. Only dirty
         // rows have a span for this frame, in absolute cell coordinates.
         let spans = unsafe { slice::from_raw_parts(info.spans, usize::from(info.rows)) };
-        let mut displaced = None;
+        self.scroll_lines = usize::from(info.scroll_lines);
+        let mut displaced = [0u64; 16];
         for (y, row) in raw.chunks_exact(cols).enumerate() {
             if info.dirty[y / 64] & (1 << (y % 64)) == 0 {
                 continue;
             }
-            // A full row swap replaces the next row's strings. Its span
+            // A full row swap replaces the source row's strings. Its span
             // was computed against the original strings, so update it all.
-            let [first, end] = if displaced == Some(y) {
+            let [first, end] = if displaced[y / 64] & (1 << (y % 64)) != 0 {
                 [0, cols]
             } else {
                 spans[y].map(usize::from)
@@ -600,7 +604,7 @@ impl Terminal {
             self.background_rows[y / 64] &= !row_bit;
             // A change to blank backgrounds can reuse the glyphs, but the
             // cells must still be updated from this frame's resolved colors.
-            let below = y + 1;
+            let below = y + self.scroll_lines;
             let bit = 1 << (below % 64);
             let identical = info.from_below[y / 64] & row_bit != 0;
             if (identical || info.ink_only[y / 64] & row_bit != 0)
@@ -612,13 +616,13 @@ impl Terminal {
                 if self.pending_paint[below].is_empty() {
                     self.from_below[y / 64] |= 1 << (y % 64);
                 }
-                // The next row's paint is consumed by the move.
+                // The source row's paint is consumed by the move.
                 self.pending_paint[y] = RowDamage::ALL;
                 self.pending_paint[below] = RowDamage::ALL;
                 if identical && end - first == cols {
-                    let (above, rest) = cells.split_at_mut(start + cols);
-                    above[start..].swap_with_slice(&mut rest[..cols]);
-                    displaced = Some(below);
+                    let (above, rest) = cells.split_at_mut(below * cols);
+                    above[start..start + cols].swap_with_slice(&mut rest[..cols]);
+                    displaced[below / 64] |= bit;
                     background_changed = true;
                     if self.background_rows[below / 64] & bit != 0 {
                         self.background_rows[y / 64] |= row_bit;
@@ -700,11 +704,14 @@ impl Terminal {
 
     // Mouse hit testing and the IME can request snapshots between paints.
     // Accumulate dirty bits until the renderer actually consumes them.
-    pub(super) fn take_damage(&mut self, row: usize) -> (RowDamage, bool) {
+    pub(super) fn take_damage(&mut self, row: usize) -> (RowDamage, usize) {
         let bit = 1 << (row % 64);
         let moved = self.from_below[row / 64] & bit != 0;
         self.from_below[row / 64] &= !bit;
-        (std::mem::take(&mut self.pending_paint[row]), moved)
+        (
+            std::mem::take(&mut self.pending_paint[row]),
+            if moved { self.scroll_lines } else { 0 },
+        )
     }
 
     pub fn frame(&mut self) -> Frame {
@@ -1123,7 +1130,7 @@ mod tests {
         vt.write(b"\x1b[1;70H\x1b[31mx");
         vt.frame();
         let (damage, moved) = vt.take_damage(0);
-        assert!(!moved);
+        assert_eq!(moved, 0);
         assert!(damage.contains(0));
         assert!(!damage.contains(1));
         assert!(damage.contains(2));
@@ -1206,6 +1213,57 @@ mod tests {
     }
 
     #[test]
+    fn identical_repaint_keeps_snapshot_but_palette_changes_reach_ink() {
+        let mut vt = Terminal::new(80, 4);
+        let line = "\x1b[2;1H\x1b[31m中文\x1b[m body\x1b[K".as_bytes();
+        vt.write(line);
+        let first = vt.frame();
+        vt.take_damage(1);
+        vt.write(line);
+        let repeated = vt.frame();
+        assert!(Arc::ptr_eq(&first.cells, &repeated.cells));
+        assert!(vt.take_damage(1).0.is_empty());
+        vt.write(b"\x1b]4;1;rgb:12/34/56\x07");
+        vt.write(line);
+        let changed = vt.frame();
+        assert_eq!(changed.cells[80].fg, 0x123456);
+        assert_ne!(first.cells[80].fg, changed.cells[80].fg);
+        assert!(vt.take_damage(1).0.contains(0));
+    }
+
+    #[test]
+    fn multi_line_scroll_reuses_only_matching_rows_across_bitmap_words() {
+        let mut vt = Terminal::new(48, 70);
+        let lines = (0..70)
+            .map(|y| {
+                format!(
+                    "\x1b[36m{y:02}\x1b[m {}",
+                    char::from(b'A' + y % 26).to_string().repeat(44)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        vt.write(lines.as_bytes());
+        let old = vt.frame();
+        vt.pending_paint.fill(RowDamage::default());
+        let change = "\r\n70\r\n71\r\n72\r\n73\x1b[64;5H中\x1b[66;5H\x1b[41m!\x1b[m";
+        vt.write(change.as_bytes());
+        let shifted = vt.frame();
+        let mut reference = Terminal::new(48, 70);
+        reference.write(lines.as_bytes());
+        reference.write(change.as_bytes());
+        assert_eq!(shifted, reference.frame());
+        assert_eq!(
+            &shifted.cells[62 * 48..63 * 48],
+            &old.cells[66 * 48..67 * 48]
+        );
+        for y in 0..70 {
+            let distance = if y < 66 && y != 63 && y != 65 { 4 } else { 0 };
+            assert_eq!(vt.take_damage(y).1, distance, "row {y}");
+        }
+    }
+
+    #[test]
     fn full_row_move_before_a_partial_edit_across_dirty_words() {
         let mut vt = Terminal::new(96, 66);
         let a = "a".repeat(96);
@@ -1216,8 +1274,8 @@ mod tests {
         vt.write(format!("\x1b[64;1H{b}\x1b[65;41Hx\x1b[66;41Hy").as_bytes());
         let new = vt.frame();
         assert_eq!(new.cells[63 * 96..65 * 96], old.cells[64 * 96..]);
-        assert!(vt.take_damage(63).1);
-        assert!(vt.take_damage(64).1);
+        assert_eq!(vt.take_damage(63).1, 1);
+        assert_eq!(vt.take_damage(64).1, 1);
         assert_eq!(new.cells[65 * 96 + 40].text, "y");
         assert_eq!(new.cells[65 * 96 + 95].text, "b");
     }
@@ -1230,8 +1288,8 @@ mod tests {
         vt.pending_paint.fill(RowDamage::default());
         vt.write(b"\r\nsix\x1b[2;1H\x1b[31mthree");
         vt.frame();
-        assert!(vt.take_damage(2).1);
-        assert!(!vt.take_damage(1).1, "same text but different colors");
+        assert_eq!(vt.take_damage(2).1, 1);
+        assert_eq!(vt.take_damage(1).1, 0, "same text but different colors");
         vt.pending_paint.fill(RowDamage::default());
         vt.write(b"\x1b[5;1H\r\nseven");
         vt.frame();
@@ -1248,8 +1306,8 @@ mod tests {
         vt.pending_paint.fill(RowDamage::default());
         vt.write(b"\r\nnew\x1b[2;64H\x1b[42m \x1b[m\x1b[3;40H\x1b[4m \x1b[m");
         let new = vt.frame();
-        assert!(vt.take_damage(1).1, "only the blank background changed");
-        assert!(!vt.take_damage(2).1, "an underlined space adds ink");
+        assert_eq!(vt.take_damage(1).1, 1, "only the blank background changed");
+        assert_eq!(vt.take_damage(2).1, 0, "an underlined space adds ink");
         assert_eq!(new.cells[64].text, "t");
         assert_ne!(new.cells[127].bg, old.cells[191].bg);
         assert_eq!(new.background_rows[0], 1 << 1);
@@ -1979,6 +2037,13 @@ mod tests {
             [text_a.as_bytes(), text_b.as_bytes()],
             0,
         );
+        let repaint = edit.map(|change| [text_a.as_bytes(), change].concat());
+        measure(
+            &mut vt,
+            "repaint grid with one edit",
+            repaint.each_ref().map(Vec::as_slice),
+            0,
+        );
         let log: [&[u8]; 2] = [
             b"\r\n\x1b[36m000001\x1b[m test log stream shell build 0123456789 abcdef",
             b"\r\n\x1b[36m000002\x1b[m test log stream shell build 0123456789 abcdef",
@@ -1988,6 +2053,15 @@ mod tests {
             scrolling.write(log[i % 2]);
         }
         measure(&mut scrolling, "scroll one line", log, 0);
+        for count in [4, 10] {
+            let batch = log.map(|line| line.repeat(count));
+            measure(
+                &mut scrolling,
+                &format!("scroll {count} lines"),
+                batch.each_ref().map(Vec::as_slice),
+                0,
+            );
+        }
         vt.write(b"\x1b[H");
         for id in 1..=256 {
             vt.write(
