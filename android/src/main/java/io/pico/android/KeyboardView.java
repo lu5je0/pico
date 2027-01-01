@@ -44,7 +44,9 @@ public final class KeyboardView extends FrameLayout {
     private int gapDp = AUTO_GAP;
     private int liftDp = DEFAULT_LIFT_DP;
     private float toolScale;
-    private boolean ime, symbols, composing;
+    private enum Page { LETTERS, NUMBERS, SYMBOLS }
+    private Page page = Page.LETTERS;
+    private boolean ime, composing;
     private Key[][] rows;
 
     KeyboardView(Ui context, KeyHaptics haptics, Listener listener) {
@@ -73,7 +75,7 @@ public final class KeyboardView extends FrameLayout {
         candidates.collapse();
         candidates.setVisibility(ime ? VISIBLE : GONE);
         if (ime) Ui.enter(candidates, 10, 150);
-        symbols = false;
+        page = Page.LETTERS;
         buildRows();
         requestLayout();
     }
@@ -182,6 +184,17 @@ public final class KeyboardView extends FrameLayout {
         return keys;
     }
 
+    private Key numberKey(String name) {
+        return switch (name) {
+            case "Letters" -> fn(name, "ABC").style(1, 17);
+            case "Symbols" -> fn(name, "符号").style(1, 16);
+            case "Language" -> fn(name, "");
+            case "Enter" -> ime ? fn("Confirm", "回车").style(1, 17) : new Key(name).style(1, 24);
+            case "Space", "Backspace" -> new Key(name).style(1, 23);
+            default -> new Key(name).style(1, DIGITS.contains(name) || name.equals(".") ? 22 : 19);
+        };
+    }
+
     private void buildRows() {
         Key esc = fn("Esc","ESC");
         Key prefix = fn("Ctrl+B","^B").style(1,14);
@@ -194,23 +207,40 @@ public final class KeyboardView extends FrameLayout {
             String normal = KeyboardLayout.shortcut(i-1, false);
             shortcuts[i] = new Key(normal, normal, "", KeyboardLayout.shortcut(i-1, true)).style(1,17);
         }
+        Key[] controls = {esc, ctrl, prefix, alt, left, fn("ArrowDown",""), fn("ArrowUp",""), right};
+        if (page == Page.NUMBERS) {
+            rows = new Key[2 + KeyboardLayout.NUMBER_COLUMNS.length][];
+            rows[0] = controls;
+            rows[1] = shortcuts;
+            for (int col = 0; col < KeyboardLayout.NUMBER_COLUMNS.length; col++) {
+                String[] names = KeyboardLayout.NUMBER_COLUMNS[col];
+                Key[] column = new Key[names.length];
+                for (int j = 0; j < names.length; j++) column[j] = numberKey(names[j]);
+                rows[2 + col] = column;
+            }
+        } else {
+            rows = typingRows(controls, shortcuts, page == Page.SYMBOLS);
+        }
+        arrange(getWidth(), getHeight());
+        invalidate();
+    }
+
+    private Key[][] typingRows(Key[] controls, Key[] shortcuts, boolean symbols) {
         Key[] bottomLetters=symbols?chars("'\"&(){}", "", true):chars("zxcvbnm", KeyboardLayout.LOWER_HINTS, true);
         if(ime&&!symbols)bottomLetters[0]=fn("Separator","'词").style(1.44f,16);
         String punctuation = KeyboardLayout.punctuation(ime, false);
-        rows = new Key[][]{
-                {esc, ctrl, prefix, alt, left, fn("ArrowDown",""), fn("ArrowUp",""), right},
+        return new Key[][]{
+                controls,
                 shortcuts,
                 symbols ? chars(DIGITS, PUNCT, false) : chars("qwertyuiop", DIGITS, false),
                 symbols ? chars("~`_+$|\\<>?", "", false) : chars("asdfghjkl", KeyboardLayout.HOME_HINTS, false),
                 bottomLetters,
-                {fn("Symbols", symbols ? "ABC" : "123").style(108, 17),
+                {fn(symbols ? "Letters" : "Numbers", symbols ? "ABC" : "123").style(108, 17),
                  new Key(punctuation, punctuation, KeyboardLayout.punctuation(ime, true), punctuation).style(57, 23),
                  new Key("Space").style(212, 23),
                  fn("Language", "").style(50, 14),
                  ime?fn("Confirm","回车").style(115,17):new Key("Enter").style(115, 24)}
         };
-        arrange(getWidth(), getHeight());
-        invalidate();
     }
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
@@ -245,13 +275,14 @@ public final class KeyboardView extends FrameLayout {
         float topHit = 0;
         float edge = Math.min(8 * density, width * 7f / 589);
         float halfKey = (width - edge * 2 + dx) / 20;
-        for (int i = 0; i < rows.length; i++) {
+        int rowCount = page == Page.NUMBERS ? 2 : rows.length;
+        for (int i = 0; i < rowCount; i++) {
             Key[] row = rows[i];
             float step = pitch * (i < 2 ? toolScale : 1);
             float dy = step * 15 / 87;
             float h = step - dy;
             float bottomHit = i == rows.length - 1 ? height - bottomPad : y + h + dy / 2;
-            float margin = edge + (i == 3 && !symbols ? halfKey : 0);
+            float margin = edge + (i == 3 && page == Page.LETTERS ? halfKey : 0);
             float endGap = i == 4 ? dx * .85f : 0;
             float weight = 0;
             for (Key k : row) weight += k.weight;
@@ -269,6 +300,20 @@ public final class KeyboardView extends FrameLayout {
             }
             topHit = bottomHit;
             y += step;
+        }
+        if (page == Page.NUMBERS) {
+            float firstHit = topHit;
+            float dy = pitch * 15 / 87;
+            KeyboardLayout.arrangeNumbers(edge, y, width - 2 * edge, pitch, dx,
+                    (col, row, x, top, w, step) -> {
+                        Key[] column = rows[col + 2];
+                        Key k = column[row];
+                        k.rect.set(x, top, x + w, top + step - dy);
+                        k.hit.set(col == 0 ? 0 : x - dx / 2,
+                                row == 0 ? firstHit : top - dy / 2,
+                                col == KeyboardLayout.NUMBER_COLUMNS.length - 1 ? width : x + w + dx / 2,
+                                row == column.length - 1 ? height - bottomPad : top + step - dy / 2);
+                    });
         }
     }
 
@@ -481,7 +526,8 @@ public final class KeyboardView extends FrameLayout {
     // A second finger can land before the first lifts, even on the same key.
     // Resolve pending taps in down order and repeat only the newest key.
     private void rollover(Key next) {
-        if (next.name.equals("Symbols") || next.name.equals("Language")) {
+        if (next.name.equals("Numbers") || next.name.equals("Letters")
+                || next.name.equals("Symbols") || next.name.equals("Language")) {
             cancelPresses();
             return;
         }
@@ -550,9 +596,13 @@ public final class KeyboardView extends FrameLayout {
             switch (k.name) {
                 case "Language" -> listener.ime(!ime);
                 case "Confirm" -> listener.key("Enter",false,false,false);
-                case "Symbols" -> {
+                case "Letters", "Numbers", "Symbols" -> {
                     cancelPresses();
-                    symbols = !symbols;
+                    page = switch (k.name) {
+                        case "Numbers" -> Page.NUMBERS;
+                        case "Symbols" -> Page.SYMBOLS;
+                        default -> Page.LETTERS;
+                    };
                     buildRows();
                 }
                 default -> p.send();

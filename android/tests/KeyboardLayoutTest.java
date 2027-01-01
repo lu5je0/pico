@@ -23,7 +23,32 @@ public final class KeyboardLayoutTest {
         return found;
     }
 
+    private static void numberPad(float width, float pitch, float gap) {
+        float[] ends = new float[5];
+        float[] right = new float[5];
+        String[] expected = {"123", "456", "789", "Symbols0."};
+        StringBuilder[] rows = {new StringBuilder(), new StringBuilder(),
+                new StringBuilder(), new StringBuilder()};
+        KeyboardLayout.arrangeNumbers(0, 0, width, pitch, gap, (col, row, x, y, w, h) -> {
+            check(Math.abs(y - ends[col]) < .001f && w > 0 && h > 0, "continuous column");
+            check(Math.abs(x - (col == 0 ? 0 : right[col-1] + gap)) < .001f, "aligned columns");
+            ends[col] = y + h;
+            right[col] = x + w;
+            String key = KeyboardLayout.NUMBER_COLUMNS[col][row];
+            if (col > 0 && col < 4) rows[row].append(key);
+            if (col != 0 || key.equals("Letters"))
+                check(Math.abs(y - (col == 0 ? 3 : row) * pitch) < .001f, "aligned number rows");
+        });
+        for (int i = 0; i < rows.length; i++) check(rows[i].toString().equals(expected[i]), "digit row " + i);
+        for (float bottom : ends) check(Math.abs(bottom - 4 * pitch) < .001f, "unchanged height");
+        check(Math.abs(right[4] - width) < .001f, "exact keyboard width");
+        check(String.join("", KeyboardLayout.NUMBER_COLUMNS[0]).equals("@%-+Letters"), "left keys");
+        check(String.join("", KeyboardLayout.NUMBER_COLUMNS[4]).equals("BackspaceSpaceLanguageEnter"), "right keys");
+    }
+
     public static void main(String[] args) {
+        numberPad(380, 55, 5);
+        numberPad(855.5f, 28.75f, 7);
         check(KeyboardLayout.DIGITS.equals("1234567890"), "Q to P");
         check(KeyboardLayout.tapDrift(20, 0, 107, 73), "finger crosses a side edge");
         check(KeyboardLayout.tapDrift(0, 43, 107, 73), "upward drift below swipe threshold");
@@ -33,7 +58,7 @@ public final class KeyboardLayoutTest {
             check(KeyboardLayout.useMono(String.valueOf(c)), "ASCII key font " + c);
         }
         check(KeyboardLayout.useMono("123") && KeyboardLayout.useMono("ABC"), "layout switch font");
-        for (String label : new String[]{"'词", "回车", "，", "。"}) {
+        for (String label : new String[]{"'词", "回车", "，", "。", "符号"}) {
             check(!KeyboardLayout.useMono(label), "Chinese key font " + label);
         }
         check(KeyboardLayout.punctuation(false, false).equals("."), "English tap");
