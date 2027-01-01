@@ -2,21 +2,22 @@
 
 [简体中文](README.md) · **English**
 
-pico is a native terminal for Linux (Wayland), macOS, and Android.
+**A blazing-fast, lightweight, and extensible GPU-accelerated terminal.**
 
-On the desktop, pico opens a local shell. Organize projects in tabs, run tests next to your editor, and pick up where you left off with your shells and pane layout intact.
+pico runs natively on Linux, macOS, and Android. The desktop app uses Rust and GPUI. All three platforms share the same libghostty-vt terminal core.
 
 [Download pico](https://github.com/lu5je0/pico/releases) · [Desktop guide](desktop/README.md) · [Android guide](docs/android.md) · [Lua API](LUA_API.md)
 
 ![Editing a Python script in Neovim, previewing its color palette, and running tests in adjacent pico panes](docs/screenshots/pico.gif)
 
-## SSH and shared sessions
+## Features
 
-The built-in SSH client supports direct connections and connections through a single jump host. On the desktop, right-click **+** to choose a server. On Android, save a server under **Servers** and tap its name. Standard SSH connections work without pico-server.
-
-To share a remote shell between your computer and phone, install [pico-server](server/README.md) from the client. For a connection through a jump host, the service runs only on that host. Save the same account, target, and jump host settings on both devices. Open **Restore sessions** to join a live session or resume a disconnected one. The remote shell resizes to the device you type on. The other device shows a scaled preview.
-
-[Phone preview](docs/screenshots/mobile-preview.png) · [Taking control](docs/screenshots/mobile-active.png) · [Images and file transfers](docs/android.md#android-图片与文件传输)
+- **High-performance rendering** — GPU acceleration, SIMD, incremental redraws, and scroll reuse keep throughput high and input latency low. [Benchmarks →](docs/performance/README.md)
+- **Kitty protocols** — View images inline with the Kitty graphics protocol. The desktop app also supports Kitty keyboard, clipboard, and desktop notification protocols.
+- **Native file transfers** — Built-in ZMODEM support lets you run `rz` to select a file to upload or `sz filename` to download one.
+- **Lua extensions** — Customize the desktop terminal with Lua.
+- **Tabs and splits** — Organize projects in tabs, split panes horizontally or vertically, zoom into a pane, and restore your workspace.
+- **Built-in SSH** — Connect through a jump host, keep sessions running, and share them across devices.
 
 ## Development
 

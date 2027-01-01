@@ -2,21 +2,22 @@
 
 **简体中文** · [English](README.en.md)
 
-pico 是一款运行在 Linux（Wayland）、macOS 和 Android 上的原生终端。
+**一款极速、轻量、可扩展的 GPU 加速终端。**
 
-在桌面上，启动 pico 就能使用本地 Shell。你可以用标签页管理项目，在编辑器旁边开一个分屏跑测试，稍后再回来继续使用原来的 Shell 和分屏布局。
+pico 原生支持 Linux、macOS 和 Android。桌面端基于 Rust 和 GPUI 构建，三端共用 libghostty-vt 终端核心。
 
 [下载安装包](https://github.com/lu5je0/pico/releases) · [桌面指南](desktop/README.md) · [Android 指南](docs/android.md) · [Lua 扩展 API](LUA_API.md)
 
 ![在 pico 的分屏中用 Neovim 修改 Python 配色脚本、预览色板并运行测试](docs/screenshots/pico.gif)
 
-## SSH 连接与跨设备会话
+## 特性
 
-内置的 SSH 客户端支持直连和单跳。桌面端右键点 **＋** 选择服务器，Android 端在「服务器」页保存目标后点选连接。普通 SSH 连接无需安装 pico-server。
-
-要在电脑和手机上共用一个远端 Shell，可以在客户端选择安装 [pico-server](server/README.md)。经跳板机连接时，服务只安装到跳板机。两端分别保存相同的账号、目标和跳板关系，就能从「恢复会话」加入在线会话或继续已断开的会话。输入命令时，远端采用当前设备的终端尺寸，另一台设备等比预览。
-
-[手机预览](docs/screenshots/mobile-preview.png) · [输入后接管](docs/screenshots/mobile-active.png) · [图片与文件传输](docs/android.md#android-图片与文件传输)
+- **高性能渲染** — GPU 加速、SIMD 优化、增量重绘与滚屏复用，兼顾高吞吐量和低输入延迟。[性能测试 →](docs/performance/README.md)
+- **Kitty 协议** — 直接在终端中显示图片。桌面端还支持 Kitty 键盘、剪贴板和桌面通知协议。
+- **原生文件传输** — 内置 ZMODEM，运行 `rz` 选择文件上传，运行 `sz 文件名` 下载文件。
+- **Lua 扩展** — 支持通过 Lua 编程定制桌面端行为。
+- **标签与分屏** — 用标签页管理项目，水平或垂直分屏，随时放大单个分屏或恢复工作区。
+- **内置 SSH** — 支持跳板机、持久化会话和跨设备会话共享。
 
 ## 开发
 

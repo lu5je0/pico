@@ -1,5 +1,9 @@
 # pico 项目约定
 
+## 提交信息
+
+- Git 提交的标题和正文均用英文撰写。
+
 ## Linux 桌面支持
 
 - Pico 的 Linux 图形界面只支持原生 Wayland。构建、打包和测试均按 Wayland 处理，不启用 X11 或 XWayland 后端。命令行和无界面服务无需图形会话。
